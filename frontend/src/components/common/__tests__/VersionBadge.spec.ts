@@ -1,0 +1,103 @@
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import VersionBadge from '../VersionBadge.vue'
+
+const { auth, app, performUpdate, restartService } = vi.hoisted(() => ({
+  auth: { isAdmin: false, isAdminObserver: false },
+  app: {
+    subsiteId: 0,
+    versionLoading: false,
+    currentVersion: '2.0.0',
+    latestVersion: '',
+    hasUpdate: false,
+    updateStrategy: 'disabled',
+    buildType: 'release',
+    releaseInfo: null,
+    fetchVersion: vi.fn(),
+    clearVersionCache: vi.fn(),
+  },
+  performUpdate: vi.fn(),
+  restartService: vi.fn(),
+}))
+
+vi.mock('@/stores', () => ({ useAuthStore: () => auth, useAppStore: () => app }))
+vi.mock('@/api/admin/system', () => ({
+  performUpdate,
+  restartService,
+  getRollbackVersions: vi.fn(),
+  rollback: vi.fn(),
+}))
+vi.mock('@/composables/useClipboard', () => ({
+  useClipboard: () => ({ copied: false, copyToClipboard: vi.fn() }),
+}))
+vi.mock('vue-i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }))
+
+enableAutoUnmount(afterEach)
+beforeEach(() => {
+  vi.clearAllMocks()
+  auth.isAdmin = false
+  auth.isAdminObserver = false
+  app.subsiteId = 0
+})
+
+describe('version controls follow the owner permission', () => {
+  it.each([
+    { label: 'observer administrator', admin: true, observer: true },
+    { label: 'regular user', admin: false, observer: false },
+  ])('shows only the public version to a $label', async ({ admin, observer }) => {
+    auth.isAdmin = admin
+    auth.isAdminObserver = observer
+    const wrapper = mount(VersionBadge, { props: { version: '2.1.0' } })
+    await flushPromises()
+
+    expect(wrapper.text()).toBe('v2.1.0')
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(app.fetchVersion).not.toHaveBeenCalled()
+
+    // Non-numeric preview/build labels must not receive a stray leading "v".
+    const labelWrapper = mount(VersionBadge, { props: { version: '本地预览 · 演示数据' } })
+    await flushPromises()
+    expect(labelWrapper.text()).toBe('本地预览 · 演示数据')
+
+    // A stale callback from an earlier owner session cannot start a mutation.
+    await (wrapper.vm as unknown as { handleUpdate: () => Promise<void> }).handleUpdate()
+    await (wrapper.vm as unknown as { handleRestart: () => Promise<void> }).handleRestart()
+    expect(performUpdate).not.toHaveBeenCalled()
+    expect(restartService).not.toHaveBeenCalled()
+  })
+
+  it('keeps the version check and refresh controls for the owner', async () => {
+    auth.isAdmin = true
+    const wrapper = mount(VersionBadge, { props: { version: '2.1.0' } })
+    await flushPromises()
+    expect(app.fetchVersion).toHaveBeenCalledWith(false)
+
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    // The details open in a popover teleported to <body>.
+    document.body.querySelector<HTMLButtonElement>('[title="version.refresh"]')!.click()
+    expect(app.fetchVersion).toHaveBeenCalledWith(true)
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
+
+  it.each([
+    { label: 'regular user', admin: false },
+    { label: 'owner administrator', admin: true },
+  ])('hides the version badge and skips version checks on subsites for a $label', async ({ admin }) => {
+    auth.isAdmin = admin
+    app.subsiteId = 101
+    const wrapper = mount(VersionBadge, { props: { version: '2.4.7' } })
+    await flushPromises()
+
+    expect(wrapper.html()).toBe('<!--v-if-->')
+    expect(wrapper.text()).toBe('')
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(app.fetchVersion).not.toHaveBeenCalled()
+
+    await (wrapper.vm as unknown as { handleUpdate: () => Promise<void> }).handleUpdate()
+    await (wrapper.vm as unknown as { handleRestart: () => Promise<void> }).handleRestart()
+    expect(performUpdate).not.toHaveBeenCalled()
+    expect(restartService).not.toHaveBeenCalled()
+  })
+})

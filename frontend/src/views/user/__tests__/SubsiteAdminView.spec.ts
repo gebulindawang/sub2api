@@ -1,0 +1,2472 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import SubsiteAdminView from '@/views/user/SubsiteAdminView.vue'
+
+const {
+  apiMock,
+  showSuccessMock,
+  showErrorMock,
+  showWarningMock,
+  showInfoMock,
+  fetchPublicSettingsMock,
+  refreshUserMock,
+  copyToClipboardMock,
+} = vi.hoisted(() => ({
+  apiMock: {
+    getOverview: vi.fn(),
+    getBrand: vi.fn(),
+    updateBrand: vi.fn(),
+    listDomains: vi.fn(),
+    addDomain: vi.fn(),
+    verifyDomainDNS: vi.fn(),
+    checkDomainCNAME: vi.fn(),
+    checkDomainHTTPS: vi.fn(),
+    deleteDomain: vi.fn(),
+    listGroups: vi.fn(),
+    updateGroup: vi.fn(),
+    batchUpdateGroups: vi.fn(),
+    listAnnouncements: vi.fn(),
+    createAnnouncement: vi.fn(),
+    updateAnnouncement: vi.fn(),
+    deleteAnnouncement: vi.fn(),
+    listUsers: vi.fn(),
+    getUser: vi.fn(),
+    updateUserStatus: vi.fn(),
+    updateUserAllowedGroups: vi.fn(),
+    setUserGroupRate: vi.fn(),
+    deleteUserGroupRate: vi.fn(),
+    resetUserPassword: vi.fn(),
+    listUserApiKeys: vi.fn(),
+    disableUserApiKey: vi.fn(),
+    listOrders: vi.fn(),
+    listCommissionLedger: vi.fn(),
+    transferCommissionToBalance: vi.fn(),
+    listRedeemCodes: vi.fn(),
+    createRedeemCodes: vi.fn(),
+    revokeRedeemCode: vi.fn(),
+    createBalanceTransfer: vi.fn(),
+    listTickets: vi.fn(),
+    createTicket: vi.fn(),
+    getTicket: vi.fn(),
+    replyTicket: vi.fn(),
+    uploadTicketAttachment: vi.fn(),
+    deletePendingTicketAttachment: vi.fn(),
+    fetchTicketAttachmentBlob: vi.fn(),
+    updateTicketStatus: vi.fn(),
+    listAuditLogs: vi.fn(),
+    getSecurityConfig: vi.fn(),
+    updateSecurityCaptcha: vi.fn(),
+    updateSecurityOAuth: vi.fn(),
+    updateSecuritySMTP: vi.fn(),
+    testSecuritySMTP: vi.fn(),
+    getAffiliateConfig: vi.fn(),
+    updateAffiliateConfig: vi.fn(),
+    listAffiliateUserRates: vi.fn(),
+    setUserAffiliateRate: vi.fn(),
+    deleteUserAffiliateRate: vi.fn(),
+    listSelfOperatedAccounts: vi.fn(),
+    getSelfOperatedAccount: vi.fn(),
+    createSelfOperatedAccount: vi.fn(),
+    updateSelfOperatedAccount: vi.fn(),
+    toggleSelfOperatedAccountStatus: vi.fn(),
+    deleteSelfOperatedAccount: vi.fn(),
+    listSelfOperatedGroups: vi.fn(),
+    getSelfOperatedGroup: vi.fn(),
+    createSelfOperatedGroup: vi.fn(),
+    updateSelfOperatedGroup: vi.fn(),
+    toggleSelfOperatedGroupStatus: vi.fn(),
+    switchSelfOperatedGroupFundingMode: vi.fn(),
+    bindSelfOperatedGroupAccounts: vi.fn(),
+    deleteSelfOperatedGroup: vi.fn(),
+    listBonusRedeemCodes: vi.fn(),
+    createBonusRedeemCodes: vi.fn(),
+    revokeBonusRedeemCode: vi.fn(),
+  },
+  showSuccessMock: vi.fn(),
+  showErrorMock: vi.fn(),
+  showWarningMock: vi.fn(),
+  showInfoMock: vi.fn(),
+  fetchPublicSettingsMock: vi.fn(),
+  refreshUserMock: vi.fn(),
+  copyToClipboardMock: vi.fn(),
+}))
+
+vi.mock('vue-i18n', () => ({
+  createI18n: () => ({
+    global: {
+      t: (key: string) => key,
+      locale: { value: 'zh' },
+    },
+  }),
+  useI18n: () => ({
+    t: (key: string) =>
+      key === 'subsiteAdmin.finance.auditTargets.wallet' ? 'LocalizedWallet' : key,
+  }),
+}))
+
+vi.mock('@/stores', () => ({
+  useAppStore: () => ({
+    showSuccess: (...args: unknown[]) => showSuccessMock(...args),
+    showError: (...args: unknown[]) => showErrorMock(...args),
+    showWarning: (...args: unknown[]) => showWarningMock(...args),
+    showInfo: (...args: unknown[]) => showInfoMock(...args),
+    fetchPublicSettings: (...args: unknown[]) => fetchPublicSettingsMock(...args),
+  }),
+  useAuthStore: () => ({
+    refreshUser: (...args: unknown[]) => refreshUserMock(...args),
+  }),
+}))
+
+vi.mock('@/composables/useClipboard', () => ({
+  useClipboard: () => ({
+    copyToClipboard: (...args: unknown[]) => copyToClipboardMock(...args),
+  }),
+}))
+
+vi.mock('@/api/subsiteAdmin', () => ({
+  default: apiMock,
+  subsiteAdminAPI: apiMock,
+}))
+
+const sampleOverview = {
+  subsite: {
+    id: 101,
+    owner_user_id: 900001,
+    status: 'active',
+    site_name: 'Partner Demo AI',
+    logo_url: '',
+    contact_url: 'https://support.example.test',
+    footer_text: 'Partner Footer',
+    rebate_mode: 'spread_only',
+    max_markup_ratio: 3,
+    commission_freeze_days: 7,
+    created_at: '2026-10-01T00:00:00Z',
+    updated_at: '2026-10-02T00:00:00Z',
+  },
+  wallet: {
+    frozen_commission: 12.5,
+    available_commission: 30.0,
+    total_earned: 145.5,
+    debt_balance: 0,
+    owner_balance: 100.0,
+  },
+  stats: {
+    total_users: 12,
+    active_users: 9,
+    today_requests: 120,
+    today_tokens: 50000,
+    today_billed: 15,
+    today_spread: 3,
+    today_recharge: 50,
+    d7_requests: 900,
+    d7_billed: 110,
+    d7_spread: 22,
+    d7_recharge: 200,
+    d30_requests: 3200,
+    d30_billed: 420,
+    d30_spread: 84,
+    d30_recharge: 600,
+  },
+  daily_trend: [
+    { date: '2026-10-01', requests: 100, tokens: 10000, billed_amount: 12, spread_amount: 2.4, recharge_amount: 0 },
+  ],
+  primary_domain: 'partner.example.test',
+  cname_target: 'cname.example.test',
+  active_groups_count: 1,
+  open_tickets_count: 1,
+  two_factor_enabled: true,
+}
+
+function mountView() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: { template: '<div />' } },
+      { path: '/subsite-admin', component: { template: '<div />' } },
+      { path: '/dashboard', component: { template: '<div />' } },
+    ],
+  })
+  return mount(SubsiteAdminView, {
+    global: {
+      plugins: [router],
+      stubs: {
+        AppLayout: { template: '<div><slot /></div>' },
+        PageToolbar: { template: '<div><slot name="left" /><slot name="right" /></div>' },
+        UserPageHeader: {
+          props: ['title', 'description'],
+          template: '<header><h1>{{ title }}</h1><slot name="badge" /><slot name="actions" /></header>',
+        },
+        BaseDialog: {
+          props: ['show', 'title'],
+          template: '<div v-if="show" data-testid="base-dialog"><h3>{{ title }}</h3><slot /><slot name="footer" /></div>',
+        },
+        ConfirmDialog: {
+          props: ['show', 'title', 'message'],
+          emits: ['confirm', 'cancel'],
+          template: '<div v-if="show" data-testid="confirm-dialog"><button data-testid="confirm-yes" @click="$emit(\'confirm\')">yes</button><button data-testid="confirm-no" @click="$emit(\'cancel\')">no</button></div>',
+        },
+        Select: {
+          props: ['modelValue', 'options'],
+          emits: ['update:modelValue'],
+          template: '<div class="select-stub" />',
+        },
+      },
+    },
+  })
+}
+
+async function clickTab(wrapper: ReturnType<typeof mountView>, label: string) {
+  const tab = wrapper.findAll('[role="tab"]').find((el) => el.text().includes(label))
+  expect(tab, `expected tab "${label}" to exist`).toBeTruthy()
+  await tab!.trigger('mousedown', { button: 0 })
+  await tab!.trigger('click')
+  await flushPromises()
+}
+
+describe('SubsiteAdminView', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    Object.values(apiMock).forEach((fn) => fn.mockReset())
+    showSuccessMock.mockReset()
+    showErrorMock.mockReset()
+    showWarningMock.mockReset()
+    showInfoMock.mockReset()
+    fetchPublicSettingsMock.mockReset()
+    refreshUserMock.mockReset()
+    apiMock.getOverview.mockResolvedValue(sampleOverview)
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 201,
+          subsite_id: 101,
+          domain: 'partner.example.test',
+          verify_token: 'tok-201',
+          cert_status: 'active',
+          is_primary: true,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+    apiMock.getBrand.mockResolvedValue({
+      site_name: 'Partner Demo AI',
+      logo_url: '',
+      contact_url: 'https://support.example.test',
+      footer_text: 'Partner Footer',
+      show_main_announcements: true,
+    })
+    apiMock.listAnnouncements.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 50, pages: 1 })
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 1,
+          group_name: 'Claude Core',
+          platform: 'anthropic',
+          floor_rate_multiplier: 1.1,
+          max_rate_multiplier: 3.3,
+          rate_multiplier: 1.4,
+          enabled: true,
+          display_name: 'Claude Subsite',
+          description: 'Fast',
+          sort_order: 1,
+        },
+      ],
+    })
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 910001,
+          email: 'sub-user-1@example.test',
+          username: 'user1',
+          status: 'active',
+          balance: 20,
+          total_spent: 50,
+          total_recharged: 70,
+          allowed_groups: null,
+          group_rates: {},
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.getUser.mockResolvedValue({
+      id: 910001,
+      email: 'sub-user-1@example.test',
+      username: 'user1',
+      status: 'active',
+      balance: 20,
+      total_spent: 50,
+      total_recharged: 70,
+      allowed_groups: null,
+      group_rates: {},
+      created_at: '2026-10-01T00:00:00Z',
+    })
+    apiMock.listUserApiKeys.mockResolvedValue([
+      {
+        id: 401,
+        name: 'App Key',
+        key_prefix: 'demo-key-',
+        key_masked: 'demo-key-****1001',
+        status: 'active',
+        created_at: '2026-10-01T00:00:00Z',
+      },
+    ])
+    apiMock.listRedeemCodes.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    apiMock.listTickets.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 1 })
+    apiMock.getAffiliateConfig.mockResolvedValue({
+      enabled: true,
+      rate_percent: 5,
+      platform_baseline_percent: 3,
+      available_commission: 30,
+      owner_balance: 100,
+    })
+    apiMock.updateAffiliateConfig.mockResolvedValue({
+      enabled: true,
+      rate_percent: 8,
+      platform_baseline_percent: 3,
+      available_commission: 30,
+      owner_balance: 100,
+    })
+    apiMock.listAffiliateUserRates.mockResolvedValue({
+      items: [
+        {
+          subsite_id: 101,
+          user_id: 910001,
+          email: 'sub-user-1@example.test',
+          username: 'user1',
+          status: 'active',
+          rate_percent: 8,
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.setUserAffiliateRate.mockResolvedValue({ subsite_id: 101, user_id: 910001, rate_percent: 12 })
+    apiMock.deleteUserAffiliateRate.mockResolvedValue({ message: 'deleted' })
+    apiMock.listSelfOperatedGroups.mockResolvedValue({
+      items: [
+        {
+          id: 8101,
+          name: 'Self Claude Bonus',
+          description: 'Bonus self-operated',
+          platform: 'anthropic',
+          rate_multiplier: 1.0,
+          is_exclusive: false,
+          status: 'active',
+          self_operated_funding_mode: 'bonus_only',
+          account_count: 1,
+          active_account_count: 1,
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listSelfOperatedAccounts.mockResolvedValue({
+      items: [
+        {
+          id: 9101,
+          name: 'Anthropic Key #1',
+          platform: 'anthropic',
+          type: 'apikey',
+          concurrency: 10,
+          priority: 50,
+          rate_multiplier: 1,
+          status: 'active',
+          schedulable: true,
+          group_ids: [8101],
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listBonusRedeemCodes.mockResolvedValue({
+      items: [
+        {
+          id: 6201,
+          code_prefix: 'BONUS-DEMO',
+          code: 'BONUS-DEMO-15',
+          value: 15,
+          status: 'unused',
+          notes: 'Promo',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+  })
+
+  it('renders not-owner state strictly on SUBSITE_NOT_OWNER and retryable load error on generic 403', async () => {
+    apiMock.getOverview.mockRejectedValueOnce({ status: 403, reason: 'SUBSITE_NOT_OWNER', message: 'Forbidden' })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subsite-not-owner"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    apiMock.getOverview.mockRejectedValueOnce({ status: 403, message: 'Forbidden without owner code' })
+    const wrapperGeneric = mountView()
+    await flushPromises()
+    expect(wrapperGeneric.find('[data-testid="subsite-not-owner"]').exists()).toBe(false)
+    expect(wrapperGeneric.text()).toContain('Forbidden without owner code')
+    wrapperGeneric.unmount()
+  })
+
+  it('renders retryable load error instead of not-owner when 403 is STEP_UP_CANCELLED', async () => {
+    apiMock.getOverview.mockRejectedValueOnce({ status: 403, code: 'STEP_UP_CANCELLED', message: 'Step-up cancelled' })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="subsite-not-owner"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Step-up cancelled')
+    wrapper.unmount()
+  })
+
+  it('enforces FQDN domain validation and verifies TXT on pending domain', async () => {
+    apiMock.addDomain.mockResolvedValue({
+      id: 202,
+      subsite_id: 101,
+      domain: 'new.example.test',
+      verify_token: 'tok-202',
+      cert_status: 'pending_dns',
+      is_primary: false,
+      status: 'pending',
+      created_at: '2026-10-01T00:00:00Z',
+      updated_at: '2026-10-01T00:00:00Z',
+    })
+    apiMock.verifyDomainDNS.mockResolvedValue({
+      verified: true,
+      domain: { id: 202, status: 'dns_verified', cert_status: 'pending_dns' },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+    await wrapper.get('[data-testid="add-domain-input"]').setValue('127.0.0.1')
+    await wrapper.get('[data-testid="domain-wizard-step-1"]').trigger('submit')
+    expect(apiMock.addDomain).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.domains.invalidDomain')
+
+    apiMock.listDomains.mockResolvedValueOnce({
+      items: [
+        {
+          id: 201,
+          subsite_id: 101,
+          domain: 'partner.example.test',
+          verify_token: 'tok-201',
+          cert_status: 'active',
+          is_primary: true,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 202,
+          subsite_id: 101,
+          domain: 'new.example.test',
+          verify_token: 'tok-202',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+
+    await wrapper.get('[data-testid="add-domain-input"]').setValue('new.example.test')
+    await wrapper.get('[data-testid="domain-wizard-step-1"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.addDomain).toHaveBeenCalledWith({ domain: 'new.example.test', is_primary: false })
+
+    await wrapper.get('[data-testid="verify-domain-202"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.verifyDomainDNS).toHaveBeenCalledWith(202)
+    wrapper.unmount()
+  })
+
+  it('persists, resumes, and discards localStorage domain drafts and toggles provider host format', async () => {
+    localStorage.setItem(
+      'subsite_domain_wizard_draft:101',
+      JSON.stringify({
+        version: 1,
+        domain: 'draft.partner.example.test',
+        provider: 'aliyun',
+        is_primary: true,
+        step: 1,
+        activeDomainId: null,
+        updatedAt: Date.now(),
+      }),
+    )
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+    expect(wrapper.find('[data-testid="domain-draft-banner"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="resume-domain-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="add-domain-input"]').element as HTMLInputElement).value).toBe('draft.partner.example.test')
+    expect((wrapper.get('[data-testid="dns-provider-aliyun"]').element as HTMLInputElement).checked).toBe(true)
+
+    localStorage.setItem(
+      'subsite_domain_wizard_draft:101',
+      JSON.stringify({
+        version: 1,
+        domain: 'discard-me.example.test',
+        provider: 'cloudflare',
+        is_primary: false,
+        step: 1,
+        activeDomainId: null,
+        updatedAt: Date.now(),
+      }),
+    )
+    const wrapper2 = mountView()
+    await flushPromises()
+    await clickTab(wrapper2, 'subsiteAdmin.tabs.domains')
+    await wrapper2.get('[data-testid="discard-domain-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper2.find('[data-testid="domain-draft-banner"]').exists()).toBe(false)
+    expect(localStorage.getItem('subsite_domain_wizard_draft:101')).toBeNull()
+    wrapper.unmount()
+    wrapper2.unmount()
+  })
+
+  it('resumes multi-stage server domains in the 3-step TXT-free wizard, toggles prefix/full CNAME host, runs check-cname (including A-record match) and check-https, and collapses live DNS details', async () => {
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 201,
+          subsite_id: 101,
+          domain: 'partner.example.test',
+          verify_token: 'tok-201',
+          cert_status: 'active',
+          is_primary: true,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 202,
+          subsite_id: 101,
+          domain: 'staging.partner.example.test',
+          verify_token: 'tok-202',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 204,
+          subsite_id: 101,
+          domain: 'api-eu.partner.example.test',
+          verify_token: 'tok-204',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'dns_verified',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 205,
+          subsite_id: 101,
+          domain: 'edge.partner.example.test',
+          verify_token: 'tok-205',
+          cert_status: 'pending_cert',
+          is_primary: false,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+    apiMock.checkDomainCNAME.mockResolvedValue({
+      domain: { id: 204, status: 'dns_verified', cert_status: 'pending_dns' },
+      matched: true,
+      cname_target: 'cname.example.test',
+      resolved_cname: '',
+      target_configured: true,
+      reason_code: 'a_record_matched',
+      message: 'A/AAAA matched edge IP',
+    })
+    apiMock.checkDomainHTTPS.mockResolvedValue({
+      domain: { id: 205, status: 'active', cert_status: 'active' },
+      reachable: true,
+      status_code: 200,
+      cert_status: 'active',
+      message: 'HTTPS active',
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+    // Live domain 201 has DNS collapsed by default until toggled (CNAME-only, no TXT block)
+    expect(wrapper.find('[data-testid="domain-dns-details-201"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="toggle-dns-domain-201"]').trigger('click')
+    const dnsDetails = wrapper.get('[data-testid="domain-dns-details-201"]')
+    expect(dnsDetails.exists()).toBe(true)
+    expect(dnsDetails.text()).not.toContain('_kedaya-verify')
+    expect(dnsDetails.text()).toContain('CNAME')
+    expect(dnsDetails.text()).toContain('partner.example.test')
+    expect(dnsDetails.text()).toContain('cname.example.test')
+    const copyButtons = dnsDetails.findAll('button[aria-label="common.copy"]')
+    expect(copyButtons).toHaveLength(2)
+    await copyButtons[0].trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('partner.example.test')
+    await copyButtons[1].trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith('cname.example.test')
+
+    // Auto-resumed pending domain 202 on Step 2 (TXT-free); check full vs prefix toggle on CNAME host
+    expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-no-txt-badge"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="wizard-cname-host"]').text()).toBe('staging.partner.example.test')
+    await wrapper.get('[data-testid="dns-host-mode-prefix"]').trigger('click')
+    expect(wrapper.get('[data-testid="wizard-cname-host"]').text()).toBe('staging.partner')
+
+    // Resume dns_verified domain 204 -> Step 2 with dns_verified badge + proxy-off badge + check-cname (a_record_matched)
+    await wrapper.get('[data-testid="resume-domain-204"]').trigger('click')
+    expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-dns-verified-badge"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cname-proxy-off-badge"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="wizard-check-cname-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.checkDomainCNAME).toHaveBeenCalledWith(204)
+    expect(wrapper.get('[data-testid="wizard-cname-check-result"]').text()).toContain(
+      'subsiteAdmin.domains.aRecordMatched',
+    )
+
+    // Resume active + pending_cert domain 205 -> Step 3 HTTPS, supports Back to Step 2 and nextCheckHttps back to Step 3
+    await wrapper.get('[data-testid="resume-domain-205"]').trigger('click')
+    expect(wrapper.find('[data-testid="domain-wizard-step-3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-step3-back-btn"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="wizard-visit-https-link"]').attributes('href')).toBe('https://edge.partner.example.test')
+    await wrapper.get('[data-testid="wizard-step3-back-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="wizard-next-https-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="domain-wizard-step-3"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="wizard-check-https-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.checkDomainHTTPS).toHaveBeenCalledWith(205)
+    wrapper.unmount()
+  })
+
+  it('preserves edited drafts after going Back, guards against late verify responses, and advances directly to Step 3 on auto-activate', async () => {
+    const { extractSubsiteDnsHostPrefix } = await import('@/utils/subsiteFormat')
+    expect(extractSubsiteDnsHostPrefix('api.example.id.au')).toBe('api')
+    expect(extractSubsiteDnsHostPrefix('_kedaya-verify.api.example.id.au')).toBe('_kedaya-verify.api')
+    expect(extractSubsiteDnsHostPrefix('example.id.au')).toBe('@')
+
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 301,
+          subsite_id: 101,
+          domain: 'a.partner.example.test',
+          verify_token: 'tok-301',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 302,
+          subsite_id: 101,
+          domain: 'b.partner.example.test',
+          verify_token: 'tok-302',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+
+    let resolveVerifyA!: (val: unknown) => void
+    apiMock.verifyDomainDNS.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveVerifyA = resolve
+      }),
+    )
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+    // Start verifying domain 301 (pending), then switch wizard selection to domain 302 before 301 resolves
+    expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+    const verifyClick = wrapper.get('[data-testid="wizard-verify-dns-btn"]').trigger('click')
+    await wrapper.get('[data-testid="resume-domain-302"]').trigger('click')
+    resolveVerifyA({
+      verified: true,
+      domain: { id: 301, status: 'active', cert_status: 'pending_cert' },
+    })
+    await verifyClick
+    await flushPromises()
+    // Wizard must stay on domain 302 (Step 2) instead of snapping back to 301
+    expect(wrapper.get('[data-testid="wizard-cname-host"]').text()).toContain('b.partner.example.test')
+
+    // Unmatched DNS surfaces localized verifyDnsNotMatched warning
+    apiMock.verifyDomainDNS.mockResolvedValueOnce({
+      verified: false,
+      reason_code: 'dns_not_matched',
+      domain: { id: 302, status: 'pending', cert_status: 'pending_dns' },
+    })
+    await wrapper.get('[data-testid="wizard-verify-dns-btn"]').trigger('click')
+    await flushPromises()
+    expect(showWarningMock).toHaveBeenCalledWith(
+      expect.stringContaining('subsiteAdmin.domains.verifyDnsNotMatched'),
+    )
+    expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+
+    // Auto-activated DNS verification for currently selected 302 advances directly to Step 3 (Active & HTTPS)
+    apiMock.verifyDomainDNS.mockResolvedValueOnce({
+      verified: true,
+      domain: { id: 302, status: 'active', cert_status: 'pending_cert' },
+    })
+    apiMock.listDomains.mockResolvedValueOnce({
+      items: [
+        {
+          id: 301,
+          subsite_id: 101,
+          domain: 'a.partner.example.test',
+          verify_token: 'tok-301',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 302,
+          subsite_id: 101,
+          domain: 'b.partner.example.test',
+          verify_token: 'tok-302',
+          cert_status: 'pending_cert',
+          is_primary: false,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+    await wrapper.get('[data-testid="wizard-verify-dns-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="domain-wizard-step-3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-visit-https-link"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-check-https-btn"]').exists()).toBe(true)
+
+    // Going Back to Step 1 and editing domain name clears activeDomainId in saved draft
+    await wrapper.get('[data-testid="resume-domain-301"]').trigger('click')
+    const backBtn = wrapper
+      .findAll('[data-testid="domain-wizard-step-2"] button')
+      .find((b) => b.text().includes('subsiteAdmin.domains.backStep'))
+    expect(backBtn).toBeTruthy()
+    await backBtn!.trigger('click')
+    await wrapper.get('[data-testid="add-domain-input"]').setValue('edited-new.example.test')
+    await flushPromises()
+
+    const saved = JSON.parse(localStorage.getItem('subsite_domain_wizard_draft:101') || '{}') as {
+      domain?: string
+      activeDomainId?: number | null
+    }
+    expect(saved.domain).toBe('edited-new.example.test')
+    expect(saved.activeDomainId).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('displays self-hiding onboarding checklist on overview and hides after completion or dismiss', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="subsite-onboarding-checklist"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="onboarding-copy-share-btn"]').trigger('click')
+    await flushPromises()
+    expect(copyToClipboardMock).toHaveBeenCalledWith('https://partner.example.test', 'subsiteAdmin.overview.onboarding.linkCopied')
+    expect(wrapper.find('[data-testid="subsite-onboarding-checklist"]').exists()).toBe(false)
+
+    localStorage.clear()
+    const wrapper2 = mountView()
+    await flushPromises()
+    expect(wrapper2.find('[data-testid="subsite-onboarding-checklist"]').exists()).toBe(true)
+    await wrapper2.get('[data-testid="onboarding-dismiss-btn"]').trigger('click')
+    expect(wrapper2.find('[data-testid="subsite-onboarding-checklist"]').exists()).toBe(false)
+    wrapper.unmount()
+    wrapper2.unmount()
+  })
+
+  it('blocks SVG logos and non-HTTPS contact URLs on brand update', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.brand')
+
+    await wrapper.get('[data-testid="brand-logo-url"]').setValue('https://cdn.example.test/evil.svg')
+    expect(wrapper.get('[data-testid="brand-save-btn"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-testid="brand-logo-url"]').setValue('https://cdn.example.test/logo.png')
+    await wrapper.get('[data-testid="brand-contact-url"]').setValue('javascript:alert(1)')
+    await wrapper.get('[data-testid="subsite-panel-brand"] form').trigger('submit')
+    expect(apiMock.updateBrand).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.brand.invalidContactUrl')
+    wrapper.unmount()
+  })
+
+  it('enforces floor and cap markup guardrails when editing group pricing', async () => {
+    apiMock.updateGroup.mockResolvedValue({ group_id: 1, rate_multiplier: 1.8 })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    await wrapper.get('[data-testid="edit-group-1"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('[data-testid="edit-group-rate-input"]').setValue('0.9')
+    expect(wrapper.find('[data-testid="edit-group-rate-error"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="edit-group-save-btn"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-testid="edit-group-rate-input"]').setValue('1.8')
+    await wrapper.get('#subsite-group-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(1, expect.objectContaining({ rate_multiplier: 1.8 }))
+    wrapper.unmount()
+  })
+
+  it('supports 2FA-gated password reset with receipt and masked API key disable for downstream users', async () => {
+    apiMock.resetUserPassword.mockResolvedValue({
+      message: 'ok',
+      temp_password: 'TempOnce#99',
+    })
+    apiMock.disableUserApiKey.mockResolvedValue({ message: 'disabled' })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('demo-key-****1001')
+
+    await wrapper.get('[data-testid="reset-password-reason-input"]').setValue('User lost access')
+    await wrapper.get('[data-testid="reset-password-submit"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.resetUserPassword).toHaveBeenCalledWith(910001, {
+      mode: 'reset_link',
+      reason: 'User lost access',
+    })
+    expect(wrapper.find('[data-testid="reset-password-receipt"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="disable-user-key-401"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.disableUserApiKey).toHaveBeenCalledWith(910001, 401)
+    wrapper.unmount()
+  })
+
+  it('blocks http:// and percent-encoded SVG logos, validates redeem bounds/funds, and creates support tickets', async () => {
+    apiMock.createTicket.mockResolvedValue({ id: 1002, subject: 'Cert help', status: 'open', messages: [] })
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.brand')
+    await wrapper.get('[data-testid="brand-logo-url"]').setValue('http://cdn.example.test/logo.png')
+    expect(wrapper.find('[data-testid="brand-logo-error"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="brand-save-btn"]').attributes('disabled')).toBeDefined()
+
+    await wrapper.get('[data-testid="brand-logo-url"]').setValue('https://cdn.example.test/logo.%73vg')
+    expect(wrapper.find('[data-testid="brand-logo-error"]').exists()).toBe(true)
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.tickets')
+    await wrapper.get('[data-testid="open-create-ticket-btn"]').trigger('click')
+    await wrapper.get('[data-testid="create-ticket-subject-input"]').setValue('Cert help')
+    await wrapper.get('[data-testid="create-ticket-content-input"]').setValue('Please check DNS propagation')
+    await wrapper.get('#create-subsite-ticket-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.createTicket).toHaveBeenCalledWith({
+      subject: 'Cert help',
+      content: 'Please check DNS propagation',
+    })
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+    await wrapper.get('[data-testid="open-create-redeem-btn"]').trigger('click')
+    await wrapper.get('[data-testid="redeem-value-input"]').setValue('50')
+    await wrapper.get('[data-testid="redeem-count-input"]').setValue('5')
+    await wrapper.get('#create-redeem-form').trigger('submit')
+    expect(apiMock.createRedeemCodes).not.toHaveBeenCalled()
+    expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.finance.insufficientFunds')
+    wrapper.unmount()
+  })
+
+  it('applies one-click bulk pricing setup with guardrail clamping in a single batch call', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.3,
+          enabled: false,
+          display_name: 'DeepSeek Official',
+          description: '',
+          sort_order: 0,
+        },
+        {
+          group_id: 11,
+          group_name: 'Team Stable',
+          platform: 'openai',
+          floor_rate_multiplier: 0.02,
+          max_rate_multiplier: 0.06,
+          rate_multiplier: 0.02,
+          enabled: false,
+          display_name: 'Team Stable',
+          description: 'Fast',
+          sort_order: 2,
+        },
+      ],
+      max_markup_ratio: 3,
+    })
+    apiMock.batchUpdateGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.9,
+          enabled: true,
+          display_name: 'DeepSeek Official',
+          description: '',
+          sort_order: 0,
+        },
+        {
+          group_id: 11,
+          group_name: 'Team Stable',
+          platform: 'openai',
+          floor_rate_multiplier: 0.02,
+          max_rate_multiplier: 0.06,
+          rate_multiplier: 0.06,
+          enabled: true,
+          display_name: 'Team Stable',
+          description: 'Fast',
+          sort_order: 2,
+        },
+      ],
+      updated_count: 2,
+      max_markup_ratio: 3,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Default: show_all + 20% over floor -> 0.36 and 0.024 (now requires explicit confirm)
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(true)
+    // Cancelling confirm does NOT submit
+    await wrapper.get('[data-testid="confirm-no"]').trigger('click')
+    expect(apiMock.batchUpdateGroups).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateGroups).toHaveBeenCalledWith([
+      {
+        group_id: 10,
+        enabled: true,
+        display_name: 'DeepSeek Official',
+        description: '',
+        rate_multiplier: 0.36,
+        sort_order: 0,
+      },
+      {
+        group_id: 11,
+        enabled: true,
+        display_name: 'Team Stable',
+        description: 'Fast',
+        rate_multiplier: 0.024,
+        sort_order: 2,
+      },
+    ])
+
+    // Setting 500% markup applies uncapped rates (1.8 and 0.12) without clamping at old 3x ceiling
+    // and closes any open single-group editor so stale pre-batch rates cannot overwrite it.
+    await wrapper.get('[data-testid="edit-group-10"]').trigger('click')
+    expect(wrapper.find('#subsite-group-form').exists()).toBe(true)
+    await wrapper.get('[data-testid="edit-group-rate-input"]').setValue('10')
+    expect(wrapper.find('[data-testid="edit-group-rate-error"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="owner-quick-pricing-value"]').setValue('   ')
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    expect(apiMock.batchUpdateGroups).toHaveBeenCalledTimes(1)
+    expect(showErrorMock).toHaveBeenCalledWith('subsiteAdmin.pricing.quickSetup.invalidPercent')
+
+    await wrapper.get('[data-testid="owner-quick-pricing-value"]').setValue('500')
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#subsite-group-form').exists()).toBe(false)
+    expect(apiMock.batchUpdateGroups).toHaveBeenLastCalledWith([
+      expect.objectContaining({ group_id: 10, enabled: true, rate_multiplier: 1.8 }),
+      expect.objectContaining({ group_id: 11, enabled: true, rate_multiplier: 0.12 }),
+    ])
+    wrapper.unmount()
+  })
+
+  it('supports inline custom group display_name editing, customized badge, modal default reset, and preserves custom names during bulk pricing', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.5,
+          enabled: true,
+          display_name: 'DeepSeek Official',
+          description: 'Original desc',
+          sort_order: 1,
+        },
+      ],
+      max_markup_ratio: 3,
+    })
+    apiMock.updateGroup.mockResolvedValue({
+      group_id: 10,
+      group_name: 'DeepSeek Official',
+      platform: 'deepseek',
+      floor_rate_multiplier: 0.3,
+      max_rate_multiplier: 0.9,
+      rate_multiplier: 0.7,
+      enabled: true,
+      display_name: 'MAGNECT DeepSeek Pro',
+      description: 'Original desc',
+      sort_order: 1,
+    })
+    apiMock.batchUpdateGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.36,
+          enabled: true,
+          display_name: 'MAGNECT DeepSeek Pro',
+          description: 'Original desc',
+          sort_order: 1,
+        },
+      ],
+      updated_count: 1,
+      max_markup_ratio: 3,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Initially uses platform default name -> no customized badge
+    expect(wrapper.find('[data-testid="custom-group-name-badge-10"]').exists()).toBe(false)
+
+    // Inline edit: Enter during IME composition must NOT save; Escape cancels without API call
+    await wrapper.get('[data-testid="rename-group-10"]').trigger('click')
+    expect(wrapper.find('[data-testid="inline-group-name-editor-10"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="inline-group-name-input-10"]').setValue('Temp Draft')
+    await wrapper.get('[data-testid="inline-group-name-input-10"]').trigger('keydown.enter', { isComposing: true })
+    expect(apiMock.updateGroup).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="inline-group-name-editor-10"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="inline-group-name-input-10"]').trigger('keydown.esc')
+    expect(wrapper.find('[data-testid="inline-group-name-editor-10"]').exists()).toBe(false)
+    expect(apiMock.updateGroup).not.toHaveBeenCalled()
+
+    // Inline edit sends name-only payload (never overwrites concurrent rate_multiplier changes)
+    // and adopts authoritative server-returned rate (0.7)
+    await wrapper.get('[data-testid="rename-group-10"]').trigger('click')
+    await wrapper.get('[data-testid="inline-group-name-input-10"]').setValue('MAGNECT DeepSeek Pro')
+    await wrapper.get('[data-testid="inline-group-name-save-10"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(10, {
+      display_name: 'MAGNECT DeepSeek Pro',
+    })
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.pricing.renameSuccess')
+    expect(wrapper.get('[data-testid="group-display-name-10"]').text()).toBe('MAGNECT DeepSeek Pro')
+    expect(wrapper.find('[data-testid="custom-group-name-badge-10"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('0.7x')
+
+    // Quick bulk pricing preserves customized display_name
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateGroups).toHaveBeenCalledWith([
+      expect.objectContaining({
+        group_id: 10,
+        display_name: 'MAGNECT DeepSeek Pro',
+      }),
+    ])
+
+    // Full edit modal offers 1-click reset to platform default name
+    await wrapper.get('[data-testid="edit-group-10"]').trigger('click')
+    expect(wrapper.find('[data-testid="reset-group-display-name-btn"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="reset-group-display-name-btn"]').trigger('click')
+    expect((wrapper.get('[data-testid="edit-group-display-name-input"]').element as HTMLInputElement).value).toBe(
+      'DeepSeek Official',
+    )
+    wrapper.unmount()
+  })
+
+  it('gives visible feedback on clicking resume for an active wizard domain, localizes all domain errors without raw English leaks, disables CNAME check when unset, and handles Step 3 cert errors', async () => {
+    apiMock.getOverview.mockResolvedValue({
+      ...sampleOverview,
+      cname_target: '',
+    })
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 311,
+          subsite_id: 101,
+          domain: 'err.partner.example.test',
+          verify_token: 'tok-311',
+          cert_status: 'error',
+          cert_error: 'Domain resolved to a disallowed address or unsafe network',
+          cert_error_code: 'disallowed_address',
+          cert_checked_at: '2026-10-02T00:00:00Z',
+          is_primary: false,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+        {
+          id: 312,
+          subsite_id: 101,
+          domain: 'wait.partner.example.test',
+          verify_token: 'tok-312',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'dns_verified',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      cname_target: '',
+    })
+
+    const scrollIntoViewMock = vi.fn()
+    const origScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+    try {
+      const wrapper = mountView()
+      await flushPromises()
+      await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+      // Domain 311 (active + cert error) auto-resumes to Step 3 with error title + localized error code (never raw English)
+      expect(wrapper.find('[data-testid="domain-wizard-step-3"]').exists()).toBe(true)
+      expect(wrapper.text()).toContain('subsiteAdmin.domains.errors.disallowed_address')
+      expect(wrapper.text()).not.toContain('Domain resolved to a disallowed address')
+      expect(wrapper.find('[data-testid="domain-wizard-active-badge-311"]').exists()).toBe(true)
+
+      // Clicking "继续配置" on the already-loaded domain triggers smooth scroll + calm info toast
+      await wrapper.get('[data-testid="resume-domain-311"]').trigger('click')
+      await flushPromises()
+      expect(scrollIntoViewMock).toHaveBeenCalled()
+      expect(showInfoMock).toHaveBeenCalledWith('subsiteAdmin.domains.alreadyInWizardToast')
+
+      // Switching to dns_verified domain 312 with unset CNAME target loads Step 2, disables check-cname button, and shows single unset alert
+      await wrapper.get('[data-testid="resume-domain-312"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="wizard-cname-unset-alert"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="wizard-check-cname-btn"]').attributes('disabled')).toBeDefined()
+      expect(wrapper.find('[data-testid="wizard-cname-check-result"]').exists()).toBe(false)
+
+      // Going back to Step 1 and re-submitting unchanged domain advances straight to Step 2 without duplicate POST /domains
+      const backStep2 = wrapper
+        .findAll('[data-testid="domain-wizard-step-2"] button')
+        .find((b) => b.text().includes('subsiteAdmin.domains.backStep'))
+      await backStep2!.trigger('click')
+      expect(wrapper.find('[data-testid="domain-wizard-step-1"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="domain-wizard-step-1"]').trigger('submit')
+      await flushPromises()
+      expect(apiMock.addDomain).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="domain-wizard-step-2"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView
+    }
+  })
+
+  it('prevents cross-user API key race (S2), supports explicit restrictAllowedGroups=[] vs null (N3), and shows email-sent password reset notice', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 910001,
+          email: 'user-a@example.test',
+          username: 'UserA',
+          status: 'active',
+          balance: 20,
+          total_spent: 50,
+          total_recharged: 70,
+          allowed_groups: null,
+          group_rates: {},
+          created_at: '2026-10-01T00:00:00Z',
+        },
+        {
+          id: 910002,
+          email: 'user-b@example.test',
+          username: 'UserB',
+          status: 'active',
+          balance: 10,
+          total_spent: 5,
+          total_recharged: 15,
+          allowed_groups: [],
+          group_rates: {},
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 2,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    let resolveKeysA!: (value: unknown) => void
+    apiMock.getUser
+      .mockResolvedValueOnce({
+        id: 910001,
+        email: 'user-a@example.test',
+        username: 'UserA',
+        status: 'active',
+        balance: 20,
+        total_spent: 50,
+        total_recharged: 70,
+        allowed_groups: null,
+        group_rates: {},
+        created_at: '2026-10-01T00:00:00Z',
+      })
+      .mockResolvedValueOnce({
+        id: 910002,
+        email: 'user-b@example.test',
+        username: 'UserB',
+        status: 'active',
+        balance: 10,
+        total_spent: 5,
+        total_recharged: 15,
+        allowed_groups: [],
+        group_rates: {},
+        created_at: '2026-10-01T00:00:00Z',
+      })
+    apiMock.listUserApiKeys
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveKeysA = resolve }))
+      .mockResolvedValueOnce([
+        {
+          id: 502,
+          name: 'User B Key',
+          key_prefix: 'b-key-',
+          key_masked: 'b-key-****2002',
+          status: 'disabled',
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ])
+    apiMock.updateUserAllowedGroups.mockResolvedValue({ id: 910002, allowed_groups: [] })
+    apiMock.resetUserPassword.mockResolvedValue({
+      message: 'Password reset email sent',
+      email_sent: true,
+      sessions_revoked: true,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    // Table clearly labels allowed_groups: [] as noGroupsAllowedLabel
+    expect(wrapper.text()).toContain('subsiteAdmin.users.noGroupsAllowedLabel')
+
+    // Open User A (slow keys response), then immediately switch to User B before User A resolves
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await wrapper.get('[data-testid="manage-user-910002"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('b-key-****2002')
+
+    // Now resolve stale User A keys -> must NOT overwrite User B's keys!
+    resolveKeysA([
+      {
+        id: 501,
+        name: 'User A Stale Key',
+        key_prefix: 'a-key-',
+        key_masked: 'a-key-****1001',
+        status: 'active',
+        created_at: '2026-10-01T00:00:00Z',
+      },
+    ])
+    await flushPromises()
+    expect(wrapper.text()).toContain('b-key-****2002')
+    expect(wrapper.text()).not.toContain('a-key-****1001')
+
+    // User B has allowed_groups: [] (restrictAllowedGroups = true) -> saving sends [] instead of widening to null!
+    await wrapper.get('[data-testid="save-allowed-groups-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateUserAllowedGroups).toHaveBeenCalledWith(910002, [])
+
+    // Email-only password reset renders resetEmailSentNotice cleanly without expecting reset_url
+    await wrapper.get('[data-testid="reset-password-reason-input"]').setValue('User forgot password')
+    await wrapper.get('[data-testid="reset-password-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="reset-password-email-sent"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('requires confirm dialog for balance transfer, resets form, and refreshes auth user balance', async () => {
+    apiMock.createBalanceTransfer.mockResolvedValue({
+      transfer_id: 901,
+      user_id: 910001,
+      amount: 15,
+      user_balance_after: 35,
+      owner_balance_after: 85,
+      available_commission_after: 30,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+
+    await wrapper.get('[data-testid="balance-transfer-user-id"]').setValue('910001')
+    await wrapper.get('[data-testid="balance-transfer-amount"]').setValue('15')
+    const transferForm = wrapper
+      .findAll('form')
+      .find((f) => f.find('[data-testid="balance-transfer-submit"]').exists())
+    expect(transferForm).toBeTruthy()
+    await transferForm!.trigger('submit')
+    expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(true)
+    expect(apiMock.createBalanceTransfer).not.toHaveBeenCalled()
+
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.createBalanceTransfer).toHaveBeenCalledWith(
+      expect.objectContaining({ user_id: 910001, amount: 15 }),
+    )
+    expect(refreshUserMock).toHaveBeenCalledWith({ force: true })
+    wrapper.unmount()
+  })
+
+  it('disables owner delete on admin-disabled domains, clears stale CNAME target when backend reports target_not_configured, localizes wallet audit target, and guards modal mutations after close', async () => {
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 401,
+          subsite_id: 101,
+          domain: 'locked.partner.example.test',
+          verify_token: 'tok-401',
+          cert_status: 'error',
+          is_primary: false,
+          status: 'disabled',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+        {
+          id: 402,
+          subsite_id: 101,
+          domain: 'stale-cname.partner.example.test',
+          verify_token: 'tok-402',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'dns_verified',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      cname_target: 'old-edge.example.test',
+    })
+    apiMock.checkDomainCNAME.mockResolvedValue({
+      domain: {
+        id: 402,
+        subsite_id: 101,
+        domain: 'stale-cname.partner.example.test',
+        verify_token: 'tok-402',
+        cert_status: 'pending_dns',
+        is_primary: false,
+        status: 'dns_verified',
+        created_at: '2026-10-01T00:00:00Z',
+        updated_at: '2026-10-02T00:00:00Z',
+      },
+      cname_target: '',
+      target_configured: false,
+      matched: false,
+      resolved_cname: '',
+      reason_code: 'target_not_configured',
+      message: 'Platform CNAME target is not configured yet',
+    })
+    apiMock.listAuditLogs.mockResolvedValue({
+      items: [
+        {
+          id: 801,
+          action: 'subsite.commission.transfer_to_balance',
+          target_type: 'wallet',
+          target_id: 101,
+          ip: '198.51.100.1',
+          detail_json: { amount: 10 },
+          created_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    let resolveAllowedGroups!: (val: unknown) => void
+    apiMock.listUsers.mockResolvedValue({
+      items: [
+        {
+          id: 920001,
+          email: 'midflight@example.test',
+          username: 'Midflight',
+          status: 'active',
+          balance: 10,
+          total_spent: 0,
+          total_recharged: 10,
+          allowed_groups: null,
+          group_rates: {},
+          created_at: '2026-10-01T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.getUser.mockResolvedValue({
+      id: 920001,
+      email: 'midflight@example.test',
+      username: 'Midflight',
+      status: 'active',
+      balance: 10,
+      total_spent: 0,
+      total_recharged: 10,
+      allowed_groups: null,
+      group_rates: {},
+      created_at: '2026-10-01T00:00:00Z',
+    })
+    apiMock.listUserApiKeys.mockResolvedValue([])
+    apiMock.updateUserAllowedGroups.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveAllowedGroups = resolve }),
+    )
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    // 1. Domains tab: disabled domain delete button is disabled and does not open confirm dialog
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+    const disabledDelete = wrapper.get('[data-testid="delete-domain-401"]')
+    expect(disabledDelete.attributes('disabled')).toBeDefined()
+    await disabledDelete.trigger('click')
+    expect(wrapper.find('[data-testid="confirm-dialog"]').exists()).toBe(false)
+
+    // 2. Checking CNAME when backend reports target_not_configured clears stale cname_target and shows single unset alert
+    await wrapper.get('[data-testid="wizard-check-cname-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="wizard-cname-unset-alert"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="wizard-cname-check-result"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Platform CNAME target is not configured yet')
+
+    // 3. Finance -> Audit subtab localizes target_type = "wallet"
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+    await wrapper.get('[data-testid="finance-subtab-audit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('LocalizedWallet#101')
+
+    // 4. Closing user management modal mid-flight during allowed_groups save must not throw or showError
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+    await wrapper.get('[data-testid="manage-user-920001"]').trigger('click')
+    await flushPromises()
+    showErrorMock.mockClear()
+    await wrapper.get('[data-testid="save-allowed-groups-btn"]').trigger('click')
+    const closeBtn = wrapper
+      .findAll('[data-testid="base-dialog"] button')
+      .find((btn) => btn.text().includes('common.close'))
+    expect(closeBtn).toBeTruthy()
+    await closeBtn!.trigger('click')
+    resolveAllowedGroups({ id: 920001, allowed_groups: null })
+    await flushPromises()
+    expect(showErrorMock).not.toHaveBeenCalled()
+
+    wrapper.unmount()
+  })
+
+  it('manages Security tab: Captcha, OAuth 6-provider isolation, Custom SMTP & Test Send, and admin_disabled banners without echoing secrets', async () => {
+    const sampleSecurity = {
+      subsite_id: 101,
+      captcha_provider: 'turnstile' as const,
+      turnstile_site_key: '0x4AAAAAAATestKey',
+      turnstile_secret_key_configured: true,
+      tencent_app_id: '',
+      tencent_region: 'cn',
+      tencent_app_secret_key_configured: false,
+      tencent_cloud_secret_id_configured: false,
+      tencent_cloud_secret_key_configured: false,
+      aliyun_scene_id: '',
+      aliyun_prefix: '',
+      aliyun_region: 'cn',
+      aliyun_access_key_id_configured: false,
+      aliyun_access_key_secret_configured: false,
+      oauth_providers: {
+        github: {
+          provider: 'github',
+          mode: 'custom' as const,
+          client_id: 'gh-client-101',
+          client_secret_configured: true,
+          scopes: 'user:email',
+          callback_url: 'https://partner.example.test/api/v1/auth/oauth/github/callback',
+        },
+        google: { provider: 'google', mode: 'inherit_platform' as const, client_id: '', client_secret_configured: false, scopes: '' },
+        linuxdo: { provider: 'linuxdo', mode: 'inherit_platform' as const, client_id: '', client_secret_configured: false, scopes: '' },
+        oidc: {
+          provider: 'oidc',
+          mode: 'custom' as const,
+          client_id: 'oidc-client-101',
+          client_secret_configured: true,
+          scopes: 'openid profile email',
+          issuer_url: 'https://idp.example.test',
+          token_auth_method: 'client_secret_post',
+          userinfo_email_path: 'attributes.email',
+          userinfo_id_path: 'attributes.uid',
+          userinfo_username_path: 'attributes.login',
+        },
+        wechat: { provider: 'wechat', mode: 'inherit_platform' as const, client_id: '', client_secret_configured: false, scopes: '' },
+        dingtalk: { provider: 'dingtalk', mode: 'inherit_platform' as const, client_id: '', client_secret_configured: false, scopes: '' },
+      },
+      smtp_mode: 'custom' as const,
+      smtp_host: 'smtp.partner.example.test',
+      smtp_port: 587,
+      smtp_username: 'mailer@partner.example.test',
+      smtp_from_email: 'noreply@partner.example.test',
+      smtp_from_name: 'Partner AI',
+      smtp_use_tls: true,
+      smtp_password_configured: true,
+      admin_disabled_captcha: false,
+      admin_disabled_oauth: false,
+      admin_disabled_smtp: false,
+      admin_reset_reason: '',
+    }
+    apiMock.getSecurityConfig.mockResolvedValue(sampleSecurity)
+    apiMock.updateSecurityCaptcha.mockResolvedValue({
+      ...sampleSecurity,
+      captcha_provider: 'aliyun',
+      aliyun_scene_id: 'scene-1',
+      aliyun_prefix: 'prefix-1',
+      aliyun_region: 'cn',
+      aliyun_access_key_id_configured: true,
+      aliyun_access_key_secret_configured: true,
+    })
+    apiMock.updateSecurityOAuth.mockResolvedValue(sampleSecurity)
+    apiMock.updateSecuritySMTP.mockResolvedValue(sampleSecurity)
+    apiMock.testSecuritySMTP.mockResolvedValue({ ok: true })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.security')
+    expect(apiMock.getSecurityConfig).toHaveBeenCalledTimes(1)
+
+    // Secrets are never prefilled in inputs; *_configured badges render cleanly
+    expect((wrapper.get('[data-testid="security-turnstile-secret-key"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('[data-testid="security-turnstile-secret-badge"]').text()).toContain('subsiteAdmin.security.configuredBadge')
+    expect((wrapper.get('[data-testid="security-oauth-github-client-secret"]').element as HTMLInputElement).value).toBe('')
+    expect((wrapper.get('[data-testid="security-smtp-password"]').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('[data-testid="security-smtp-password-badge"]').text()).toContain('subsiteAdmin.security.configuredBadge')
+
+    // All 6 OAuth providers are present + read-only callback URL copy works
+    for (const p of ['github', 'google', 'linuxdo', 'oidc', 'wechat', 'dingtalk']) {
+      expect(wrapper.find(`[data-testid="security-oauth-provider-${p}"]`).exists()).toBe(true)
+    }
+    expect(wrapper.get('[data-testid="security-oauth-github-callback"]').text()).toBe(
+      'https://partner.example.test/api/v1/auth/oauth/github/callback',
+    )
+    await wrapper.get('[data-testid="security-oauth-github-copy-callback"]').trigger('click')
+    expect(copyToClipboardMock).toHaveBeenCalledWith(
+      'https://partner.example.test/api/v1/auth/oauth/github/callback',
+      'subsiteAdmin.security.oauth.copyCallbackSuccess',
+    )
+
+    // Switch Captcha to Aliyun and save
+    wrapper.getComponent('[data-testid="security-captcha-provider-select"]').vm.$emit('update:modelValue', 'aliyun')
+    await flushPromises()
+    await wrapper.get('[data-testid="security-aliyun-scene-id"]').setValue('scene-1')
+    await wrapper.get('[data-testid="security-aliyun-prefix"]').setValue('prefix-1')
+    await wrapper.get('[data-testid="security-aliyun-ak"]').setValue('ak-demo-1')
+    await wrapper.get('[data-testid="security-aliyun-sk"]').setValue('sk-demo-1')
+    await wrapper.get('[data-testid="security-captcha-card"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSecurityCaptcha).toHaveBeenCalledWith(
+      expect.objectContaining({
+        captcha_provider: 'aliyun',
+        aliyun_scene_id: 'scene-1',
+        aliyun_prefix: 'prefix-1',
+        aliyun_access_key_id: 'ak-demo-1',
+        aliyun_access_key_secret: 'sk-demo-1',
+      }),
+    )
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.security.captcha.saveSuccess')
+
+    // OIDC custom userinfo_*_path fields are hydrated and preserved/updated on save
+    expect((wrapper.get('[data-testid="security-oauth-oidc-userinfo-email-path"]').element as HTMLInputElement).value).toBe('attributes.email')
+    expect((wrapper.get('[data-testid="security-oauth-oidc-userinfo-id-path"]').element as HTMLInputElement).value).toBe('attributes.uid')
+    expect((wrapper.get('[data-testid="security-oauth-oidc-userinfo-username-path"]').element as HTMLInputElement).value).toBe('attributes.login')
+    await wrapper.get('[data-testid="security-oauth-oidc-userinfo-email-path"]').setValue('profile.mail')
+
+    // Save OAuth & SMTP + Test SMTP
+    await wrapper.get('[data-testid="security-oauth-card"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateSecurityOAuth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        oauth_providers: expect.objectContaining({
+          github: expect.objectContaining({ mode: 'custom', client_id: 'gh-client-101' }),
+          google: { mode: 'inherit_platform' },
+          oidc: expect.objectContaining({
+            mode: 'custom',
+            client_id: 'oidc-client-101',
+            userinfo_email_path: 'profile.mail',
+            userinfo_id_path: 'attributes.uid',
+            userinfo_username_path: 'attributes.login',
+          }),
+        }),
+      }),
+    )
+
+    await wrapper.get('[data-testid="security-smtp-test-email"]').setValue('qa@example.test')
+    await wrapper.get('[data-testid="security-smtp-test-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.testSecuritySMTP).toHaveBeenCalledWith(
+      expect.objectContaining({
+        smtp_host: 'smtp.partner.example.test',
+        smtp_port: 587,
+        to_email: 'qa@example.test',
+      }),
+    )
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.security.smtp.testSuccess')
+
+    // Admin disabled flags show banners & disable saves
+    apiMock.getSecurityConfig.mockResolvedValueOnce({
+      ...sampleSecurity,
+      admin_disabled_captcha: true,
+      admin_disabled_oauth: true,
+      admin_disabled_smtp: true,
+      admin_reset_reason: 'Suspicious abuse detected',
+    })
+    await wrapper.get('[data-testid="subsite-refresh-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="security-admin-reset-banner"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="security-captcha-admin-disabled"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="security-oauth-admin-disabled"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="security-smtp-admin-disabled"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="security-captcha-save-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="security-oauth-save-btn"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="security-smtp-save-btn"]').attributes('disabled')).toBeDefined()
+
+    wrapper.unmount()
+  })
+
+  it('filters groups by status/unconfigured/search, scopes quick setup to filtered rows, and protects unconfigured groups on toggle', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'Claude Visible',
+          platform: 'anthropic',
+          floor_rate_multiplier: 1.0,
+          max_rate_multiplier: 3.0,
+          rate_multiplier: 1.5,
+          enabled: true,
+          configured: true,
+          display_name: 'Partner Claude',
+          description: '',
+          sort_order: 2,
+          updated_at: '2026-12-01T00:00:00Z',
+        },
+        {
+          group_id: 11,
+          group_name: 'OpenAI Newly Added',
+          platform: 'openai',
+          floor_rate_multiplier: 1.2,
+          max_rate_multiplier: 3.6,
+          rate_multiplier: 1.2,
+          enabled: false,
+          configured: false,
+          display_name: 'OpenAI Newly Added',
+          description: '',
+          sort_order: 1,
+        },
+        {
+          group_id: 12,
+          group_name: 'Gemini Hidden',
+          platform: 'gemini',
+          floor_rate_multiplier: 0.8,
+          max_rate_multiplier: 2.4,
+          rate_multiplier: 1.1,
+          enabled: false,
+          configured: true,
+          display_name: 'Partner Gemini',
+          description: '',
+          sort_order: 3,
+          updated_at: '2026-11-30T00:00:00Z',
+        },
+      ],
+      max_markup_ratio: 3,
+    })
+    apiMock.updateGroup.mockImplementation(async (groupId: number, payload: Record<string, unknown>) => ({
+      group_id: groupId,
+      enabled: Boolean(payload.enabled),
+      configured: true,
+      display_name: String(payload.display_name || ''),
+      description: String(payload.description || ''),
+      rate_multiplier: Number(payload.rate_multiplier),
+      sort_order: Number(payload.sort_order || 0),
+    }))
+    apiMock.batchUpdateGroups.mockResolvedValue({
+      items: [],
+      updated_count: 1,
+      max_markup_ratio: 3,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Status pill counts reflect all=3, visible=1, hidden=2, unconfigured=1
+    expect(wrapper.get('[data-testid="owner-pricing-filter-all"]').text()).toContain('3')
+    expect(wrapper.get('[data-testid="owner-pricing-filter-visible"]').text()).toContain('1')
+    expect(wrapper.get('[data-testid="owner-pricing-filter-hidden"]').text()).toContain('2')
+    expect(wrapper.get('[data-testid="owner-pricing-filter-unconfigured"]').text()).toContain('1')
+
+    // Unconfigured badge is shown only for group 11
+    expect(wrapper.find('[data-testid="group-unconfigured-badge-11"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="group-unconfigured-badge-10"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="group-unconfigured-badge-12"]').exists()).toBe(false)
+
+    // Filter to visible -> only group 10 rendered
+    await wrapper.get('[data-testid="owner-pricing-filter-visible"]').trigger('click')
+    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-11"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(false)
+
+    // Filter to unconfigured -> only group 11 rendered, and quick setup scopes strictly to group 11
+    await wrapper.get('[data-testid="owner-pricing-filter-unconfigured"]').trigger('click')
+    expect(wrapper.find('[data-testid="edit-group-11"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="owner-pricing-filtered-scope-hint"]').exists()).toBe(true)
+
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateGroups).toHaveBeenCalledWith([
+      expect.objectContaining({ group_id: 11, enabled: true, rate_multiplier: 1.44 }),
+    ])
+
+    // Clicking quick toggle on an unconfigured group opens modal with warning instead of leaking floor rate
+    await wrapper.get('[data-testid="toggle-group-visibility-11"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).not.toHaveBeenCalled()
+    expect(wrapper.find('#subsite-group-form').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-unconfigured-hint"]').exists()).toBe(true)
+
+    // Reset filter and search by display_name
+    await wrapper.get('[data-testid="owner-pricing-filter-reset"]').trigger('click')
+    await wrapper.get('[data-testid="owner-pricing-search"]').setValue('Gemini')
+    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+
+    // Configured hidden group with markup > floor publishes directly on one-click toggle
+    await wrapper.get('[data-testid="toggle-group-visibility-12"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      12,
+      expect.objectContaining({ enabled: true, rate_multiplier: 1.1 }),
+    )
+
+    // Reset filter and hide already-visible group 10 directly on one-click toggle
+    await wrapper.get('[data-testid="owner-pricing-filter-reset"]').trigger('click')
+    await wrapper.get('[data-testid="toggle-group-visibility-10"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenCalledWith(
+      10,
+      expect.objectContaining({ enabled: false, rate_multiplier: 1.5 }),
+    )
+    wrapper.unmount()
+  })
+
+  it('manages R1 custom invite rebate config and per-user overrides', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.affiliate')
+    expect(apiMock.getAffiliateConfig).toHaveBeenCalledTimes(1)
+    expect(apiMock.listAffiliateUserRates).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-testid="affiliate-rate-input"]').setValue('8')
+    await wrapper.get('[data-testid="affiliate-config-form"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateAffiliateConfig).toHaveBeenCalledWith({
+      enabled: true,
+      rate_percent: 8,
+    })
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.affiliate.saveSuccess')
+
+    await wrapper.get('[data-testid="affiliate-set-user-rate-910001"]').trigger('click')
+    await wrapper.get('[data-testid="affiliate-user-rate-dialog-input"]').setValue('12')
+    await wrapper.get('#subsite-affiliate-user-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.setUserAffiliateRate).toHaveBeenCalledWith(910001, 12)
+
+    await wrapper.get('[data-testid="affiliate-clear-user-rate-910001"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.deleteUserAffiliateRate).toHaveBeenCalledWith(910001)
+    wrapper.unmount()
+  })
+
+  it('manages R2 self-operated groups, funding mode switch, account binding, and upstream accounts', async () => {
+    apiMock.createSelfOperatedGroup.mockResolvedValue({ id: 8102, name: 'OpenAI Direct' })
+    apiMock.switchSelfOperatedGroupFundingMode.mockResolvedValue({
+      id: 8101,
+      self_operated_funding_mode: 'balance_only',
+    })
+    apiMock.bindSelfOperatedGroupAccounts.mockResolvedValue({ group_id: 8101, account_ids: [9101] })
+    apiMock.createSelfOperatedAccount.mockResolvedValue({ id: 9102, name: 'Anthropic Key #2' })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.selfOperated')
+    expect(apiMock.listSelfOperatedGroups).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('Self Claude Bonus')
+
+    await wrapper.get('[data-testid="switch-self-operated-group-mode-8101"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.switchSelfOperatedGroupFundingMode).toHaveBeenCalledWith(8101, 'balance_only')
+
+    await wrapper.get('[data-testid="bind-self-operated-group-accounts-8101"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="self-operated-bind-accounts-save-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.bindSelfOperatedGroupAccounts).toHaveBeenCalledWith(8101, [9101])
+
+    await wrapper.get('[data-testid="self-operated-subtab-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Anthropic Key #1')
+
+    await wrapper.get('[data-testid="open-create-self-operated-account-btn"]').trigger('click')
+    await wrapper.get('[data-testid="self-operated-account-name-input"]').setValue('Anthropic Key #2')
+    await wrapper.get('[data-testid="self-operated-account-apikey-input"]').setValue('test-key-must-not-leak')
+    await wrapper.get('#self-operated-account-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.createSelfOperatedAccount).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'Anthropic Key #2',
+        platform: 'anthropic',
+        type: 'apikey',
+      }),
+    )
+    wrapper.unmount()
+  })
+
+  it('issues and revokes R3 zero-cost bonus redeem codes in finance bonusCodes subtab', async () => {
+    apiMock.createBonusRedeemCodes.mockResolvedValue({
+      codes: ['BONUS-NEW-1', 'BONUS-NEW-2'],
+      count: 2,
+      value: 10,
+    })
+    apiMock.revokeBonusRedeemCode.mockResolvedValue({
+      code: {
+        id: 6201,
+        code_prefix: 'BONUS-DEMO',
+        code: 'BONUS-DEMO-15',
+        value: 15,
+        status: 'revoked',
+        created_at: '2026-10-01T00:00:00Z',
+      },
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.finance')
+    await wrapper.get('[data-testid="finance-subtab-bonusCodes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.listBonusRedeemCodes).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-testid="open-create-bonus-redeem-btn"]').trigger('click')
+    await wrapper.get('[data-testid="bonus-code-value-input"]').setValue('10')
+    await wrapper.get('[data-testid="bonus-code-count-input"]').setValue('2')
+    await wrapper.get('#subsite-bonus-codes-form').trigger('submit')
+    await flushPromises()
+    expect(apiMock.createBonusRedeemCodes).toHaveBeenCalledWith(
+      expect.objectContaining({ value: 10, count: 2 }),
+    )
+    expect(wrapper.get('[data-testid="bonus-codes-receipt"]').text()).toContain('BONUS-NEW-1')
+
+    await wrapper.get('[data-testid="revoke-bonus-code-6201"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.revokeBonusRedeemCode).toHaveBeenCalledWith(6201, 'BONUS-DEMO-15')
+    wrapper.unmount()
+  })
+
+  it('renders ticket message attachments with authenticated blob preview, lightbox download, and image-enabled reply/create', async () => {
+    const origCreateObjectURL = URL.createObjectURL
+    const origRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn(() => 'blob:mock-subsite-img')
+    URL.revokeObjectURL = vi.fn()
+    try {
+      apiMock.listTickets.mockResolvedValue({
+        items: [
+          {
+            id: 55,
+            user_id: 301,
+            user_email: 'subuser@example.test',
+            subject: '带图工单测试',
+            status: 'open',
+            unread_count: 1,
+            created_at: '2026-12-01T00:00:00Z',
+            updated_at: '2026-12-01T00:00:00Z',
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 20,
+        pages: 1,
+      })
+      apiMock.getTicket.mockResolvedValue({
+        id: 55,
+        user_id: 301,
+        user_email: 'subuser@example.test',
+        subject: '带图工单测试',
+        status: 'open',
+        created_at: '2026-12-01T00:00:00Z',
+        updated_at: '2026-12-01T00:00:00Z',
+        messages: [
+          {
+            id: 501,
+            sender_id: 301,
+            sender_role: 'user',
+            sender_name: 'subuser',
+            content: '[图片]',
+            image_only: true,
+            attachments: [
+              {
+                id: 901,
+                ticket_id: 55,
+                message_id: 501,
+                file_name: 'error-shot.png',
+                content_type: 'image/png',
+                size_bytes: 128,
+                width: 640,
+                height: 480,
+                created_at: '2026-12-01T00:00:00Z',
+              },
+            ],
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ],
+      })
+      apiMock.fetchTicketAttachmentBlob.mockResolvedValue(new Blob(['png'], { type: 'image/png' }))
+      apiMock.uploadTicketAttachment.mockResolvedValue({
+        id: 902,
+        file_name: 'reply.png',
+        content_type: 'image/png',
+        size_bytes: 64,
+        width: 100,
+        height: 100,
+        created_at: '2026-12-01T00:01:00Z',
+      })
+      apiMock.replyTicket.mockResolvedValue({
+        id: 502,
+        sender_id: 900001,
+        sender_role: 'subsite_owner',
+        sender_name: 'owner',
+        content: '[图片]',
+        image_only: true,
+        attachments: [
+          {
+            id: 902,
+            ticket_id: 55,
+            message_id: 502,
+            file_name: 'reply.png',
+            content_type: 'image/png',
+            size_bytes: 64,
+            width: 100,
+            height: 100,
+            created_at: '2026-12-01T00:01:00Z',
+          },
+        ],
+        created_at: '2026-12-01T00:01:00Z',
+      })
+      apiMock.createTicket.mockResolvedValue({
+        id: 56,
+        user_id: 900001,
+        subject: '新建带图工单',
+        status: 'open',
+        created_at: '2026-12-01T00:02:00Z',
+        updated_at: '2026-12-01T00:02:00Z',
+        messages: [],
+      })
+      apiMock.deletePendingTicketAttachment.mockResolvedValue(undefined)
+
+      const wrapper = mountView()
+      await flushPromises()
+
+      await clickTab(wrapper, 'subsiteAdmin.tabs.tickets')
+      await wrapper.get('[data-testid="open-ticket-55"]').trigger('click')
+      await flushPromises()
+
+      expect(apiMock.fetchTicketAttachmentBlob).toHaveBeenCalledWith(55, 901, expect.any(AbortSignal))
+      const thumb = wrapper.get('[data-testid="subsite-ticket-message-attachments"] button.timeline-image-thumb')
+      await thumb.trigger('click')
+      await flushPromises()
+
+      const lightbox = document.body.querySelector('[data-testid="subsite-ticket-lightbox"]')
+      expect(lightbox).toBeTruthy()
+      const downloadLink = document.body.querySelector('[data-testid="subsite-ticket-lightbox-download"]') as HTMLAnchorElement | null
+      expect(downloadLink?.getAttribute('download')).toBe('error-shot.png')
+      const initialCloseBtn = document.body.querySelector('[data-testid="subsite-ticket-lightbox-close"]') as HTMLButtonElement | null
+      expect(document.activeElement).toBe(initialCloseBtn)
+      // Tab from close button wraps to download link inside the lightbox instead of getting trapped in BaseDialog
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+      expect(document.activeElement).toBe(downloadLink)
+      // Pressing Escape while lightbox is open must close ONLY the lightbox (not the underlying ticket dialog)
+      const escEvent = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      const docBubbleSpy = vi.fn()
+      document.addEventListener('keydown', docBubbleSpy)
+      try {
+        document.dispatchEvent(escEvent)
+      } finally {
+        document.removeEventListener('keydown', docBubbleSpy)
+      }
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="subsite-ticket-lightbox"]')).toBeNull()
+      expect(docBubbleSpy).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="ticket-reply-form"]').exists()).toBe(true)
+
+      // Re-open lightbox and verify close button works as well
+      await thumb.trigger('click')
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="subsite-ticket-lightbox"]')).toBeTruthy()
+      const closeBtn = document.body.querySelector('[data-testid="subsite-ticket-lightbox-close"]') as HTMLButtonElement | null
+      closeBtn?.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="subsite-ticket-lightbox"]')).toBeNull()
+
+      // Upload image in reply form and submit image-only reply
+      const replyPicker = wrapper.getComponent('[data-testid="ticket-reply-image-picker"]')
+      const file = new File([new Uint8Array([1, 2, 3])], 'reply.png', { type: 'image/png' })
+      replyPicker.vm.$emit('select', [file])
+      await flushPromises()
+      expect(apiMock.uploadTicketAttachment).toHaveBeenCalledWith(file, expect.any(AbortSignal))
+
+      await wrapper.get('[data-testid="ticket-reply-form"]').trigger('submit')
+      await flushPromises()
+      expect(apiMock.replyTicket).toHaveBeenCalledWith(55, { content: '', attachment_ids: [902] })
+
+      // Create ticket with image attachment
+      apiMock.uploadTicketAttachment.mockResolvedValueOnce({
+        id: 903,
+        file_name: 'new.png',
+        content_type: 'image/png',
+        size_bytes: 64,
+        width: 100,
+        height: 100,
+        created_at: '2026-12-01T00:02:00Z',
+      })
+      await wrapper.get('[data-testid="open-create-ticket-btn"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="create-ticket-subject-input"]').setValue('新建带图工单')
+      const createPicker = wrapper.getComponent('[data-testid="create-ticket-image-picker"]')
+      createPicker.vm.$emit('select', [file])
+      await flushPromises()
+      await wrapper.get('#create-subsite-ticket-form').trigger('submit')
+      await flushPromises()
+      expect(apiMock.createTicket).toHaveBeenCalledWith({
+        subject: '新建带图工单',
+        content: '',
+        attachment_ids: [903],
+      })
+
+      wrapper.unmount()
+    } finally {
+      URL.createObjectURL = origCreateObjectURL
+      URL.revokeObjectURL = origRevokeObjectURL
+    }
+  })
+
+  it('edits, safely previews, clears, and saves custom model plaza pricing description in brand tab', async () => {
+    apiMock.getBrand.mockResolvedValueOnce({
+      site_name: 'Partner Demo AI',
+      site_subtitle: 'Fast relay',
+      logo_url: '',
+      contact_url: 'https://support.example.test',
+      footer_text: 'Partner Footer',
+      model_plaza_description: '### 初始价格说明\n- **1R=1USD**',
+      show_main_announcements: true,
+    })
+    apiMock.updateBrand.mockImplementationOnce(async (payload: any) => ({
+      ...payload,
+    }))
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.brand')
+    await flushPromises()
+
+    const textarea = wrapper.get('[data-testid="brand-model-plaza-description"]')
+    expect((textarea.element as HTMLTextAreaElement).value).toBe('### 初始价格说明\n- **1R=1USD**')
+    expect(wrapper.get('[data-testid="brand-model-plaza-description-badge"]').text()).toContain(
+      'subsiteAdmin.brand.modelPlazaDescriptionCustomBadge',
+    )
+
+    // Update Markdown including an untrusted external image and switch to Preview
+    await textarea.setValue('### 分站定价\n- 按倍率 **1.2x** 折算\n![pixel](https://evil.example.test/beacon.png)')
+    await wrapper.get('[data-testid="brand-model-plaza-desc-preview-btn"]').trigger('click')
+    await flushPromises()
+
+    const preview = wrapper.get('[data-testid="brand-model-plaza-description-preview"]')
+    expect(preview.html()).toContain('分站定价')
+    expect(preview.html()).toContain('<strong>1.2x</strong>')
+    expect(preview.find('img').exists()).toBe(false)
+
+    // Save brand persists model_plaza_description
+    await wrapper.get('[data-testid="brand-save-btn"]').trigger('submit')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        site_name: 'Partner Demo AI',
+        model_plaza_description: '### 分站定价\n- 按倍率 **1.2x** 折算\n![pixel](https://evil.example.test/beacon.png)',
+      }),
+    )
+
+    // Clear resets badge to inherit-main and shows empty preview hint
+    await wrapper.get('[data-testid="brand-model-plaza-desc-clear-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="brand-model-plaza-description-badge"]').text()).toContain(
+      'subsiteAdmin.brand.modelPlazaDescriptionInheritBadge',
+    )
+    expect(wrapper.get('[data-testid="brand-model-plaza-description-preview"]').text()).toContain(
+      'subsiteAdmin.brand.modelPlazaDescriptionEmptyPreview',
+    )
+
+    wrapper.unmount()
+  })
+
+  it('guides novice users through apex HTTPS errors, inline DNS checks, URL cleaning, Step 2 verify failures, and prefilled support tickets', async () => {
+    apiMock.listDomains.mockResolvedValue({
+      items: [
+        {
+          id: 401,
+          subsite_id: 101,
+          domain: 'demo-apex.example',
+          verify_token: 'tok-401',
+          cert_status: 'error',
+          cert_error_code: 'dns_not_resolved',
+          cert_error: 'Domain DNS is not resolved yet; verify CNAME record propagation and retry',
+          is_primary: true,
+          status: 'active',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+        {
+          id: 402,
+          subsite_id: 101,
+          domain: 'pending.partner.example.test',
+          verify_token: 'tok-402',
+          cert_status: 'pending_dns',
+          is_primary: false,
+          status: 'pending',
+          created_at: '2026-10-01T00:00:00Z',
+          updated_at: '2026-10-02T00:00:00Z',
+        },
+      ],
+      cname_target: 'cname.example.test',
+    })
+    apiMock.checkDomainCNAME.mockResolvedValue({
+      domain: { id: 401, status: 'active', cert_status: 'error' },
+      matched: false,
+      cname_target: 'cname.example.test',
+      resolved_cname: '',
+      target_configured: true,
+      reason_code: 'cname_not_detected',
+      message: 'Not detected',
+    })
+    apiMock.verifyDomainDNS.mockResolvedValue({
+      verified: false,
+      reason_code: 'dns_not_matched',
+      domain: { id: 402, status: 'pending', cert_status: 'pending_dns' },
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+
+    // 1. Auto-resumed apex HTTPS error renders full troubleshooting card with apex warning + 3 fix steps + inline DNS check
+    expect(wrapper.find('[data-testid="wizard-step3-troubleshoot-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="troubleshoot-apex-warning"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="troubleshoot-fix-steps"]').exists()).toBe(true)
+
+    // Switch DNS provider inline to Aliyun -> host format updates from full domain to '@'
+    await wrapper.get('[data-testid="troubleshoot-provider-aliyun"]').trigger('click')
+    expect(wrapper.get('[data-testid="troubleshoot-dns-host"]').text()).toBe('@')
+
+    // Run inline DNS probe right inside Step 3 without navigating away
+    await wrapper.get('[data-testid="troubleshoot-check-dns-btn"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.checkDomainCNAME).toHaveBeenCalledWith(401)
+    expect(wrapper.get('[data-testid="troubleshoot-dns-check-result"]').text()).toContain(
+      'subsiteAdmin.domains.cnameNotDetected',
+    )
+
+    // 2. One-click support ticket pre-fills subject & diagnostic content
+    await wrapper.get('[data-testid="troubleshoot-support-ticket-btn"]').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('[data-testid="create-ticket-subject-input"]').element as HTMLInputElement).value).toBe(
+      'subsiteAdmin.domains.troubleshoot.supportTicketSubject',
+    )
+    expect((wrapper.get('[data-testid="create-ticket-content-input"]').element as HTMLTextAreaElement).value).toBe(
+      'subsiteAdmin.domains.troubleshoot.supportTicketTemplate',
+    )
+
+    // 3. One-click switch from failing apex domain to suggested subdomain in Step 1 + URL paste cleaner
+    await wrapper.get('[data-testid="troubleshoot-switch-subdomain-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="domain-wizard-step-1"]').exists()).toBe(true)
+    expect((wrapper.get('[data-testid="add-domain-input"]').element as HTMLInputElement).value).toBe('api.demo-apex.example')
+
+    await wrapper.get('[data-testid="add-domain-input"]').setValue('https://sub.demo-apex.example/login')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="domain-clean-url-hint"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="domain-clean-url-btn"]').trigger('click')
+    expect((wrapper.get('[data-testid="add-domain-input"]').element as HTMLInputElement).value).toBe('sub.demo-apex.example')
+
+    // 4. Step 2 verification failure renders persistent inline troubleshoot card with inline Check DNS button,
+    // and successful DNS check clears the stale failure card
+    await wrapper.get('[data-testid="resume-domain-402"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="domain-provider-guide"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="wizard-verify-dns-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="wizard-step2-troubleshoot-card"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="troubleshoot-step2-inline-probe"]').exists()).toBe(true)
+
+    apiMock.checkDomainCNAME.mockResolvedValueOnce({
+      domain: { id: 402, status: 'pending', cert_status: 'pending_dns' },
+      matched: true,
+      cname_target: 'cname.example.test',
+      resolved_cname: 'cname.example.test',
+      target_configured: true,
+      reason_code: 'cname_matched',
+      message: 'Matched',
+    })
+    await wrapper.get('[data-testid="troubleshoot-step2-inline-probe"] [data-testid="troubleshoot-check-dns-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="wizard-step2-troubleshoot-card"]').exists()).toBe(false)
+
+    // 5. FAQ accordion toggles answers cleanly
+    expect(wrapper.find('[data-testid="domain-faq-panel"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="domain-faq-item-apexDomain"]').trigger('click')
+    expect(wrapper.find('[data-testid="domain-faq-answer-apexDomain"]').exists()).toBe(true)
+
+    wrapper.unmount()
+  })
+
+  it('shows initial overview domain error alert & mobile alert dot before visiting Domains and deep-jumps directly to errored domain', async () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia
+
+    try {
+      apiMock.getOverview.mockResolvedValueOnce({
+        ...sampleOverview,
+        errored_domains_count: 1,
+      })
+      apiMock.listDomains.mockResolvedValue({
+        items: [
+          {
+            id: 601,
+            subsite_id: 101,
+            domain: 'pending-first.example.test',
+            verify_token: 'tok-601',
+            cert_status: 'pending_dns',
+            is_primary: false,
+            status: 'pending',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-02T00:00:00Z',
+          },
+          {
+            id: 602,
+            subsite_id: 101,
+            domain: 'broken-apex.example',
+            verify_token: 'tok-602',
+            cert_status: 'error',
+            cert_error_code: 'dns_not_resolved',
+            is_primary: true,
+            status: 'active',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-02T00:00:00Z',
+          },
+          {
+            id: 603,
+            subsite_id: 101,
+            domain: 'banned.example.test',
+            verify_token: 'tok-603',
+            cert_status: 'error',
+            is_primary: false,
+            status: 'disabled',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-02T00:00:00Z',
+          },
+        ],
+        cname_target: 'cname.example.test',
+      })
+
+      const wrapper = mountView()
+      await flushPromises()
+
+      // Immediately visible on Overview BEFORE domains have ever been fetched
+      expect(apiMock.listDomains).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="overview-domain-error-alert"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="mobile-section-switcher-btn"] .bg-error').exists()).toBe(true)
+
+      // Clicking "Fix Now" fetches domains ONCE and jumps straight to broken-apex.example (602), not pending-first (601)
+      await wrapper.get('[data-testid="overview-fix-domain-btn"]').trigger('click')
+      await flushPromises()
+      expect(apiMock.listDomains).toHaveBeenCalledTimes(1)
+      expect(wrapper.find('[data-testid="wizard-step3-troubleshoot-card"]').exists()).toBe(true)
+      expect(wrapper.get('[data-testid="domain-wizard-card"]').text()).toContain('broken-apex.example')
+
+      // Mobile expanded DNS card shows explicit field labels + apex hint; disabled domain omits empty action row
+      await wrapper.get('[data-testid="toggle-dns-domain-602"]').trigger('click')
+      const dnsPanelText = wrapper.get('[data-testid="domain-dns-details-602"]').text()
+      expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.name')
+      expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.value')
+      expect(dnsPanelText).toContain('subsiteAdmin.domains.apexRecordHint')
+      expect(wrapper.find('[data-testid="mobile-domain-card-603"] .border-t').exists()).toBe(false)
+
+      // Step 2 proactive apex tip shows on pending apex domain before verification fails
+      apiMock.listDomains.mockResolvedValueOnce({
+        items: [
+          {
+            id: 604,
+            subsite_id: 101,
+            domain: 'new-apex.example',
+            verify_token: 'tok-604',
+            cert_status: 'pending_dns',
+            is_primary: false,
+            status: 'pending',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-02T00:00:00Z',
+          },
+        ],
+        cname_target: 'cname.example.test',
+      })
+      await wrapper.get('[data-testid="subsite-refresh-btn"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="resume-domain-604"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="wizard-step2-apex-tip"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
+
+  it('renders dedicated single-level mobile domain cards and section switcher on narrow viewports', async () => {
+    const origMatchMedia = window.matchMedia
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })) as unknown as typeof window.matchMedia
+
+    try {
+      apiMock.listDomains.mockResolvedValue({
+        items: [
+          {
+            id: 501,
+            subsite_id: 101,
+            domain: 'mobile-apex.example',
+            verify_token: 'tok-501',
+            cert_status: 'error',
+            cert_error_code: 'dns_not_resolved',
+            is_primary: true,
+            status: 'active',
+            created_at: '2026-10-01T00:00:00Z',
+            updated_at: '2026-10-02T00:00:00Z',
+          },
+        ],
+        cname_target: 'cname.example.test',
+      })
+
+      const wrapper = mountView()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mobile-section-switcher-btn"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="subsite-refresh-btn"]').exists()).toBe(true)
+
+      await clickTab(wrapper, 'subsiteAdmin.tabs.domains')
+      expect(wrapper.find('[data-testid="mobile-domains-list"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="mobile-domain-card-501"]').exists()).toBe(true)
+      // Deduplicates error message when domain 501 is already active in Step 3 wizard above
+      expect(wrapper.get('[data-testid="domain-cert-error-501"]').text()).toContain(
+        'subsiteAdmin.domains.inWizardAboveHint',
+      )
+
+      // Expand DNS details inline in mobile card
+      await wrapper.get('[data-testid="toggle-dns-domain-501"]').trigger('click')
+      expect(wrapper.find('[data-testid="domain-dns-details-501"]').exists()).toBe(true)
+
+      wrapper.unmount()
+    } finally {
+      window.matchMedia = origMatchMedia
+    }
+  })
+})

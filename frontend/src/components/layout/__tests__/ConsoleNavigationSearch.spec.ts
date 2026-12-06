@@ -1,0 +1,216 @@
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { createI18n } from 'vue-i18n'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { useAuthStore } from '@/stores/auth'
+import { useAppStore } from '@/stores/app'
+import { useAdminSettingsStore } from '@/stores/adminSettings'
+import ConsoleNavigationSearch from '../ConsoleNavigationSearch.vue'
+
+// UModal teleports its content; render it in place so the palette can be driven.
+const ModalStub = {
+  props: ['open'],
+  emits: ['update:open'],
+  template: '<div v-if="open" data-test="palette"><slot name="content" /></div>'
+}
+
+let wrapper: VueWrapper | undefined
+
+async function render(role: 'user' | 'admin', simpleMode = false, userId = role === 'admin' ? 1 : 900001) {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const auth = useAuthStore()
+  auth.user = { id: userId, role } as NonNullable<typeof auth.user>
+  vi.spyOn(auth, 'isSimpleMode', 'get').mockReturnValue(simpleMode)
+  const app = useAppStore()
+  app.cachedPublicSettings = { payment_enabled: false, channel_monitor_enabled: false } as NonNullable<typeof app.cachedPublicSettings>
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
+  await router.push('/dashboard')
+  const push = vi.spyOn(router, 'push')
+  wrapper = mount(ConsoleNavigationSearch, {
+    // Reka only clicks a highlighted item that is connected to the document.
+    attachTo: document.body,
+    global: {
+      plugins: [pinia, router, createI18n({ legacy: false, locale: 'en', missingWarn: false, fallbackWarn: false, messages: { en: {} } })],
+      // Nuxt UI's UModal is the SFC Modal.vue; stubs match the component name.
+      stubs: { Modal: ModalStub }
+    }
+  })
+  // The trigger is the sidebar's UDashboardSearchButton; the palette also opens with Ctrl/⌘ K.
+  await pressCtrlK()
+  return { wrapper, push }
+}
+
+async function pressCtrlK() {
+  const wasOpen = !!wrapper?.find('[data-test="palette"]').exists()
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }))
+  // UDashboardSearch loads its modal and command palette lazily.
+  await vi.waitFor(() => {
+    expect(wrapper!.find('[data-test="palette"]').exists()).toBe(!wasOpen)
+    if (!wasOpen) expect(wrapper!.find('input').exists()).toBe(true)
+  })
+  await flushPromises()
+}
+
+async function search(term: string) {
+  await wrapper!.get('input').setValue(term)
+  await flushPromises()
+}
+
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = undefined
+  vi.restoreAllMocks()
+  localStorage.clear()
+  document.documentElement.classList.remove('dark')
+})
+
+describe('console navigation search', () => {
+  it('limits secondary administrators to anonymous usage and personal navigation', async () => {
+    const { wrapper, push } = await render('admin', false, 2)
+    expect(wrapper.text()).toContain('admin.usage.title')
+    expect(wrapper.text()).not.toContain('admin.users.title')
+    expect(wrapper.text()).not.toContain('admin.accounts.title')
+    expect(wrapper.text()).not.toContain('admin.settings.title')
+    await search('/admin/accounts')
+    await vi.waitFor(() => expect(wrapper.findAll('.console-search-result')).toHaveLength(0))
+    await wrapper.get('input').trigger('keydown.enter')
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('matches the sidebar by hiding users and retaining groups in simple admin mode', async () => {
+    const { wrapper } = await render('admin', true)
+    expect(wrapper.text()).not.toContain('admin.users.title')
+    expect(wrapper.text()).toContain('admin.groups.title')
+  })
+
+  it('does not expose admin or disabled feature destinations to a user', async () => {
+    const { wrapper } = await render('user')
+    expect(wrapper.text()).not.toContain('admin.accounts.title')
+    expect(wrapper.text()).not.toContain('nav.buySubscription')
+    expect(wrapper.text()).not.toContain('nav.channelStatus')
+    expect(wrapper.text()).toContain('nav.apiKeys')
+  })
+
+  it('filters admin destinations and navigates on Enter without triggering a business action', async () => {
+    const { wrapper, push } = await render('admin')
+    await search('/admin/accounts')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await wrapper.get('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(push).toHaveBeenCalledWith('/admin/accounts')
+    expect(wrapper.find('input').exists()).toBe(false)
+  })
+
+  it('keeps an empty query result open and ignores Enter', async () => {
+    const { wrapper, push } = await render('user')
+    await search('missing-destination')
+    await vi.waitFor(() => expect(wrapper.findAll('[data-slot="item"]')).toHaveLength(0))
+    await wrapper.get('input').trigger('keydown.enter')
+    expect(wrapper.find('input').exists()).toBe(true)
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('opens and closes with Ctrl+K (⌘K on macOS), also while typing', async () => {
+    const { wrapper } = await render('user')
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(true)
+    await pressCtrlK()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    await pressCtrlK()
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(true)
+    expect(wrapper.find('input').exists()).toBe(true)
+  })
+
+  it('finds settings sub-sections by brand keyword and deep-links to the section', async () => {
+    const { wrapper, push } = await render('admin')
+    await search('linuxdo')
+    const item = wrapper
+      .findAll('[data-slot="item"]')
+      .find((node) => node.text().includes('admin.settings.linuxdo.title'))
+    expect(item).toBeTruthy()
+    await item!.trigger('click')
+    await flushPromises()
+    expect(push).toHaveBeenCalledWith('/admin/settings?tab=security&section=settings-linuxdo')
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+  })
+
+  it('matches Chinese provider keywords in the settings group', async () => {
+    const { wrapper } = await render('admin')
+    await search('微信')
+    const labels = wrapper.findAll('[data-slot="item"]').map((node) => node.text())
+    expect(labels.some((label) => label.includes('admin.settings.wechatConnect.title'))).toBe(true)
+    expect(labels.some((label) => label.includes('admin.settings.payment.title'))).toBe(true)
+  })
+
+  it('does not expose settings sub-sections to users or observers', async () => {
+    const { wrapper } = await render('user')
+    await search('linuxdo')
+    const labels = wrapper.findAll('[data-slot="item"]').map((node) => node.text())
+    expect(labels.some((label) => label.includes('admin.settings.linuxdo.title'))).toBe(false)
+    expect(labels.some((label) => label.includes('admin.settings.wechatConnect.title'))).toBe(false)
+  })
+
+  it('finds operations pages and sub-pages while honoring the same feature flags', async () => {
+    const { wrapper, push } = await render('admin')
+    await search('/admin/account-ops/channels')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await wrapper.get('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(push).toHaveBeenCalledWith('/admin/account-ops/channels')
+    await pressCtrlK()
+    useAdminSettingsStore().opsMonitoringEnabled = false
+    await search('/admin/ops')
+    expect(wrapper.text()).not.toContain('admin.ops.title')
+    await search('/admin/channels/monitor')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+  })
+
+  it('never exposes operations results to a secondary administrator', async () => {
+    const { wrapper } = await render('admin', false, 2)
+    await search('/admin/request-captures')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+  })
+
+  it('switches the theme from the palette and closes it', async () => {
+    const { wrapper, push } = await render('user')
+    const dark = wrapper.findAll('[data-slot="item"]').find((item) => item.text().includes('admin.settings.siteTheme.modes.dark'))
+    expect(dark).toBeTruthy()
+    await dark!.trigger('click')
+    await flushPromises()
+    expect(document.documentElement.classList.contains('dark')).toBe(true)
+    expect(localStorage.getItem('theme')).toBe('dark')
+    expect(wrapper.find('[data-test="palette"]').exists()).toBe(false)
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('indexes /teams and /admin/teams and respects teams_enabled feature flag', async () => {
+    const { wrapper } = await render('admin')
+    await search('/teams')
+    expect(wrapper.text()).toContain('nav.teams')
+    await search('/admin/teams')
+    expect(wrapper.text()).toContain('nav.teamManagement')
+
+    useAppStore().cachedPublicSettings = { payment_enabled: false, channel_monitor_enabled: false, teams_enabled: false } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await search('/teams')
+    expect(wrapper.text()).not.toContain('nav.teams')
+  })
+
+  it('never exposes /subsite-admin or /subsite-apply on subsite domains or for subsite users', async () => {
+    const { wrapper } = await render('user')
+    const app = useAppStore()
+    const auth = useAuthStore()
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      subsite_self_apply_enabled: true,
+      subsite_id: 101,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    auth.user = { id: 900001, role: 'user', owns_subsite: true } as NonNullable<typeof auth.user>
+
+    await search('subsite')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('nav.subsiteAdmin')
+    expect(wrapper.text()).not.toContain('nav.openSubsite')
+  })
+})

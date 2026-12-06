@@ -1,0 +1,19 @@
+Sub2API 2.4.26 前后端一体包
+
+内容
+- sub2api-windows-amd64.exe：Windows x64 服务端，内嵌完整 Vue 前端
+- sub2api-linux-amd64：Linux x64 服务端，内嵌完整 Vue 前端
+- config.example.yaml：配置示例
+
+运行
+1. 准备 PostgreSQL 15+ 和 Redis 7+。
+2. 复制 config.example.yaml 为 config.yaml，并按实际数据库、缓存和监听端口修改。
+3. 设置应用所需的环境变量/密钥。生产环境请使用自己的安全密钥，不要复用示例值。
+4. 启动对应系统的程序。Windows PowerShell 示例：
+   .\sub2api-windows-amd64.exe
+   Linux 示例：
+   chmod +x ./sub2api-linux-amd64 && ./sub2api-linux-amd64
+5. 首次访问服务地址，按安装向导完成初始化。
+
+该包只包含 Sub2API 前后端程序，不包含 PostgreSQL、Redis 或反向代理。
+详细配置与升级说明见 README_CN.md 和项目 deploy/ 文档。

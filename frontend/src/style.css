@@ -1,0 +1,1566 @@
+@import 'tailwindcss';
+/* Nuxt runs with srcDir=app, so Tailwind v4 auto-detection only walks app/.
+   The legacy Vue app still lives in src/ — declare it explicitly or every
+   utility class used there (max-w-md, grid-cols-*, ...) is dropped in prod. */
+@source "../app";
+@source "../src";
+@import '@nuxt/ui';
+@import './styles/tailwind-v3-compat.css';
+@import './styles/nuxt-ui-theme.css';
+
+/* Same selector and specificity as v3 `darkMode: 'class'`: descendants of `.dark`.
+   Declared after @nuxt/ui, which defines `dark` as `&:where(.dark, .dark *)`. */
+@custom-variant dark (&:is(.dark *));
+
+/* OS-specific affordances: the layout remains shared, but touch, keyboard and
+   contrast behavior follows the device instead of forcing one desktop skin. */
+@media (pointer: coarse) {
+  html :is(button, a, [role='button'], [role='option'], [role='menuitem']) {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+/* Keep sidebar nav links optically anchored on hover; feedback comes from clean surface shift. */
+
+html[data-platform='ios'] :is(input, textarea, select),
+html[data-platform='android'] :is(input, textarea, select) {
+  /* Prevent mobile Safari/Chrome focus zoom and keep form rows readable. */
+  font-size: max(16px, 1rem);
+}
+
+html[data-platform='macos'] .console-search-trigger kbd,
+html[data-platform='ios'] .console-search-trigger kbd {
+  font-variant-ligatures: none;
+}
+
+/* ---- Platform layer (mobile-native baseline) ----
+   Touch, scroll and browser-chrome behaviour belongs to the device, not to the console skin,
+   so these are plain capability queries rather than platform classes. */
+
+/* iOS Safari and Android Chrome paint a translucent grey over any tapped element that has a
+   click handler. It is the loudest "this is a website" tell and it fights the :active feedback
+   below. Set once here; every tappable element then owns its own press state. */
+html {
+  -webkit-tap-highlight-color: transparent;
+  /* No font inflation when the phone turns landscape. */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+/* Pull-to-refresh and the whole-page rubber band are welcome on the marketing and legal
+   documents but wrong inside the console, which is an app shell with its own scroll areas.
+   So the root stays untouched and the shell opts out instead (see the console rule below). */
+
+/* Inputs under 16px make iOS Safari zoom the page on focus and never zoom back, which is why
+   projects reach for maximum-scale=1. This is the real fix. The data-platform rules at the top
+   of this file stay for desktop emulation; a coarse pointer is the device actually telling us.
+   Input font size is the one thing that stays gated: desktop keeps the smaller design size. */
+@media (pointer: coarse) {
+  :is(input, textarea, select):not([type='checkbox']):not([type='radio']):not([type='range']) {
+    font-size: max(16px, 1rem);
+  }
+}
+
+@media (max-width: 1023px) {
+  .btn:not([data-ignore-tap-target]):not([data-size='xs']),
+  button[data-tour]:not([data-ignore-tap-target]):not([data-size='xs']) {
+    min-height: 44px;
+  }
+}
+
+/* A tap never double-tap-zooms on a control, so the browser fires click immediately instead of
+   waiting 300ms to see whether a second tap arrives. Not gated by pointer type: a touchscreen
+   laptop reports a fine primary pointer and still gets tapped, and this is inert for a mouse. */
+:is(button, a, [role='button'], [role='option'], [role='menuitem'], [role='tab'], .btn, .tappable) {
+  touch-action: manipulation;
+}
+
+/* Text that is a control must not be selectable — a long-press otherwise raises the copy/share
+   callout. Body text, table cells, order numbers, keys and error messages stay selectable, so
+   this is never applied to body or to content elements. */
+:is(button, [role='button'], [role='tab'], [role='menuitem'], [role='option'], .btn, .tab, .tappable) {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Visually mask non-login secret inputs (such as API key paste fields) without
+   using type="password", which causes browser password managers to treat the
+   nearest preceding text/search input on the page as a login username/email. */
+.secret-mask-input {
+  -webkit-text-security: disc;
+}
+
+/* The console is an app shell: no pull-to-refresh hijacking its scroll, and a scroll area that
+   ends keeps the bounce inside itself instead of dragging the page behind it. */
+.console-signal,
+.console-frame,
+.console-shell {
+  overscroll-behavior: none;
+}
+
+.console-signal :is(.table-scroll-container, .signal-main, .tickets-list, .chat-messages, [data-scroll-container]) {
+  overscroll-behavior: contain;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+  }
+
+  .console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):active {
+    transform: none;
+  }
+
+  .page-enter-from {
+    transform: none;
+  }
+
+  .animate-pulse-slow,
+  .animate-shimmer {
+    animation: none;
+  }
+}
+
+/* A short, low-contrast cross-fade keeps the Studio Blue day/night switch from
+   flashing white or black. It only runs while the root class is present and
+   never changes layout or transform, so tables and mobile panels stay still. */
+html.theme-transitioning,
+html.theme-transitioning body,
+html.theme-transitioning :is(.console-frame, .console-sidebar, .console-topbar, .signal-main, .bg-default, .bg-elevated) {
+  transition: background-color 240ms var(--cb-ease-out), color 240ms var(--cb-ease-out), border-color 240ms var(--cb-ease-out), box-shadow 240ms var(--cb-ease-out), fill 240ms var(--cb-ease-out), stroke 240ms var(--cb-ease-out) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html.theme-transitioning,
+  html.theme-transitioning * {
+    transition: none !important;
+  }
+}
+
+/* A day/night switch the visitor asks for (useSiteTheme.ts) cross-fades the whole page with the View
+   Transitions API: the old frame stays fully opaque underneath and the new frame fades in on top. Normal
+   blending (the default is plus-lighter) means no dip in brightness, and nothing is ever half themed. The fade
+   runs on the compositor, so the charts snap to their final state instead of repainting
+   every frame. The soft, symmetric curve keeps the switch gentle rather than a sudden flash. */
+html[data-theme-switching]::view-transition {
+  pointer-events: none;
+}
+
+/* Elements land on their new colours at once; the fade above is the only thing that animates, so there is no
+   second, per-element colour transition to recalculate styles on every frame underneath it. */
+html[data-theme-switching] *,
+html[data-theme-switching] *::before,
+html[data-theme-switching] *::after {
+  transition: none !important;
+}
+
+html[data-theme-switching]::view-transition-group(root),
+html[data-theme-switching]::view-transition-old(root) {
+  animation: none;
+}
+
+html[data-theme-switching]::view-transition-old(root),
+html[data-theme-switching]::view-transition-new(root) {
+  mix-blend-mode: normal;
+}
+
+html[data-theme-switching]::view-transition-new(root) {
+  animation: theme-switch-fade-in 300ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+@keyframes theme-switch-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* Press feedback belongs to every input type: a native control reacts when the finger lands, not
+   when it lifts. Kept outside the hover query below so touch devices get it too. */
+.console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]) {
+  transition: transform var(--cb-t-fast) var(--cb-ease-press), background-color var(--cb-t-fast) ease, color var(--cb-t-fast) ease, border-color var(--cb-t-fast) ease;
+}
+
+.console-signal :where(button:not(:disabled), a, [role='button']):not([data-no-lift]):active {
+  transform: scale(var(--cb-press));
+}
+
+.page-enter-active {
+  transition:
+    opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.page-leave-active {
+  transition: opacity 90ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.page-enter-from {
+  opacity: 0;
+  transform: translateY(4px);
+}
+
+.page-leave-to {
+  opacity: 0;
+}
+
+/* Pure-opacity crossfade between public views and the console shell (no transform so fixed headers stay intact). */
+.shell-fade-enter-active {
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.shell-fade-leave-active {
+  transition: opacity 80ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+.shell-fade-enter-from,
+.shell-fade-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .page-enter-active,
+  .page-leave-active,
+  .shell-fade-enter-active,
+  .shell-fade-leave-active {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+}
+
+@media (forced-colors: active) {
+  :is(button, a, input, textarea, select, [role='button']) {
+    forced-color-adjust: auto;
+  }
+  .console-sidebar [data-slot='link'][aria-current='page'] {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
+@theme {
+  --color-primary-50: rgb(var(--c-primary-50));
+  --color-primary-100: rgb(var(--c-primary-100));
+  --color-primary-200: rgb(var(--c-primary-200));
+  --color-primary-300: rgb(var(--c-primary-300));
+  --color-primary-400: rgb(var(--c-primary-400));
+  --color-primary-500: rgb(var(--c-primary-500));
+  --color-primary-600: rgb(var(--c-primary-600));
+  --color-primary-700: rgb(var(--c-primary-700));
+  --color-primary-800: rgb(var(--c-primary-800));
+  --color-primary-900: rgb(var(--c-primary-900));
+  --color-primary-950: rgb(var(--c-primary-950));
+
+  --color-accent-50: #f8fafc;
+  --color-accent-100: #f1f5f9;
+  --color-accent-200: #e2e8f0;
+  --color-accent-300: #cbd5e1;
+  --color-accent-400: #94a3b8;
+  --color-accent-500: #64748b;
+  --color-accent-600: #475569;
+  --color-accent-700: #334155;
+  --color-accent-800: #1e293b;
+  --color-accent-900: #0f172a;
+  --color-accent-950: #020617;
+
+  --color-dark-50: #d9dfe9;
+  --color-dark-100: #c4cbd7;
+  --color-dark-200: #b2bac8;
+  --color-dark-300: #9fa8ba;
+  --color-dark-400: #8791a4;
+  --color-dark-500: #697285;
+  --color-dark-600: #4d5669;
+  --color-dark-700: #2b313e;
+  --color-dark-800: #212631;
+  --color-dark-900: #1c2029;
+  --color-dark-950: #15181f;
+
+  --font-sans:
+    system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto,
+    Helvetica Neue, Arial, PingFang SC, Hiragino Sans GB, Microsoft YaHei,
+    sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --shadow-glass: 0 8px 32px rgba(0, 0, 0, 0.08);
+  --shadow-glass-sm: 0 4px 16px rgba(0, 0, 0, 0.06);
+  --shadow-glow: 0 0 20px rgb(var(--c-primary-600) / 0.22);
+  --shadow-glow-lg: 0 0 40px rgb(var(--c-primary-700) / 0.28);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.06);
+  --shadow-card-hover:
+    0 8px 16px rgba(23, 23, 22, 0.09), 0 0 0 1px rgba(23, 23, 22, 0.12);
+  --shadow-inner-glow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+
+  --background-image-gradient-radial: radial-gradient(var(--tw-gradient-stops));
+  --background-image-gradient-primary: linear-gradient(
+    135deg,
+    rgb(var(--c-primary-500)) 0%,
+    rgb(var(--c-primary-600)) 55%,
+    rgb(var(--c-primary-700)) 100%
+  );
+  --background-image-gradient-dark: linear-gradient(
+    135deg,
+    #1e293b 0%,
+    #0f172a 100%
+  );
+  --background-image-gradient-glass: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.1) 0%,
+    rgba(255, 255, 255, 0.05) 100%
+  );
+  --background-image-mesh-gradient:
+    radial-gradient(at 40% 20%, rgba(59, 130, 246, 0.1) 0px, transparent 50%),
+    radial-gradient(at 80% 0%, rgba(99, 102, 241, 0.07) 0px, transparent 50%),
+    radial-gradient(at 0% 50%, rgba(14, 165, 233, 0.05) 0px, transparent 50%);
+
+  --animate-fade-in: fadeIn 0.3s ease-out;
+  --animate-slide-up: slideUp 0.3s ease-out;
+  --animate-slide-down: slideDown 0.3s ease-out;
+  --animate-scale-in: scaleIn 0.2s ease-out;
+  --animate-pulse-slow: pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  --animate-shimmer: shimmer 2s linear infinite;
+
+  --radius-4xl: 2rem;
+
+  @keyframes fadeIn {
+    0% {
+      opacity: 0;
+    }
+    100% {
+      opacity: 1;
+    }
+  }
+  @keyframes slideUp {
+    0% {
+      opacity: 0;
+      transform: translateY(10px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes slideDown {
+    0% {
+      opacity: 0;
+      transform: translateY(-10px);
+    }
+    100% {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+  @keyframes scaleIn {
+    0% {
+      opacity: 0;
+      transform: scale(0.95);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  @keyframes shimmer {
+    0% {
+      background-position: -200% 0;
+    }
+    100% {
+      background-position: 200% 0;
+    }
+  }
+}
+
+/*
+  The default border color has changed to `currentcolor` in Tailwind CSS v4,
+  so we've added these compatibility styles to make sure everything still
+  looks the same as it did with Tailwind CSS v3.
+
+  If we ever want to remove these styles, we need to add an explicit border
+  color utility to any element that depends on these defaults.
+*/
+@layer base {
+  *,
+  ::after,
+  ::before,
+  ::backdrop,
+  ::file-selector-button {
+    border-color: var(--color-gray-200, currentcolor);
+  }
+}
+
+/*
+  Legacy component classes for pages not yet on Nuxt UI components. Sizes are unchanged;
+  colours, radius and shadows follow the Nuxt UI tokens (UButton / UInput / UCard / UModal),
+  so the Appearance settings (primary, neutral, radius) reach these pages too and the night
+  theme keeps its Obsidian Graphite palette through the same tokens. No lift, glow, blur or gradients.
+*/
+@utility btn {
+  /* ============ 按钮样式 ============ */
+  @apply inline-flex items-center justify-center gap-2;
+  @apply rounded-md px-4 py-2.5 text-sm font-medium;
+  @apply transition-colors duration-150;
+  @apply focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary;
+  @apply disabled:cursor-not-allowed disabled:opacity-75;
+}
+
+@utility btn-primary {
+  @apply bg-primary text-inverted shadow-none;
+  @apply hover:bg-primary/75;
+}
+
+@utility btn-secondary {
+  @apply bg-default text-default;
+  @apply border border-accented;
+  @apply shadow-none hover:bg-elevated;
+}
+
+@utility btn-ghost {
+  @apply bg-transparent text-default;
+  @apply hover:bg-elevated;
+}
+
+@utility btn-danger {
+  @apply bg-red-600 text-white shadow-none;
+  @apply hover:bg-red-700;
+}
+
+@utility btn-success {
+  @apply bg-emerald-600 text-white shadow-none;
+  @apply hover:bg-emerald-700;
+}
+
+@utility btn-warning {
+  @apply bg-amber-600 text-white shadow-none;
+  @apply hover:bg-amber-700;
+}
+
+@utility btn-stripe {
+  @apply bg-[#635bff] text-white shadow-md shadow-[#635bff]/25;
+  @apply hover:bg-[#5851ea] hover:shadow-lg hover:shadow-[#635bff]/30;
+  @apply dark:bg-[#7a73ff] dark:shadow-[#7a73ff]/20;
+  @apply dark:hover:bg-[#635bff];
+}
+
+@utility btn-airwallex {
+  @apply bg-[#14171A] text-white shadow-md shadow-emerald-500/20;
+  @apply hover:bg-[#20252a] hover:shadow-lg hover:shadow-emerald-500/25;
+  @apply dark:bg-[#7AF0C4] dark:text-gray-950 dark:shadow-emerald-500/20;
+  @apply dark:hover:bg-[#62d9ad];
+}
+
+@utility btn-alipay {
+  @apply bg-[#00AEEF] text-white shadow-md shadow-[#00AEEF]/25;
+  @apply hover:bg-[#009dd6] hover:shadow-lg hover:shadow-[#00AEEF]/30;
+  @apply active:bg-[#008cbe];
+  @apply dark:shadow-[#00AEEF]/20;
+}
+
+@utility btn-wxpay {
+  @apply bg-[#2BB741] text-white shadow-md shadow-[#2BB741]/25;
+  @apply hover:bg-[#24a038] hover:shadow-lg hover:shadow-[#2BB741]/30;
+  @apply active:bg-[#1d8a2f];
+  @apply dark:shadow-[#2BB741]/20;
+}
+
+@utility btn-sm {
+  @apply rounded-md px-3 py-1.5 text-xs;
+}
+
+@utility btn-md {
+  @apply rounded-md px-4 py-2 text-sm;
+}
+
+@utility btn-lg {
+  @apply rounded-md px-6 py-3 text-base;
+}
+
+@utility btn-icon {
+  @apply rounded-md p-2.5;
+}
+
+@utility input {
+  /* ============ 输入框样式 ============ */
+  @apply w-full rounded-md px-4 py-2.5 text-sm;
+  @apply bg-default;
+  @apply border border-accented;
+  @apply text-highlighted;
+  @apply placeholder:text-dimmed;
+  @apply transition-colors duration-150;
+  @apply focus:border-primary focus:outline-hidden focus:ring-1 focus:ring-primary;
+  @apply disabled:cursor-not-allowed disabled:opacity-75;
+
+  /* 原生下拉统一外观：去掉系统箭头，换成与 Select 组件一致的下拉指示 */
+  &:is(select) {
+    @apply cursor-pointer appearance-none bg-no-repeat pr-10;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-position: right 0.85rem center;
+    background-size: 1rem 1rem;
+  }
+
+  .dark &:is(select) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  &:is(select)::-ms-expand {
+    display: none;
+  }
+
+  .dark &[type='date'] {
+    color-scheme: dark;
+  }
+
+  .dark &[type='time'] {
+    color-scheme: dark;
+  }
+
+  .dark &[type='datetime-local'] {
+    color-scheme: dark;
+  }
+
+  .dark &[type='month'] {
+    color-scheme: dark;
+  }
+
+  .dark &[type='week'] {
+    color-scheme: dark;
+  }
+}
+
+@utility input-error {
+  @apply border-error focus:border-error focus:ring-error;
+}
+
+@utility input-label {
+  @apply mb-1.5 block text-sm font-medium text-highlighted;
+}
+
+@utility input-hint {
+  @apply mt-1 text-xs text-muted;
+}
+
+@utility input-error-text {
+  @apply mt-1 text-xs text-error;
+}
+
+/* Former glass effects: plain surfaces now (no blur, no tinted shadow). */
+@utility glass {
+  /* ============ 玻璃效果 ============ */
+  @apply bg-default;
+}
+
+@utility glass-card {
+  @apply bg-default rounded-lg border border-default;
+}
+
+@utility card {
+  /* ============ 卡片样式 ============ */
+  @apply bg-default rounded-lg border border-default;
+  @apply transition-colors duration-150;
+}
+
+@utility card-hover {
+  @apply hover:border-accented;
+}
+
+@utility card-glass {
+  @apply bg-default border border-default;
+}
+
+@utility card-header {
+  @apply border-b border-default;
+  @apply px-6 py-4;
+}
+
+@utility card-body {
+  @apply p-6;
+}
+
+@utility card-footer {
+  @apply border-t border-default;
+  @apply px-6 py-4;
+}
+
+@utility stat-card {
+  /* ============ 统计卡片 ============ */
+  @apply card p-5;
+  @apply flex items-start gap-4;
+}
+
+@utility stat-icon {
+  @apply h-12 w-12 rounded-xl;
+  @apply flex items-center justify-center;
+  @apply text-xl;
+}
+
+@utility stat-icon-primary {
+  @apply bg-primary-100 text-primary-600 dark:bg-primary-900/30 dark:text-primary-400;
+}
+
+@utility stat-icon-success {
+  @apply bg-emerald-100 text-emerald-600 dark:bg-emerald-900/30 dark:text-emerald-400;
+}
+
+@utility stat-icon-warning {
+  @apply bg-amber-100 text-amber-600 dark:bg-amber-900/30 dark:text-amber-400;
+}
+
+@utility stat-icon-danger {
+  @apply bg-red-100 text-red-600 dark:bg-red-900/30 dark:text-red-400;
+}
+
+@utility stat-value {
+  @apply text-2xl font-semibold text-highlighted truncate;
+}
+
+@utility stat-label {
+  @apply text-sm text-muted;
+}
+
+@utility stat-trend {
+  @apply mt-1 flex items-center gap-1 text-xs font-medium;
+}
+
+@utility stat-trend-up {
+  @apply text-emerald-600 dark:text-emerald-400;
+}
+
+@utility stat-trend-down {
+  @apply text-red-600 dark:text-red-400;
+}
+
+/* ============ Shared record / ledger patterns ============ */
+/* One card shell for record lists: same edge, radius and quiet depth everywhere.
+   Prefer this over re-declaring border + radius + shadow per page. */
+@utility surface-card {
+  @apply card;
+  box-shadow: var(--app-shadow-card);
+}
+
+/* Hairlines between records. A list owns its own dividers so the card does not. */
+@utility record-divide {
+  @apply divide-y divide-default;
+}
+
+/* Circular icon plate at the start of a record row. */
+@utility icon-orb {
+  @apply flex size-9 shrink-0 items-center justify-center rounded-full;
+  background-color: var(--ui-bg-elevated);
+  color: var(--ui-text-muted);
+}
+
+/* Ledger tones. Each tone is self-contained so utilities never fight each other. */
+@utility icon-orb-positive {
+  @apply icon-orb;
+  background-color: color-mix(in oklab, var(--app-amount-positive) 14%, transparent);
+  color: var(--app-amount-positive);
+}
+
+@utility icon-orb-negative {
+  @apply icon-orb;
+  background-color: var(--ui-bg-elevated);
+  color: var(--ui-text-highlighted);
+}
+
+@utility icon-orb-reversal {
+  @apply icon-orb;
+  background-color: color-mix(in oklab, var(--app-amount-reversal) 14%, transparent);
+  color: var(--app-amount-reversal);
+}
+
+@utility icon-orb-pending {
+  @apply icon-orb;
+  background-color: var(--ui-bg-elevated);
+  color: var(--app-amount-pending);
+}
+
+@utility icon-orb-neutral {
+  @apply icon-orb;
+}
+
+/* Icon plate used by stat / page-card leads (was copied into every admin view). */
+@utility icon-orb-primary {
+  @apply rounded-full bg-primary/10 p-2.5 text-primary ring ring-inset ring-primary/25;
+}
+
+/* Signed amounts: the sign and the colour carry the meaning, the digits stay quiet. */
+@utility amount {
+  @apply font-semibold tabular-nums whitespace-nowrap;
+}
+
+@utility amount-positive {
+  color: var(--app-amount-positive);
+}
+
+@utility amount-negative {
+  color: var(--app-amount-negative);
+}
+
+@utility amount-reversal {
+  color: var(--app-amount-reversal);
+}
+
+@utility amount-pending {
+  color: var(--app-amount-pending);
+}
+
+@utility table-container {
+  /* ============ 表格样式 ============ */
+  @apply overflow-x-auto rounded-lg border border-default;
+}
+
+@utility table {
+  @apply w-full text-sm;
+
+  & th {
+    @apply px-4 py-3.5 text-left font-semibold;
+    @apply text-highlighted;
+    @apply bg-transparent;
+    @apply border-b border-default;
+  }
+
+  & td {
+    @apply px-4 py-4;
+    @apply text-muted;
+    @apply border-b border-default;
+  }
+
+  & tr:last-child td {
+    @apply border-b-0;
+  }
+
+  & tbody tr {
+    @apply transition-colors duration-150;
+    @apply hover:bg-elevated/50;
+  }
+}
+
+@utility badge {
+  /* ============ 徽章样式 ============ */
+  @apply inline-flex items-center gap-1;
+  @apply rounded-md px-2 py-0.5 text-xs font-medium;
+}
+
+@utility badge-primary {
+  @apply bg-primary-100 text-primary-700 dark:bg-primary-900/30 dark:text-primary-400;
+}
+
+@utility badge-success {
+  @apply bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400;
+}
+
+@utility badge-warning {
+  @apply bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400;
+}
+
+@utility badge-danger {
+  @apply bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400;
+}
+
+@utility badge-gray {
+  @apply bg-gray-100 text-gray-700 dark:bg-dark-700 dark:text-dark-300;
+}
+
+@utility badge-purple {
+  @apply bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400;
+}
+
+@utility dropdown {
+  /* ============ 下拉菜单 ============ */
+  @apply absolute z-50;
+  @apply bg-default;
+  @apply rounded-md;
+  @apply ring ring-default;
+  @apply shadow-lg;
+  @apply py-1;
+  @apply origin-top-right animate-scale-in;
+}
+
+@utility dropdown-item {
+  @apply px-4 py-2 text-sm;
+  @apply text-default;
+  @apply hover:bg-elevated/50 hover:text-highlighted;
+  @apply cursor-pointer transition-colors;
+  @apply flex items-center gap-2;
+}
+
+@utility modal-overlay {
+  /* ============ 模态框 ============ */
+  /* UModal: a light veil (no blur), a white panel with a hairline ring and one soft shadow. */
+  @apply fixed inset-0 z-50;
+  @apply bg-elevated/75 dark:bg-black/65;
+  @apply flex items-center justify-center p-2 sm:p-4;
+}
+
+@utility modal-content {
+  @apply w-full;
+  /* dvh, not vh: with the URL bar showing, 95vh is taller than the visible area, so a tall dialog's
+     own footer sat under the browser chrome. max-height only clamps, so nothing shifts. */
+  @apply max-h-[95dvh] sm:max-h-[90dvh];
+  @apply bg-default;
+  @apply rounded-lg;
+  @apply ring ring-default;
+  @apply flex flex-col overflow-hidden;
+  @apply shadow-lg;
+
+  .modal-enter-active & {
+    transition:
+      transform 240ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  .modal-leave-active & {
+    transition:
+      transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  .modal-enter-from & {
+    transform: scale(0.96) translateY(8px);
+    opacity: 0;
+  }
+
+  .modal-leave-to & {
+    transform: scale(0.97) translateY(4px);
+    opacity: 0;
+  }
+
+  .modal-enter-to & {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  .modal-leave-from & {
+    transform: scale(1);
+    opacity: 1;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .modal-enter-active & {
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+      transition-delay: 0ms;
+    }
+
+    .modal-leave-active & {
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+      transition-delay: 0ms;
+    }
+
+    .modal-enter-from & {
+      transform: none;
+    }
+
+    .modal-leave-to & {
+      transform: none;
+    }
+  }
+}
+
+@utility modal-header {
+  @apply px-5 pb-4 pt-5;
+  @apply sm:px-6;
+  @apply flex items-center justify-between gap-3;
+  @apply flex-shrink-0;
+  @apply border-b border-default;
+}
+
+@utility modal-title {
+  @apply text-base font-semibold text-highlighted;
+}
+
+@utility modal-body {
+  @apply px-5 py-4;
+  @apply sm:px-6 sm:py-5;
+  @apply flex-1 overflow-y-auto;
+}
+
+@utility modal-footer {
+  @apply px-5 pb-5 pt-4;
+  @apply sm:px-6;
+  @apply flex items-center justify-end gap-3;
+  @apply flex-shrink-0;
+  @apply border-t border-default;
+}
+
+@utility modal-open {
+  /* 防止body滚动的工具类 */
+  &:is(body) {
+    overflow: hidden;
+  }
+}
+
+@utility modal-enter-active {
+  transition: opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+
+  & .modal-content {
+    transition:
+      transform 240ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    transition-delay: 0ms;
+    & .modal-content {
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+      transition-delay: 0ms;
+    }
+  }
+}
+
+@utility modal-leave-active {
+  transition: opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+
+  & .modal-content {
+    transition:
+      transform 160ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+      opacity 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+    transition-delay: 0ms;
+    & .modal-content {
+      transition: opacity 120ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+      transition-delay: 0ms;
+    }
+  }
+}
+
+@utility modal-enter-from {
+  opacity: 0;
+
+  & .modal-content {
+    transform: scale(0.96) translateY(8px);
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    & .modal-content {
+      transform: none;
+    }
+  }
+}
+
+@utility modal-leave-to {
+  opacity: 0;
+
+  & .modal-content {
+    transform: scale(0.97) translateY(4px);
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    & .modal-content {
+      transform: none;
+    }
+  }
+}
+
+@utility modal-enter-to {
+  & .modal-content {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@utility modal-leave-from {
+  & .modal-content {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@utility dialog-overlay {
+  /* ============ Dialog ============ */
+  @apply fixed inset-0 z-50;
+  @apply bg-elevated/75 dark:bg-black/60;
+  @apply flex items-center justify-center p-4;
+}
+
+@utility dialog-container {
+  @apply flex w-full flex-col;
+  @apply max-h-[90dvh];
+  @apply rounded-lg bg-default ring ring-default;
+  @apply shadow-lg;
+}
+
+@utility dialog-header {
+  @apply border-b border-default px-6 py-4;
+  @apply flex items-center justify-between;
+}
+
+@utility dialog-body {
+  @apply overflow-y-auto px-6 py-4;
+}
+
+@utility dialog-footer {
+  @apply border-t border-default px-6 py-4;
+  @apply flex items-center justify-end gap-3;
+}
+
+@utility toast {
+  /* ============ Toast 通知 ============ */
+  @apply fixed right-4 top-4 z-100;
+  @apply min-w-[320px] max-w-md;
+  @apply bg-default ring ring-default;
+  @apply rounded-lg shadow-lg;
+  @apply border-l-4;
+  @apply p-4;
+  transition:
+    transform 220ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)),
+    opacity 200ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+
+  @starting-style {
+    opacity: 0;
+    transform: translateX(20px);
+  }
+}
+
+@utility toast-success {
+  @apply border-l-emerald-500;
+}
+
+@utility toast-error {
+  @apply border-l-red-500;
+}
+
+@utility toast-warning {
+  @apply border-l-amber-500;
+}
+
+@utility toast-info {
+  @apply border-l-primary-500;
+}
+
+@utility page-header {
+  /* ============ 页面头部 ============ */
+  @apply mb-6;
+}
+
+@utility page-title {
+  @apply text-xl font-semibold text-highlighted;
+}
+
+@utility page-description {
+  @apply mt-1 text-sm text-muted;
+}
+
+@utility empty-state {
+  /* ============ 空状态 ============ */
+  @apply flex flex-col items-center justify-center px-4 py-12;
+  @apply text-center;
+}
+
+@utility empty-state-icon {
+  @apply mb-4 h-16 w-16;
+  @apply text-dimmed;
+}
+
+@utility empty-state-title {
+  @apply mb-1 text-base font-medium text-highlighted;
+}
+
+@utility empty-state-description {
+  @apply max-w-sm text-sm text-muted;
+}
+
+@utility spinner {
+  /* ============ 加载状态 ============ */
+  @apply h-5 w-5 rounded-full border-2 border-current border-t-transparent;
+  @apply animate-spin;
+}
+
+@utility skeleton {
+  @apply animate-pulse rounded-sm bg-elevated;
+}
+
+@utility divider {
+  /* ============ 分隔线 ============ */
+  @apply my-4 h-px bg-border;
+}
+
+@utility tabs {
+  /* ============ 标签页 ============ */
+  @apply flex gap-1 p-1;
+  @apply rounded-lg bg-elevated;
+}
+
+@utility tab {
+  @apply rounded-md px-4 py-2 text-sm font-medium;
+  @apply text-muted;
+  @apply transition-colors duration-150;
+  @apply hover:text-highlighted;
+}
+
+@utility tab-active {
+  @apply bg-default;
+  @apply text-highlighted;
+  @apply shadow-xs;
+}
+
+@utility progress {
+  /* ============ 进度条 ============ */
+  @apply h-2 overflow-hidden rounded-full bg-accented;
+}
+
+@utility progress-bar {
+  @apply h-full w-full bg-primary;
+  transform-origin: left;
+  transition-property: transform;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1));
+}
+
+@utility switch {
+  /* ============ 开关 ============ */
+  @apply relative h-6 w-11 cursor-pointer rounded-full;
+  @apply bg-accented;
+  @apply transition-colors duration-200;
+}
+
+@utility switch-active {
+  @apply bg-primary;
+
+  & .switch-thumb {
+    @apply translate-x-5;
+  }
+}
+
+@utility switch-thumb {
+  @apply absolute left-0.5 top-0.5 h-5 w-5 rounded-full;
+  @apply bg-white shadow-xs;
+  @apply transition-transform duration-200;
+
+  .switch-active & {
+    @apply translate-x-5;
+  }
+}
+
+@utility code {
+  /* ============ 代码块 ============ */
+  @apply font-mono text-sm;
+  @apply bg-muted ring ring-inset ring-muted;
+  @apply rounded-md px-1.5 py-0.5;
+  @apply text-highlighted;
+}
+
+@utility code-block {
+  @apply font-mono text-sm;
+  @apply bg-gray-900 text-gray-100;
+  @apply overflow-x-auto rounded-xl p-4;
+}
+
+@utility tour-step-description {
+  /* ============ Tour Description ============ */
+  @apply space-y-3 text-sm leading-relaxed text-gray-700 dark:text-gray-200;
+
+  & ul {
+    @apply list-disc pl-5;
+  }
+
+  & ol {
+    @apply list-decimal pl-5;
+  }
+
+  & li + li {
+    @apply mt-1;
+  }
+}
+
+@utility tour-info-box {
+  @apply rounded-md border-l-4 border-blue-500 bg-blue-50 px-3 py-2 text-xs text-blue-900;
+  @apply dark:border-blue-400 dark:bg-blue-950/40 dark:text-blue-200;
+}
+
+@utility tour-success-box {
+  @apply rounded-md border-l-4 border-emerald-500 bg-emerald-50 px-3 py-2 text-xs text-emerald-900;
+  @apply dark:border-emerald-400 dark:bg-emerald-950/40 dark:text-emerald-200;
+}
+
+@utility tour-warning-box {
+  @apply rounded-md border-l-4 border-amber-500 bg-amber-50 px-3 py-2 text-xs text-amber-900;
+  @apply dark:border-amber-400 dark:bg-amber-950/40 dark:text-amber-200;
+}
+
+@utility tour-error-box {
+  @apply rounded-md border-l-4 border-red-500 bg-red-50 px-3 py-2 text-xs text-red-900;
+  @apply dark:border-red-400 dark:bg-red-950/40 dark:text-red-200;
+}
+
+@utility table-wrapper {
+  /* ============ 表格页面布局优化 ============ */
+  /* 表格容器 - 默认仅支持水平滚动 */
+  overflow-x: auto;
+
+  /* 表头固定时添加底部阴影，增强视觉层次 */
+  & thead.sticky {
+    box-shadow: 0 1px 3px 0 rgb(0 0 0 / 0.1);
+  }
+}
+
+@utility text-gradient {
+  /* Formerly a gradient; plain highlighted text now. */
+  @apply text-highlighted;
+}
+
+@utility scrollbar-hide {
+  /* 隐藏滚动条 */
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility safe-top {
+  /* 安全区域 */
+  padding-top: env(safe-area-inset-top);
+}
+
+@utility safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+@layer base {
+  :root {
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --cb-ease-out: var(--ease-out);
+    --cb-ease-press: cubic-bezier(0.3, 0, 0.2, 1);
+    --cb-t-fast: 140ms;
+    --cb-t-base: 220ms;
+    --cb-lift: -1px;
+    --cb-press: 0.97;
+    /* Default Studio Blue scale (light/dark fallback before useSiteTheme runs). */
+    --c-primary-50: 239 246 255;
+    --c-primary-100: 219 234 254;
+    --c-primary-200: 190 219 255;
+    --c-primary-300: 142 197 255;
+    --c-primary-400: 81 162 255;
+    --c-primary-500: 43 127 255;
+    --c-primary-600: 21 93 252;
+    --c-primary-700: 20 71 230;
+    --c-primary-800: 25 60 184;
+    --c-primary-900: 28 57 142;
+    --c-primary-950: 22 36 86;
+  }
+
+  * {
+    border-color: var(--ui-border);
+  }
+
+  html {
+    @apply scroll-smooth antialiased;
+    color-scheme: light;
+  }
+
+  .dark {
+    color-scheme: dark;
+    --c-primary-50: 239 246 255;
+    --c-primary-100: 219 234 254;
+    --c-primary-200: 190 219 255;
+    --c-primary-300: 142 197 255;
+    --c-primary-400: 81 162 255;
+    --c-primary-500: 43 127 255;
+    --c-primary-600: 21 93 252;
+    --c-primary-700: 20 71 230;
+    --c-primary-800: 25 60 184;
+    --c-primary-900: 28 57 142;
+    --c-primary-950: 22 36 86;
+  }
+
+  body {
+    /* svh, not vh: 100vh is the tallest viewport (browser chrome collapsed), so on a phone the body
+       is taller than the visible area on load and the page scrolls a few pixels for no reason. */
+    @apply min-h-svh text-default;
+    background: var(--app-page-bg);
+  }
+
+  /* 自定义滚动条 - 仅针对 Firefox，避免 Chrome 取消 webkit 的全局定制 */
+  @supports (-moz-appearance:none) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: transparent transparent;
+    }
+
+    /* Focus reveals the thumb on every device — a touchscreen with a keyboard in use needs it,
+       and it says nothing about hovering. */
+    *:focus-within {
+      scrollbar-color: rgba(156, 163, 175, 0.5) transparent;
+    }
+
+    .dark *:focus-within {
+      scrollbar-color: rgba(75, 85, 99, 0.5) transparent;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      *:hover {
+        scrollbar-color: rgba(156, 163, 175, 0.5) transparent;
+      }
+
+      .dark *:hover {
+        scrollbar-color: rgba(75, 85, 99, 0.5) transparent;
+      }
+    }
+
+    /* Touch has no hovering pointer to reveal the thumb, so the bar stays visible there
+       instead of leaving an invisible scrollbar. */
+    @media (hover: none) {
+      * {
+        scrollbar-color: rgba(156, 163, 175, 0.45) transparent;
+      }
+
+      .dark * {
+        scrollbar-color: rgba(75, 85, 99, 0.45) transparent;
+      }
+    }
+  }
+
+  ::-webkit-scrollbar {
+    @apply h-2 w-2;
+  }
+
+  ::-webkit-scrollbar-track {
+    @apply bg-transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    @apply rounded-full bg-transparent;
+    transition: background-color 0.2s ease;
+  }
+
+  /* `dark:` cannot be applied inside a pseudo-element rule in v4 (it emits `::x:is(.dark *)`,
+     which browsers drop), so the dark rules are written out the way v3 compiled them. */
+  @media (hover: hover) and (pointer: fine) {
+    *:hover::-webkit-scrollbar-thumb {
+      @apply bg-accented/60;
+    }
+
+    *:hover::-webkit-scrollbar-thumb:hover {
+      background-color: var(--ui-border-accented);
+    }
+  }
+
+  /* 选中文本样式 */
+  ::selection {
+    @apply bg-primary/20 text-highlighted;
+  }
+
+
+}
+
+@layer components {
+  /* Hide number input spinner buttons for cleaner UI */
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type='number'] {
+    -moz-appearance: textfield;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   iOS-style continuous curvature.
+
+   `corner-shape: squircle` swaps the circular arc of border-radius for a
+   superellipse — the corner Apple actually draws — while leaving the box model
+   alone, so borders, shadows, focus rings and floating layers keep working.
+   A clip-path would break all of those. Support is progressive: browsers
+   without it keep the plain circular radii, so nothing regresses.
+--------------------------------------------------------------------------- */
+@supports (corner-shape: squircle) {
+  /* Only surfaces that opted into rounding; `rounded-full` must stay a circle
+     so avatars, dots and pills do not turn into squares. Wrapped in `:where()`
+     (0,0,0) so explicit component overrides like `.auth-step-back` always win. */
+  :where(
+    [class*='rounded-']:not([class~='rounded-full']):not([class~='rounded-none']),
+    button:not([class~='rounded-full']),
+    input:not([class~='rounded-full']),
+    textarea:not([class~='rounded-full']),
+    select:not([class~='rounded-full'])
+  ) {
+    corner-shape: squircle;
+  }
+
+  /* Components that set `border-radius` in their own CSS (sidebar logo, header balance, metric tiles,
+     tables, .btn-* utilities...) carry no `rounded-*` class, so the rule above never reached them and their
+     corners stayed circular next to squircle neighbours. The selector list is the set of classes the audit
+     (real Chrome, every console page, light + dark) found still circular; add a class here when a new
+     component sets its own radius. Pills and circles are NOT listed: a squircle makes them lose their round ends. */
+  .sidebar-logo,
+  .sidebar-brand-link,
+  .sidebar-brand-title-link,
+  .console-sidebar [data-slot='link'],
+  .console-sidebar [data-slot='childLink'],
+  .header-balance,
+  .header-balance::after,
+  .header-balance-frozen,
+  .header-balance-detail,
+  .signal-metric,
+  .signal-reading,
+  .signal-count,
+  .usage-table,
+  .table-scroll-container,
+  .select-trigger,
+  .select-dropdown-portal,
+  .date-picker-trigger,
+  .date-picker-dropdown,
+  .date-picker-input,
+  .dropdown,
+  .modal-content,
+  .dialog-container,
+  .glass-card,
+  .card-glass,
+  .table-container,
+  .auth-card,
+  .profile-identity-avatar,
+  .social-auth-button,
+  .model-icon-fallback,
+  .btn,
+  .btn-primary,
+  .btn-secondary,
+  .btn-ghost,
+  .btn-danger,
+  .btn-success,
+  .btn-icon,
+  .card,
+  .surface-card,
+  .input {
+    corner-shape: squircle;
+  }
+
+  /* Second audit round (admin pages and open overlays), same method as above:
+     - the onboarding tour popover (driver.js) and its keyboard hints: own CSS radius, and a bare <kbd> has no class;
+     - Nuxt UI tab triggers: their class list carries an indicator variant (`...:after:rounded-full`), and the generic
+       rule's substring test `[class*='rounded-full']` takes that for "this element is a pill". Match the exact token
+       instead, so a trigger that really is a pill (`rounded-full` on its own) is still left round;
+     - page-level cards, tickets, and markdown surfaces that set their own radius. */
+  .driver-popover,
+  .driver-popover kbd,
+  .driver-active-element,
+  [role='tab']:not([class~='rounded-full']),
+  .usage-detail-content,
+  .setting-summary,
+  .tickets-heading-icon,
+  .tickets-status-tabs button span,
+  .tickets-search,
+  .ticket-select,
+  .ticket-composer-drop-hint,
+  .ticket-lightbox-btn,
+  .ticket-lightbox-inner img,
+  .ticket-create-form,
+  .tickets-list-skeleton span,
+  .markdown-body code,
+  .markdown-body pre,
+  .markdown-body table,
+  .markdown-body img,
+  .legal-footer-link:focus-visible,
+  /* M2–M7 custom-radius non-pill surfaces */
+  .model-test-search-wrap,
+  .model-test-button,
+  .model-test-text-btn,
+  .model-test-filter,
+  .model-test-table-wrap,
+  .model-test-status,
+  .model-test-failure,
+  .model-test-failure-badge,
+  .model-test-result-full,
+  .model-test-button.is-row,
+  .model-test-media img,
+  .model-test-result video,
+  .model-test-lightbox img,
+  .account-test-status,
+  .account-test-upload-preview,
+  .account-test-settings,
+  .admin-menu,
+  .admin-menu .admin-menu-item,
+  .account-advanced-summary:focus-visible,
+  .site-theme-preview,
+  .site-theme-preview-button,
+  .site-theme-preview-badge,
+  .v3-bar-hitbox:focus-visible,
+  .profile-bindings-panel .rounded-2xl.h-11.w-11,
+  .ephemeral-key-bar,
+  .ephemeral-key-bar__close,
+  .key-more-toggle,
+  .key-row-action,
+  .affiliate-section,
+  .affiliate-metrics,
+  .usage-tabs,
+  .usage-tab,
+  .custom-page-card,
+  .toc-close-btn,
+  .toc-item,
+  .toc-toggle-btn,
+  .custom-open-fab,
+  .copy-btn,
+  .console-signal .signal-channel-card-grid > .grid,
+  .console-signal .channel-range-switch,
+  .settings-section-highlight,
+  .legal-document-content blockquote,
+  .legal-brand,
+  .legal-nav-link,
+  /* Batch 2 / scoped-radius non-pill surfaces */
+  .pay-card,
+  .payment-method-selector__option,
+  .payment-amount-input__option,
+  .payment-status-card,
+  .payment-subscription-plan,
+  .signal-orders-toolbar,
+  .signal-order-action,
+  .payment-order-table,
+  .ticket-icon-button,
+  .ticket-button,
+  .signal-subscription-renew,
+  .signal-unlimited-quota,
+  .signal-subscriptions-empty,
+  .deposit-view__funding,
+  .deposit-view__guide,
+  .deposit-view__chain,
+  .deposit-view__asset,
+  .deposit-view__address,
+  .deposit-view__callout,
+  .deposit-view__hash-row,
+  .channel-signal-card,
+  .channel-signal-card__provider,
+  .channel-signal-card__sample {
+    corner-shape: squircle;
+  }
+
+  @media (max-width: 768px) {
+    .legal-nav-link {
+      corner-shape: round;
+    }
+  }
+
+  .tx-list-row--fresh::after,
+  .console-sidebar [data-slot='link']::before,
+  .console-sidebar [data-slot='childLink']::before,
+  [data-slot='link']::before,
+  [data-slot='childLink']::before {
+    corner-shape: inherit;
+  }
+
+  html .auth-card .btn,
+  html button.auth-step-back,
+  html .auth-step-back {
+    corner-shape: round;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Mobile hardening: touch-sized viewports only.
+
+   1. iOS Safari zooms the whole page when a focused form control has
+      font-size < 16px. The shared `.input` utility is 14px (text-sm), so the
+      profile / TOTP-setup / deposit forms would jump on focus. The auth pages
+      already opt into 16px via auth-quiet.css; this covers the rest.
+   2. Unlayered so it wins over the `text-sm` bundled into the utility; desktop
+      keeps the compact 14px control.
+--------------------------------------------------------------------------- */
+@media (max-width: 767px) {
+  .input {
+    font-size: 16px;
+  }
+}

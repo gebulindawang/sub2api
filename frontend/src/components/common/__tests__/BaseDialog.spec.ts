@@ -1,0 +1,186 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, h, inject, nextTick, type Ref } from 'vue'
+import { portalTargetInjectionKey } from '@nuxt/ui/composables/usePortal'
+import BaseDialog from '../BaseDialog.vue'
+
+enableAutoUnmount(afterEach)
+
+vi.mock('vue-i18n', () => ({
+  useI18n: () => ({ t: (key: string) => key })
+}))
+
+describe('BaseDialog', () => {
+  afterEach(() => {
+    document.body.innerHTML = ''
+    document.body.classList.remove('modal-open')
+  })
+
+  it('resets body scroll position when reopened', async () => {
+    const wrapper = mount(BaseDialog, {
+      attachTo: document.body,
+      props: { show: false, title: 'Details' },
+      slots: { default: '<div style="height: 2000px">content</div>' },
+      global: { stubs: { Icon: true } }
+    })
+
+    await wrapper.setProps({ show: true })
+    await nextTick()
+    const body = document.body.querySelector<HTMLElement>('.base-dialog-body')
+    expect(body).not.toBeNull()
+    body!.scrollTop = 480
+
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    await nextTick()
+
+    expect(document.body.querySelector<HTMLElement>('.base-dialog-body')?.scrollTop).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('orders dialogs by opening time even when teleports mounted in the opposite order', async () => {
+    const verification = mount(BaseDialog, { attachTo: document.body, props: { show: false, title: 'Verify' }, slots: { default: '<input aria-label="Code" />' } })
+    const original = mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Original' }, slots: { default: '<input aria-label="Original input" />' } })
+    await flushPromises()
+    await verification.setProps({ show: true })
+    await flushPromises()
+    const overlays = Array.from(document.body.querySelectorAll<HTMLElement>('.modal-overlay'))
+    const top = overlays.find(overlay => overlay.textContent?.includes('Verify'))!
+    const lower = overlays.find(overlay => overlay.textContent?.includes('Original'))!
+    expect(Number(top.style.zIndex)).toBeGreaterThan(Number(lower.style.zIndex))
+    expect(top.hasAttribute('inert')).toBe(false)
+    expect(lower.hasAttribute('inert')).toBe(true)
+    expect(lower.getAttribute('aria-hidden')).toBe('true')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(verification.emitted('close')).toHaveLength(1)
+    expect(original.emitted('close')).toBeUndefined()
+    await verification.setProps({ show: false })
+    expect(document.body.classList.contains('modal-open')).toBe(true)
+    expect(lower.hasAttribute('inert')).toBe(false)
+    await original.setProps({ show: false })
+    expect(document.body.classList.contains('modal-open')).toBe(false)
+  })
+
+  it('closes from the header close button', async () => {
+    const wrapper = mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Details' } })
+    await flushPromises()
+    const close = document.querySelector<HTMLButtonElement>('.base-dialog-header [data-slot="close"]')!
+    // Nuxt UI's localized close label (English when no app locale is provided).
+    expect(close.getAttribute('aria-label')).toBe('Close')
+    close.click()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('lets an open menu or popover inside the dialog take Escape first', async () => {
+    const wrapper = mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Menu host' }, slots: { default: '<div data-dismissable-layer>menu</div>' } })
+    await flushPromises()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(wrapper.emitted('close')).toBeUndefined()
+    document.querySelector('[data-dismissable-layer]')!.remove()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('keeps the header close button visible but inert when closeButtonDisabled is set', async () => {
+    const wrapper = mount(BaseDialog, {
+      attachTo: document.body,
+      props: { show: true, title: 'One-time receipt', closeButtonDisabled: true }
+    })
+    await flushPromises()
+    const close = document.querySelector<HTMLButtonElement>('.base-dialog-header [data-slot="close"]')!
+    expect(close.disabled).toBe(true)
+    close.click()
+    expect(wrapper.emitted('close')).toBeUndefined()
+  })
+
+  it('makes the overlay the portal target of Nuxt UI popovers opened inside it', async () => {
+    let target: Ref<string | HTMLElement | boolean> | undefined
+    const Probe = defineComponent({ setup() { target = inject(portalTargetInjectionKey); return () => h('span') } })
+    mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Host' }, slots: { default: Probe } })
+    await flushPromises()
+    expect(target?.value).toBe(document.querySelector('.modal-overlay [data-base-dialog-portal]'))
+  })
+
+  it('renders a Nuxt UI modal panel with title, description, body and footer', async () => {
+    mount(BaseDialog, {
+      attachTo: document.body,
+      props: { show: true, title: 'New customer', description: 'Add a new customer' },
+      slots: { default: '<p>body text</p>', footer: '<button>Create</button>' }
+    })
+    await flushPromises()
+    const panel = document.querySelector<HTMLElement>('.base-dialog-panel')!
+    expect(panel.getAttribute('role')).toBe('dialog')
+    expect(panel.getAttribute('aria-modal')).toBe('true')
+    expect(document.getElementById(panel.getAttribute('aria-labelledby')!)?.textContent).toBe('New customer')
+    expect(panel.querySelector('[data-slot="description"]')?.textContent).toBe('Add a new customer')
+    expect(panel.querySelector('.base-dialog-body')?.textContent).toBe('body text')
+    expect(panel.querySelector('.base-dialog-footer button')?.textContent).toBe('Create')
+  })
+
+  it('closes from the veil only when closeOnClickOutside is set', async () => {
+    const wrapper = mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Veil' } })
+    await flushPromises()
+    const overlay = document.querySelector<HTMLElement>('.modal-overlay')!
+    overlay.click()
+    document.querySelector<HTMLElement>('.base-dialog-panel')!.click()
+    expect(wrapper.emitted('close')).toBeUndefined()
+
+    await wrapper.setProps({ closeOnClickOutside: true })
+    document.querySelector<HTMLElement>('.base-dialog-panel')!.click()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    overlay.click()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('removes the layer after the panel has left', async () => {
+    const wrapper = mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Leaving' } })
+    await flushPromises()
+    await wrapper.setProps({ show: false })
+    await flushPromises()
+    expect(document.querySelector('.modal-overlay')).toBeNull()
+    expect(document.body.classList.contains('modal-open')).toBe(false)
+  })
+
+  it('keeps keyboard focus within the top dialog', async () => {    mount(BaseDialog, { attachTo: document.body, props: { show: true, title: 'Verify', showCloseButton: false }, slots: { default: '<input aria-label="Code" /><button>Cancel</button>' } })
+    await flushPromises()
+    const input = document.querySelector<HTMLInputElement>('input')!
+    const button = document.querySelector<HTMLButtonElement>('.base-dialog-body button')!
+    button.focus()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(input)
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(document.activeElement).toBe(button)
+  })
+
+  it('shows the restored-draft notice and emits discard-draft', async () => {
+    const wrapper = mount(BaseDialog, {
+      attachTo: document.body,
+      props: { show: true, title: 'Draft', draftNotice: 'Restored' },
+      slots: { default: '<input aria-label="Note" />' }
+    })
+    await flushPromises()
+
+    const notice = document.body.querySelector<HTMLElement>('[data-test="dialog-draft-notice"]')
+    expect(notice?.textContent).toContain('Restored')
+
+    // Without a label the discard action is not rendered, so a generic dialog stays clean.
+    expect(document.body.querySelector('[data-test="dialog-draft-discard"]')).toBeNull()
+
+    await wrapper.setProps({ draftDiscardLabel: 'Discard' })
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('[data-test="dialog-draft-discard"]')!.click()
+    expect(wrapper.emitted('discard-draft')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('hides the restored-draft notice when no text is given', async () => {
+    const wrapper = mount(BaseDialog, {
+      attachTo: document.body,
+      props: { show: true, title: 'Plain' },
+      slots: { default: '<input aria-label="Note" />' }
+    })
+    await flushPromises()
+    expect(document.body.querySelector('[data-test="dialog-draft-notice"]')).toBeNull()
+    wrapper.unmount()
+  })
+})

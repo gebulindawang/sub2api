@@ -1,0 +1,1008 @@
+<template>
+  <div class="usage-table" :class="flat ? '' : 'card overflow-hidden'">
+    <div class="overflow-auto">
+      <DataTable
+        :columns="layoutColumns"
+        :data="data"
+        :loading="loading"
+        :server-side-sort="serverSideSort"
+        :default-sort-key="defaultSortKey"
+        :default-sort-order="defaultSortOrder"
+        @sort="(key, order) => $emit('sort', key, order)"
+      >
+        <template #cell-user="{ row }">
+          <div class="text-sm">
+            <button
+              v-if="displayUser(row)?.email && !observer"
+              class="font-medium text-primary-600 underline decoration-dashed underline-offset-2 transition-colors [@media(hover:hover)]:hover:text-primary-700 dark:text-primary-400 dark:[@media(hover:hover)]:hover:text-primary-300"
+              @click="$emit('userClick', row.user_id, displayUser(row)?.email)"
+              :title="t('admin.usage.clickToViewBalance')"
+            >
+              {{ displayUser(row)?.email }}
+            </button>
+            <span v-else class="font-medium text-highlighted">{{ displayUser(row)?.email || '-' }}</span>
+            <span v-if="displayUser(row)?.deleted_at" class="ml-1 inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30">
+              {{ t('admin.usage.userDeletedBadge') }}
+            </span>
+            <span class="ml-1 tabular-nums text-muted">#{{ row.user_id }}</span>
+          </div>
+        </template>
+
+        <template #cell-api_key="{ row }">
+          <span class="text-sm text-highlighted">{{ displayApiKey(row)?.name || '-' }}</span>
+        </template>
+
+        <template #cell-account="{ row }">
+          <span v-if="displayAccount(row)?.name || row.account_id" class="text-sm text-highlighted">{{ displayAccount(row)?.name || `#${row.account_id}` }}</span>
+          <span v-else class="text-sm text-dimmed">{{ row.inflight ? t('usage.inflightScheduling') : '-' }}</span>
+        </template>
+
+        <template #cell-model="{ row }">
+          <div class="space-y-0.5 text-xs">
+            <span
+              v-if="!row.inflight && row.failure_status_code >= 400"
+              data-testid="usage-failure-badge"
+              class="inline-flex rounded-sm bg-rose-100 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+              :title="row.actual_cost > 0 ? t('usage.failedMeteredHint') : t('usage.requestFailed')"
+            >
+              {{ row.actual_cost > 0 ? t('usage.failedMetered') : t('usage.requestFailed') }} · {{ t('usage.failureCode') }} {{ row.failure_status_code }}
+            </span>
+            <div v-if="row.model_mapping_chain && row.model_mapping_chain.includes('→')" class="space-y-0.5">
+              <div v-for="(step, i) in row.model_mapping_chain.split('→')" :key="i"
+                   class="wrap-anywhere"
+                   :class="i === 0 ? 'font-medium text-highlighted' : 'text-muted'"
+                   :style="i > 0 ? `padding-left: ${i * 0.75}rem` : ''">
+                <span v-if="i > 0" class="mr-0.5">↳</span>{{ step }}
+              </div>
+            </div>
+            <div v-else-if="row.upstream_model && row.upstream_model !== row.model" class="space-y-0.5">
+              <div class="wrap-anywhere font-medium text-highlighted">
+                {{ row.model }}
+              </div>
+              <div class="wrap-anywhere text-muted">
+                <span class="mr-0.5">↳</span>{{ row.upstream_model }}
+              </div>
+            </div>
+            <div v-else-if="row.response_model && row.response_model !== row.model" class="space-y-0.5">
+              <div class="wrap-anywhere font-medium text-highlighted">
+                {{ row.model }}
+              </div>
+              <div class="wrap-anywhere text-muted" :title="t('usage.responseModel')">
+                <span class="mr-0.5">↳</span>{{ row.response_model }}
+              </div>
+            </div>
+            <span v-else class="font-medium text-highlighted">{{ row.model }}</span>
+            <div
+              v-if="row.upstream_model_mismatch === true && row.upstream_response_model"
+              class="wrap-anywhere pl-3 text-[11px]"
+              :class="isLikelyModelVariant(row) ? 'text-amber-600 dark:text-amber-400' : 'text-orange-600 dark:text-orange-400'"
+              :title="modelAuditTitle(row)"
+            >
+              <span class="mr-1">↳ {{ t('usage.upstreamResponseModel') }}:</span>{{ row.upstream_response_model }}
+              <span
+                class="ml-1 inline-flex rounded-sm px-1 py-px text-[10px] font-medium ring-1 ring-inset"
+                :class="isLikelyModelVariant(row)
+                  ? 'bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30'
+                  : 'bg-orange-50 text-orange-700 ring-orange-200 dark:bg-orange-500/10 dark:text-orange-300 dark:ring-orange-500/30'"
+              >
+                {{ isLikelyModelVariant(row) ? t('usage.modelVariant') : t('usage.modelMismatch') }}
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <template #cell-reasoning_effort="{ row }">
+          <div v-if="hasReasoningEffortMapping(row)" data-testid="reasoning-effort-cell" class="space-y-0.5 text-xs">
+            <div class="font-medium text-highlighted">
+              {{ formatReasoningEffort(row.reasoning_effort) }}
+            </div>
+            <div class="text-muted">
+              <span class="mr-0.5">↳</span>{{ formatReasoningEffort(row.upstream_reasoning_effort) }}
+            </div>
+          </div>
+          <span v-else data-testid="reasoning-effort-cell" class="text-sm text-highlighted">
+            {{ formatReasoningEffort(row.reasoning_effort) }}
+          </span>
+        </template>
+
+        <template #cell-endpoint="{ row }">
+          <div class="max-w-[320px] space-y-1 text-xs">
+            <div class="wrap-anywhere text-toned">
+              <span class="font-medium text-muted">{{ t('usage.inbound') }}:</span>
+              <span class="ml-1">{{ row.inbound_endpoint?.trim() || '-' }}</span>
+            </div>
+            <div v-if="showUpstreamEndpoint" class="wrap-anywhere text-toned">
+              <span class="font-medium text-muted">{{ t('usage.upstream') }}:</span>
+              <span class="ml-1">{{ row.upstream_endpoint?.trim() || '-' }}</span>
+            </div>
+          </div>
+        </template>
+
+        <template #cell-group="{ row }">
+          <span v-if="displayGroup(row)?.name || row.group_id" class="inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200">
+            {{ displayGroup(row)?.name || `#${row.group_id}` }}
+          </span>
+          <span v-else class="text-sm text-dimmed">{{ row.inflight ? t('usage.inflightGroupPending') : '-' }}</span>
+        </template>
+
+        <template #cell-stream="{ row }">
+          <div class="flex flex-wrap items-center gap-1">
+            <span data-testid="request-type-badge" class="inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium" :class="getRequestTypeBadgeClass(row)">
+              {{ getRequestTypeLabel(row) }}
+            </span>
+            <span
+              v-if="row.native_compaction_v2"
+              data-testid="native-compaction-badge"
+              class="inline-flex items-center rounded-sm bg-teal-100 px-2 py-0.5 text-xs font-medium text-teal-800 dark:bg-teal-900 dark:text-teal-200"
+            >
+              {{ t('usage.nativeCompactionV2') }}
+            </span>
+          </div>
+        </template>
+
+        <template #cell-billing_mode="{ row }">
+          <span class="inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium" :class="getBillingModeBadgeClass(getDisplayBillingMode(row))">
+            {{ getBillingModeLabel(getDisplayBillingMode(row), t) }}
+          </span>
+        </template>
+
+        <template #cell-tokens="{ row }">
+          <!-- 图片生成请求（仅按次计费时显示图片格式） -->
+          <div v-if="isImageUsage(row)" class="flex items-center gap-1.5 tabular-nums">
+            <svg class="h-4 w-4 text-indigo-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+            </svg>
+            <span class="font-medium text-highlighted">{{ row.image_count }}{{ t('usage.imageUnit') }}</span>
+            <span class="text-dimmed">({{ formatImageBillingSize(row, t) }})</span>
+          </div>
+          <!-- Token 请求 -->
+          <div v-else class="flex items-center gap-1.5 tabular-nums">
+            <div class="space-y-1 text-sm">
+              <div class="usage-token-values flex flex-wrap items-center gap-2">
+                <div class="inline-flex items-center gap-1">
+                  <Icon name="arrowDown" size="sm" class="h-3.5 w-3.5 text-emerald-500" />
+                  <span class="font-medium text-highlighted">{{ row.input_tokens?.toLocaleString() || 0 }}</span>
+                </div>
+                <div class="inline-flex items-center gap-1">
+                  <Icon name="arrowUp" size="sm" class="h-3.5 w-3.5 text-violet-500" />
+                  <span class="font-medium text-highlighted">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
+                </div>
+              </div>
+              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="usage-token-values flex flex-wrap items-center gap-2">
+                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1">
+                  <svg class="h-3.5 w-3.5 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
+                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
+                </div>
+                <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
+                  <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
+                  <span class="font-medium text-amber-600 dark:text-amber-400">{{ formatCacheTokens(row.cache_creation_tokens) }}</span>
+                  <span v-if="row.cache_creation_1h_tokens > 0" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-100 text-orange-600 ring-1 ring-inset ring-orange-200 dark:bg-orange-500/20 dark:text-orange-400 dark:ring-orange-500/30">1h</span>
+                  <span v-if="row.cache_ttl_overridden" :title="t('usage.cacheTtlOverriddenHint')" class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-100 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/20 dark:text-rose-400 dark:ring-rose-500/30 cursor-help">R</span>
+                </div>
+              </div>
+              <div v-if="hasImageInputTokens(row)" class="flex items-center gap-2">
+                <div class="inline-flex items-center gap-1">
+                  <svg class="h-3.5 w-3.5 text-fuchsia-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
+                  <span class="font-medium text-fuchsia-600 dark:text-fuchsia-400">{{ row.image_input_tokens.toLocaleString() }}</span>
+                </div>
+              </div>
+              <div v-if="hasImageOutputTokens(row)" class="flex items-center gap-2">
+                <div class="inline-flex items-center gap-1">
+                  <svg class="h-3.5 w-3.5 text-pink-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" /></svg>
+                  <span class="font-medium text-pink-600 dark:text-pink-400">{{ row.image_output_tokens.toLocaleString() }}</span>
+                </div>
+              </div>
+            </div>
+            <!-- Token Detail Tooltip -->
+            <div
+              class="group relative"
+              @mouseenter="showTokenTooltip($event, row)"
+              @mouseleave="hideTokenTooltip"
+              @click.stop="showTokenTooltip($event, row)"
+            >
+              <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-elevated transition-colors group-hover:bg-blue-100 dark:group-hover:bg-blue-900/50">
+                <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
+              </div>
+            </div>
+          </div>
+        </template>
+
+        <template #cell-cost="{ row }">
+          <div class="text-sm tabular-nums">
+            <div class="flex items-center gap-1.5">
+              <span
+                v-if="row.inflight"
+                class="inline-flex items-center rounded-sm px-1.5 py-px text-[11px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+                :title="(row.actual_cost ?? 0) > 0 ? t('usage.inflightReservedHint') : t('usage.inflightRunningHint')"
+              >{{ t('usage.inflightRunning') }}</span>
+              <span v-if="!row.inflight || (row.actual_cost ?? 0) > 0" class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+              <span
+                v-if="row.long_context_billing_applied"
+                data-testid="long-context-billing-marker"
+                class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+              >x2</span>
+              <div
+                v-if="row.inflight"
+                class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-amber-100 dark:bg-amber-500/20"
+                :title="t('usage.inflightReservedHint')"
+                :aria-label="t('usage.inflightReservedHint')"
+              >
+                <Icon name="infoCircle" size="xs" class="text-amber-600 dark:text-amber-300" />
+              </div>
+              <!-- Cost Detail Tooltip -->
+              <div
+                v-else
+                class="group relative"
+                @mouseenter="showTooltip($event, row)"
+                @mouseleave="hideTooltip"
+                @click.stop="showTooltip($event, row)"
+              >
+                <div class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-elevated transition-colors group-hover:bg-blue-100 dark:group-hover:bg-blue-900/50">
+                  <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
+                </div>
+              </div>
+            </div>
+            <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
+              A ${{ accountBilled(row).toFixed(8) }}
+            </div>
+          </div>
+        </template>
+
+        <!-- 合并首字/总耗时的健康度列：左侧色条上端随首字档、下端随总耗时档，中段(40%-60%)短渐变过渡，便于纵向扫视整体健康状况 -->
+        <template #cell-latency="{ row }">
+          <div class="flex items-stretch gap-2">
+            <span
+              class="w-1 shrink-0 rounded-full"
+              :class="row.first_token_ms != null
+                ? ['bg-linear-to-b/srgb from-40% to-60%', LATENCY_BAR_FROM_CLASSES[firstTokenSeverity(row.first_token_ms)], LATENCY_BAR_TO_CLASSES[durationSeverity(displayDuration(row) ?? 0)]]
+                : LATENCY_BAR_CLASSES[durationSeverity(displayDuration(row) ?? 0)]"
+              aria-hidden="true"
+            ></span>
+            <div class="grid grid-cols-[max-content_max-content] items-baseline gap-x-2 gap-y-0.5 text-xs">
+              <span class="text-muted">{{ t('usage.latencyFirstToken') }}</span>
+              <span v-if="row.first_token_ms != null" class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[firstTokenSeverity(row.first_token_ms)]">{{ formatDuration(row.first_token_ms) }}</span>
+              <span v-else class="text-muted">-</span>
+              <span class="text-muted">{{ row.inflight ? t('usage.inflightElapsed') : t('usage.latencyDuration') }}</span>
+              <span class="font-medium tabular-nums" :class="LATENCY_TEXT_CLASSES[durationSeverity(displayDuration(row) ?? 0)]">{{ formatDuration(displayDuration(row)) }}</span>
+              <span class="text-muted">{{ t('usage.outputRate') }}</span>
+              <span
+                class="font-medium tabular-nums text-violet-600 dark:text-violet-400"
+                :title="t('usage.outputRateHint')"
+              >
+                {{ formatOutputRate(row.output_tokens, displayDuration(row)) }}
+              </span>
+            </div>
+          </div>
+        </template>
+
+        <template #cell-created_at="{ value }">
+          <span class="text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
+        </template>
+
+        <template #cell-request_id="{ row }">
+          <div v-if="requestIdEntries(row).length > 0" class="flex max-w-[200px] flex-col gap-0.5">
+            <div v-for="entry in requestIdEntries(row)" :key="entry.key" class="flex items-center gap-1">
+              <span
+                v-if="entry.badge"
+                class="shrink-0 rounded-sm bg-elevated px-1 py-px font-mono text-[10px] font-medium leading-tight text-muted"
+                :title="entry.headerName"
+              >{{ entry.badge }}</span>
+              <button
+                type="button"
+                class="min-w-0 truncate font-mono text-xs text-muted hover:underline"
+                :data-testid="entry.testId"
+                :title="`${entry.headerName}: ${entry.value} (${t('common.search')})`"
+                @click="emit('requestIdClick', entry.value)"
+              >
+                {{ entry.value }}
+              </button>
+              <button
+                type="button"
+                class="shrink-0 rounded-sm p-0.5 max-sm:p-2.5 text-dimmed transition-colors [@media(hover:hover)]:hover:bg-elevated [@media(hover:hover)]:hover:text-default"
+                :class="copiedRequestId === entry.value ? 'text-green-500 hover:text-green-500' : ''"
+                :title="copiedRequestId === entry.value ? t('keys.copied') : t('keys.copyToClipboard')"
+                @click="copyRequestId(entry.value)"
+              >
+                <Icon :name="copiedRequestId === entry.value ? 'check' : 'copy'" size="sm" class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
+        <template #cell-response_msg_id="{ row }">
+          <div v-if="row.response_msg_id" class="flex max-w-[180px] items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="usage-response-msg-id"
+              class="truncate font-mono text-xs text-muted hover:underline"
+              :title="t('common.search') + ': ' + row.response_msg_id"
+              @click="emit('requestIdClick', row.response_msg_id)"
+            >
+              {{ row.response_msg_id }}
+            </button>
+            <button
+              type="button"
+              class="shrink-0 rounded-sm p-0.5 max-sm:p-2.5 text-dimmed transition-colors [@media(hover:hover)]:hover:bg-elevated [@media(hover:hover)]:hover:text-default"
+              :class="copiedRequestId === row.response_msg_id ? 'text-green-500 hover:text-green-500' : ''"
+              :title="copiedRequestId === row.response_msg_id ? t('keys.copied') : t('keys.copyToClipboard')"
+              @click="copyResponseMsgId(row.response_msg_id)"
+            >
+              <Icon :name="copiedRequestId === row.response_msg_id ? 'check' : 'copy'" size="sm" class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
+        <template #cell-upstream_request_id="{ row }">
+          <div v-if="row.upstream_request_id" class="flex max-w-[160px] items-center gap-1.5">
+            <button type="button" class="truncate font-mono text-xs text-muted hover:underline" :title="t('common.search') + ': ' + row.upstream_request_id" @click="emit('requestIdClick', row.upstream_request_id)">
+              {{ row.upstream_request_id }}
+            </button>
+            <button
+              type="button"
+              class="shrink-0 rounded-sm p-0.5 max-sm:p-2.5 text-dimmed transition-colors [@media(hover:hover)]:hover:bg-elevated [@media(hover:hover)]:hover:text-default"
+              :class="copiedRequestId === row.upstream_request_id ? 'text-green-500 hover:text-green-500' : ''"
+              :title="copiedRequestId === row.upstream_request_id ? t('keys.copied') : t('keys.copyToClipboard')"
+              @click="copyUpstreamRequestId(row.upstream_request_id)"
+            >
+              <Icon :name="copiedRequestId === row.upstream_request_id ? 'check' : 'copy'" size="sm" class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
+        <template #cell-user_agent="{ row }">
+          <span v-if="row.user_agent" class="text-sm text-muted block max-w-[320px] truncate" :title="row.user_agent">{{ formatUserAgent(row.user_agent) }}</span>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
+        <template #cell-ip_address="{ row }">
+          <div v-if="row.ip_address">
+            <span class="text-sm font-mono tabular-nums text-muted">{{ row.ip_address }}</span>
+          </div>
+          <span v-else class="text-sm text-dimmed">-</span>
+        </template>
+
+        <template #empty><EmptyState :message="t('usage.noRecords')" /></template>
+      </DataTable>
+    </div>
+  </div>
+
+  <!-- Token Tooltip Portal -->
+  <Teleport to="body">
+    <div
+      v-if="tokenTooltipVisible"
+      class="usage-token-tooltip fixed z-50 pointer-events-none -translate-y-1/2"
+      :style="{
+        left: tokenTooltipPosition.x + 'px',
+        top: tokenTooltipPosition.y + 'px'
+      }"
+    >
+      <div class="whitespace-nowrap rounded-lg border border-default bg-elevated px-3 py-2.5 text-xs tabular-nums text-default shadow-xl">
+        <div class="space-y-1.5">
+          <div>
+            <div class="text-xs font-semibold text-highlighted mb-1">{{ t('usage.tokenDetails') }}</div>
+            <div v-if="tokenTooltipData && tokenTooltipData.input_tokens > 0 && !hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
+              <span class="font-medium text-highlighted">{{ tokenTooltipData.input_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData) && textInputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.inputTokens') }}</span>
+              <span class="font-medium text-highlighted">{{ textInputTokens(tokenTooltipData).toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && hasImageInputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.imageInputTokens') }}</span>
+              <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ tokenTooltipData.image_input_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && tokenTooltipData.output_tokens > 0 && !hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
+              <span class="font-medium text-highlighted">{{ tokenTooltipData.output_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData) && textOutputTokens(tokenTooltipData) > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.outputTokens') }}</span>
+              <span class="font-medium text-highlighted">{{ textOutputTokens(tokenTooltipData).toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && hasImageOutputTokens(tokenTooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.imageOutputTokens') }}</span>
+              <span class="font-medium text-pink-600 dark:text-pink-300">{{ tokenTooltipData.image_output_tokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="tokenTooltipData && tokenTooltipData.cache_creation_tokens > 0">
+              <!-- 有 5m/1h 明细时，展开显示 -->
+              <template v-if="tokenTooltipData.cache_creation_5m_tokens > 0 || tokenTooltipData.cache_creation_1h_tokens > 0">
+                <div v-if="tokenTooltipData.cache_creation_5m_tokens > 0" class="flex items-center justify-between gap-4">
+                  <span class="text-muted flex items-center gap-1.5">
+                    {{ t('admin.usage.cacheCreation5mTokens') }}
+                    <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-amber-500/20 text-amber-600 dark:text-amber-400 ring-1 ring-inset ring-amber-500/30">5m</span>
+                  </span>
+                  <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_5m_tokens.toLocaleString() }}</span>
+                </div>
+                <div v-if="tokenTooltipData.cache_creation_1h_tokens > 0" class="flex items-center justify-between gap-4">
+                  <span class="text-muted flex items-center gap-1.5">
+                    {{ t('admin.usage.cacheCreation1hTokens') }}
+                    <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-orange-500/20 text-orange-600 dark:text-orange-400 ring-1 ring-inset ring-orange-500/30">1h</span>
+                  </span>
+                  <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_1h_tokens.toLocaleString() }}</span>
+                </div>
+              </template>
+              <!-- 无明细时，只显示聚合值 -->
+              <div v-else class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('admin.usage.cacheCreationTokens') }}</span>
+                <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_creation_tokens.toLocaleString() }}</span>
+              </div>
+            </div>
+            <div v-if="tokenTooltipData && tokenTooltipData.cache_ttl_overridden" class="flex items-center justify-between gap-4">
+              <span class="text-muted flex items-center gap-1.5">
+                {{ t('usage.cacheTtlOverriddenLabel') }}
+                <span class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-medium leading-tight bg-rose-500/20 text-rose-600 dark:text-rose-400 ring-1 ring-inset ring-rose-500/30">R-{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? '5m' : '1H' }}</span>
+              </span>
+              <span class="font-medium text-rose-600 dark:text-rose-400">{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? t('usage.cacheTtlOverridden1h') : t('usage.cacheTtlOverridden5m') }}</span>
+            </div>
+            <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.cacheReadTokens') }}</span>
+              <span class="font-medium text-highlighted">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+            </div>
+          </div>
+          <div class="flex items-center justify-between gap-6 border-t border-default pt-1.5">
+            <span class="text-muted">{{ t('usage.totalTokens') }}</span>
+            <span class="font-semibold text-primary">{{ ((tokenTooltipData?.input_tokens || 0) + (tokenTooltipData?.output_tokens || 0) + (tokenTooltipData?.cache_creation_tokens || 0) + (tokenTooltipData?.cache_read_tokens || 0)).toLocaleString() }}</span>
+          </div>
+        </div>
+        <button
+          type="button"
+          class="usage-tooltip-close"
+          @click="hideTokenTooltip"
+        >
+          {{ t("common.close") }}
+        </button>
+        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-(--ui-bg-elevated) border-t-transparent"></div>
+      </div>
+    </div>
+  </Teleport>
+
+  <!-- Cost Tooltip Portal -->
+  <Teleport to="body">
+    <div
+      v-if="tooltipVisible"
+      class="usage-cost-tooltip fixed z-50 pointer-events-none -translate-y-1/2"
+      :style="{
+        left: tooltipPosition.x + 'px',
+        top: tooltipPosition.y + 'px'
+      }"
+    >
+      <div class="whitespace-nowrap rounded-lg border border-default bg-elevated px-3 py-2.5 text-xs tabular-nums text-default shadow-xl">
+        <div class="space-y-1.5">
+          <!-- Cost Breakdown -->
+          <div class="mb-2 border-b border-default pb-1.5">
+            <div data-testid="usage-cost-details-title" class="text-xs font-semibold text-highlighted mb-1">{{ tooltipStandardCosts ? t('usage.costDetailsStandard') : t('usage.costDetails') }}</div>
+            <div v-if="tooltipCosts.input_cost > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.inputCost') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipCosts.input_cost.toFixed(8) }}</span>
+            </div>
+            <div v-if="tooltipData && hasImageInputCost(tooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.imageInputCost') }}</span>
+              <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">${{ tooltipData.image_input_cost.toFixed(8) }}</span>
+            </div>
+            <div v-if="tooltipCosts.output_cost > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.outputCost') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipCosts.output_cost.toFixed(8) }}</span>
+            </div>
+            <div v-if="tooltipData && hasImageOutputCost(tooltipData)" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.imageOutputCost') }}</span>
+              <span class="font-medium text-pink-600 dark:text-pink-300">${{ tooltipData.image_output_cost.toFixed(8) }}</span>
+            </div>
+            <!-- Token billing: show unit prices per 1M tokens -->
+            <template v-if="tooltipData && !isImageUsage(tooltipData) && (!tooltipData.billing_mode || tooltipData.billing_mode === BILLING_MODE_TOKEN)">
+              <div v-if="tooltipData && textInputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.inputTokenPrice') }}</span>
+                <span class="font-medium text-sky-600 dark:text-sky-300">{{ formatTokenPricePerMillion(tooltipCosts.input_cost, textInputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
+              </div>
+              <div v-if="tooltipData && hasImageInputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageInputTokenPrice') }}</span>
+                <span class="font-medium text-fuchsia-600 dark:text-fuchsia-300">{{ formatTokenPricePerMillion(tooltipData.image_input_cost ?? 0, tooltipData.image_input_tokens) }} {{ t('usage.perMillionTokens') }}</span>
+              </div>
+              <div v-if="tooltipData && tooltipCosts.output_cost > 0 && textOutputTokens(tooltipData) > 0" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.outputTokenPrice') }}</span>
+                <span class="font-medium text-violet-600 dark:text-violet-300">{{ formatTokenPricePerMillion(tooltipCosts.output_cost, textOutputTokens(tooltipData)) }} {{ t('usage.perMillionTokens') }}</span>
+              </div>
+              <div v-if="tooltipData && hasImageOutputTokens(tooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageOutputTokenPrice') }}</span>
+                <span class="font-medium text-pink-600 dark:text-pink-300">{{ formatTokenPricePerMillion(tooltipData.image_output_cost ?? 0, tooltipData.image_output_tokens) }} {{ t('usage.perMillionTokens') }}</span>
+              </div>
+            </template>
+            <template v-else-if="tooltipData && isImageUsage(tooltipData)">
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageCount') }}</span>
+                <span class="font-medium text-highlighted">{{ tooltipData.image_count }}{{ t('usage.imageUnit') }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageBillingSize') }}</span>
+                <span class="font-medium text-highlighted">{{ formatImageBillingSize(tooltipData, t) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageSizeSource') }}</span>
+                <span class="font-medium text-highlighted">{{ formatImageSizeSource(tooltipData, t) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageInputSize') }}</span>
+                <span class="font-medium text-highlighted">{{ formatImageInputSize(tooltipData, t) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageOutputSize') }}</span>
+                <span class="font-medium text-highlighted">{{ formatImageOutputSize(tooltipData, t) }}</span>
+              </div>
+              <div v-if="formatImageSizeBreakdown(tooltipData)" class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageSizeBreakdown') }}</span>
+                <span class="font-medium text-highlighted">{{ formatImageSizeBreakdown(tooltipData) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageUnitPrice') }}</span>
+                <span class="font-medium text-sky-600 dark:text-sky-300">${{ imageUnitPrice(tooltipData).toFixed(8) }}</span>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <span class="text-muted">{{ t('usage.imageTotalPrice') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipData.total_cost?.toFixed(8) || '0.00000000' }}</span>
+              </div>
+            </template>
+            <div v-else class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('usage.unitPrice') }}</span>
+              <span class="font-medium text-sky-600 dark:text-sky-300">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
+            </div>
+            <div v-if="tooltipCosts.cache_creation_cost > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.cacheCreationCost') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipCosts.cache_creation_cost.toFixed(8) }}</span>
+            </div>
+            <div v-if="tooltipCosts.cache_read_cost > 0" class="flex items-center justify-between gap-4">
+              <span class="text-muted">{{ t('admin.usage.cacheReadCost') }}</span>
+              <span class="font-medium text-highlighted">${{ tooltipCosts.cache_read_cost.toFixed(8) }}</span>
+            </div>
+          </div>
+          <!-- Rate and Summary -->
+          <div class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.serviceTier') }}</span>
+            <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ getUsageServiceTierLabel(tooltipData?.service_tier, t) }}</span>
+          </div>
+          <!--
+            Fast / UltraFast 且后端记录了档位倍率（tooltipTierPricing 有值）：
+            档位倍率 → 分组倍率 → 综合倍率；「原始」改显示标准价，标准价 × 综合倍率 = 用户扣费。老数据没有这几行、保持原样。
+          -->
+          <div v-if="tooltipTierPricing" data-testid="usage-tier-multiplier" class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.serviceTierMultiplier') }}</span>
+            <span class="font-semibold text-cyan-700 dark:text-cyan-300">{{ tierX(tooltipTierPricing.tierMultiplier) }}</span>
+          </div>
+          <div v-if="isIndependentToolUsage(tooltipData)" data-testid="fixed-tool-billing" class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.toolBilling') }}</span>
+            <span class="font-semibold text-primary">{{ t('usage.fixedPerCall') }}</span>
+          </div>
+          <div v-else-if="tooltipTierPricing" class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.groupRate') }}</span>
+            <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.groupRate) }}</span>
+          </div>
+          <div v-else class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.rate') }}</span>
+            <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData?.rate_multiplier || 1) }}x</span>
+          </div>
+          <div v-if="tooltipTierPricing" data-testid="usage-combined-multiplier" class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.combinedRate') }}</span>
+            <span class="font-semibold text-primary">{{ tierX(tooltipTierPricing.combinedRate) }}</span>
+          </div>
+          <div v-if="tooltipTierPricing" data-testid="usage-standard-price" class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.originalStandard') }}</span>
+            <span class="font-medium text-highlighted">${{ tooltipTierPricing.standardPrice.toFixed(8) }}</span>
+          </div>
+          <div v-else class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.original') }}</span>
+            <span class="font-medium text-highlighted">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
+          </div>
+          <div class="flex items-center justify-between gap-6">
+            <span class="text-muted">{{ t('usage.userBilled') }}</span>
+            <span class="font-semibold text-emerald-600 dark:text-green-400">${{ tooltipData?.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+          </div>
+          <!-- Account billing (separated from user billing)；上游成本和账号计费一样只给管理端看（用户端传 showAccountBilling=false） -->
+          <template v-if="showAccountBilling">
+            <div v-if="tooltipTierPricing" data-testid="usage-upstream-cost" class="border-t border-default pt-1.5">
+              <div class="flex items-center justify-between gap-6">
+                <span class="text-muted">{{ t('usage.upstreamCost') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipData?.total_cost?.toFixed(8) || '0.00000000' }}</span>
+              </div>
+              <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.upstreamCostHint') }}</div>
+            </div>
+            <div class="flex items-center justify-between gap-6" :class="tooltipTierPricing ? '' : 'border-t border-default pt-1.5'">
+              <span class="text-muted">{{ t('usage.accountMultiplier') }}</span>
+              <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData?.account_rate_multiplier ?? 1) }}x</span>
+            </div>
+            <div class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ t('usage.accountBilled') }}</span>
+              <span class="font-semibold text-emerald-600 dark:text-green-400">
+                ${{ accountBilled({
+                  total_cost: tooltipData?.total_cost,
+                  account_stats_cost: tooltipData?.account_stats_cost,
+                  account_rate_multiplier: tooltipData?.account_rate_multiplier,
+                }).toFixed(8) }}
+              </span>
+            </div>
+          </template>
+        </div>
+        <button
+          type="button"
+          class="usage-tooltip-close"
+          @click="hideTooltip"
+        >
+          {{ t("common.close") }}
+        </button>
+        <div class="absolute right-full top-1/2 h-0 w-0 -translate-y-1/2 border-b-[6px] border-r-[6px] border-t-[6px] border-b-transparent border-r-(--ui-bg-elevated) border-t-transparent"></div>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useClipboard } from '@/composables/useClipboard'
+import { formatDateTime, formatReasoningEffort, reasoningEffortValuesEqual } from '@/utils/format'
+import { formatCacheTokens, formatMultiplier, formatMultiplierCompact } from '@/utils/formatters'
+import { formatTokenPricePerMillion } from '@/utils/usagePricing'
+import {
+  getUsageServiceTierLabel,
+  getUsageStandardCostParts,
+  getUsageTierPricing,
+  type UsageCostParts,
+} from '@/utils/usageServiceTier'
+import { resolveUsageRequestType } from '@/utils/usageRequestType'
+import {
+  LATENCY_BAR_CLASSES,
+  LATENCY_BAR_FROM_CLASSES,
+  LATENCY_BAR_TO_CLASSES,
+  LATENCY_TEXT_CLASSES,
+  durationSeverity,
+  firstTokenSeverity,
+} from '@/utils/latencyHealth'
+import {
+  BILLING_MODE_TOKEN,
+  getBillingModeLabel,
+  getBillingModeBadgeClass,
+  isImageUsage,
+  getDisplayBillingMode,
+  imageUnitPrice,
+} from '@/utils/billingMode'
+import {
+  formatImageBillingSize,
+  formatImageInputSize,
+  formatImageOutputSize,
+  formatImageSizeBreakdown,
+  formatImageSizeSource,
+  hasImageOutputTokens,
+  textOutputTokens,
+  hasImageOutputCost,
+  hasImageInputTokens,
+  textInputTokens,
+  hasImageInputCost,
+} from '@/utils/imageUsage'
+
+/** Compute the account-billed cost for display: (account_stats_cost ?? total_cost) * rate_multiplier */
+function accountBilled(row: { total_cost?: number | null; account_stats_cost?: number | null; account_rate_multiplier?: number | null }): number {
+  const base = row.account_stats_cost != null ? row.account_stats_cost : (row.total_cost ?? 0)
+  const result = base * (row.account_rate_multiplier ?? 1)
+  return Number.isNaN(result) ? 0 : result
+}
+
+function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
+  if (!row) return false
+  const endpoint = row.inbound_endpoint?.trim() || row.upstream_endpoint?.trim()
+  return (endpoint === '/v1/tools/search' || endpoint === '/v1/tools/fetch') &&
+    row.rate_multiplier === 1 &&
+    row.input_tokens === 0 && row.output_tokens === 0 &&
+    row.cache_creation_tokens === 0 && row.cache_read_tokens === 0
+}
+
+
+import DataTable from '@/components/common/DataTable.vue'
+import EmptyState from '@/components/common/EmptyState.vue'
+import Icon from '@/components/icons/Icon.vue'
+import type { AdminUsageLog } from '@/types'
+import type { Column } from '@/components/common/types'
+
+interface Props {
+  data: AdminUsageLog[]
+  loading?: boolean
+  columns: Column[]
+  serverSideSort?: boolean
+  defaultSortKey?: string
+  defaultSortOrder?: 'asc' | 'desc'
+  showAccountBilling?: boolean
+  showUpstreamEndpoint?: boolean
+  /** 嵌入统一卡片内使用：去掉自身卡片外观 */
+  flat?: boolean
+  observer?: boolean
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  loading: false,
+  serverSideSort: false,
+  defaultSortKey: '',
+  defaultSortOrder: 'asc',
+  showAccountBilling: true,
+  showUpstreamEndpoint: true,
+  flat: false,
+  observer: false
+})
+const emit = defineEmits<{
+  requestIdClick: [requestID: string]
+  userClick: [userID: number, email?: string]
+  sort: [key: string, order: 'asc' | 'desc']
+}>()
+const { t } = useI18n()
+const displayUser = (row: AdminUsageLog) => row.user ?? row.user_summary
+const displayApiKey = (row: AdminUsageLog) => row.api_key ?? row.api_key_summary
+const displayGroup = (row: AdminUsageLog) => row.group ?? row.group_summary
+const displayAccount = (row: AdminUsageLog) => row.account ?? row.account_summary
+const displayDuration = (row: { duration_ms?: number | null }) => row.duration_ms
+const copiedRequestId = ref<string | null>(null)
+const showAccountBilling = props.showAccountBilling
+const showUpstreamEndpoint = props.showUpstreamEndpoint
+
+const wrappingColumns = new Set(['user', 'api_key', 'account', 'model', 'endpoint', 'group'])
+const layoutColumns = computed(() => props.columns.map(column => ({
+  ...column,
+  class: [column.class, wrappingColumns.has(column.key) ? 'usage-text-column' : '', column.key === 'created_at' ? 'usage-date-column' : ''].filter(Boolean).join(' '),
+})))
+
+const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
+  const requested = row.reasoning_effort?.trim() || ''
+  const forwarded = row.upstream_reasoning_effort?.trim() || ''
+  return requested !== '' && forwarded !== '' && !reasoningEffortValuesEqual(requested, forwarded)
+}
+
+const sentUpstreamModel = (row: AdminUsageLog): string => row.upstream_model?.trim() || row.model?.trim() || ''
+
+const normalizeModelVariant = (model: string): string => model
+  .trim()
+  .toLowerCase()
+  .replace(/-latest$/, '')
+  .replace(/-\d{4}-\d{2}-\d{2}$/, '')
+  .replace(/-\d{8}$/, '')
+
+const isLikelyModelVariant = (row: AdminUsageLog): boolean => {
+  const sent = sentUpstreamModel(row)
+  const response = row.upstream_response_model?.trim() || ''
+  return sent !== '' && response !== '' && normalizeModelVariant(sent) === normalizeModelVariant(response)
+}
+
+const modelAuditTitle = (row: AdminUsageLog): string => [
+  `${t('usage.requestedModel')}: ${row.model || '-'}`,
+  `${t('usage.sentUpstreamModel')}: ${sentUpstreamModel(row) || '-'}`,
+  `${t('usage.upstreamResponseModel')}: ${row.upstream_response_model || '-'}`,
+].join('\n')
+
+const { copyToClipboard } = useClipboard()
+
+const copyIdentifier = async (value: string, copiedMessage: string) => {
+  // 复用 useClipboard：navigator.clipboard 在非安全上下文（HTTP/IP 直连）下为
+  // undefined，裸调用会静默失败，这里走 textarea + execCommand 降级。
+  const ok = await copyToClipboard(value, copiedMessage)
+  if (!ok) return
+  copiedRequestId.value = value
+  window.setTimeout(() => {
+    if (copiedRequestId.value === value) copiedRequestId.value = null
+  }, 2000)
+}
+
+const copyRequestId = (requestId: string) => copyIdentifier(requestId, t('admin.usage.requestIdCopied'))
+const copyResponseMsgId = (msgId: string) => copyIdentifier(msgId, t('admin.usage.responseMsgIdCopied'))
+const copyUpstreamRequestId = (upstreamRequestId: string) =>
+  copyIdentifier(upstreamRequestId, t('admin.usage.upstreamRequestIdCopied'))
+
+type RequestIdEntry = { key: string; badge: string; headerName: string; value: string; testId: string }
+
+const requestIdEntries = (row: AdminUsageLog): RequestIdEntry[] => {
+  const entries: RequestIdEntry[] = []
+  const respId = row.response_request_id?.trim() || ''
+  const clientId = row.client_request_id?.trim() || ''
+  if (respId) {
+    entries.push({ key: 'resp', badge: 'REQ', headerName: 'X-Request-Id', value: respId, testId: 'usage-response-request-id' })
+  }
+  if (clientId && clientId !== respId) {
+    entries.push({ key: 'client', badge: 'CLI', headerName: 'X-Client-Request-Id', value: clientId, testId: 'usage-client-request-id' })
+  }
+  if (entries.length === 0) {
+    const fallback = row.request_id?.trim() || ''
+    if (fallback) {
+      entries.push({ key: 'fallback', badge: '', headerName: t('admin.usage.requestId'), value: fallback, testId: 'usage-fallback-request-id' })
+    }
+  }
+  return entries
+}
+
+// Tooltip state - cost
+const tooltipVisible = ref(false)
+const tooltipPosition = ref({ x: 0, y: 0 })
+const tooltipData = ref<AdminUsageLog | null>(null)
+// Fast / UltraFast 且后端有档位倍率记录、分组倍率×档位倍率 > 0 时才有值（算法和口径见 getUsageTierPricing）；
+// 固定计费的工具调用没有服务档位。null = 老数据，整个气泡保持老样子。
+const tooltipTierPricing = computed(() =>
+  tooltipData.value && !isIndependentToolUsage(tooltipData.value)
+    ? getUsageTierPricing(tooltipData.value)
+    : null,
+)
+// 档位倍率 / 分组倍率 / 综合倍率用紧凑写法（1×、0.145×、2.5×），其余既有行不动
+const tierX = (value: number) => `${formatMultiplierCompact(value)}×`
+// 「费用明细」首块（输入 / 输出 / 缓存费用和输入 / 输出单价）：Fast / UltraFast 行后端存的是上游按档位实际收的价
+// （UltraFast 官方是标准价的 6 倍），这里换成标准价口径，和下面的档位倍率、原始（标准价）、用户扣费对得上。
+// null = 不换（老数据、有固定加价 / 图片分项等，守卫见 getUsageStandardCostParts），照旧显示后端存的金额。
+const tooltipStandardCosts = computed(() =>
+  tooltipData.value && tooltipTierPricing.value ? getUsageStandardCostParts(tooltipData.value) : null,
+)
+const NO_COSTS: UsageCostParts = { input_cost: 0, output_cost: 0, cache_creation_cost: 0, cache_read_cost: 0 }
+const tooltipCosts = computed<UsageCostParts>(() => tooltipStandardCosts.value ?? tooltipData.value ?? NO_COSTS)
+
+// Tooltip state - token
+const tokenTooltipVisible = ref(false)
+const tokenTooltipPosition = ref({ x: 0, y: 0 })
+const tokenTooltipData = ref<AdminUsageLog | null>(null)
+
+const getRequestTypeLabel = (row: AdminUsageLog): string => {
+  const requestType = resolveUsageRequestType(row)
+  if (requestType === 'cyber') return t('usage.cyber')
+  if (requestType === 'claude_refusal') return t('usage.claudeRefusal')
+  if (requestType === 'live') return t('usage.live')
+  if (requestType === 'ws_v2') return t('usage.ws')
+  if (requestType === 'stream') return t('usage.stream')
+  if (requestType === 'sync') return t('usage.sync')
+  return t('usage.unknown')
+}
+
+const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
+  const requestType = resolveUsageRequestType(row)
+  if (requestType === 'cyber') return 'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200'
+  if (requestType === 'claude_refusal') return 'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200'
+  if (requestType === 'live') return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
+  if (requestType === 'ws_v2') return 'bg-violet-100 text-violet-800 dark:bg-violet-900 dark:text-violet-200'
+  if (requestType === 'stream') return 'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200'
+  if (requestType === 'sync') return 'bg-elevated text-toned'
+  return 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200'
+}
+
+
+
+const formatUserAgent = (ua: string): string => {
+  return ua
+}
+
+// 超过 1 分钟简化为 "Xm Ys"，免去人工换算（超过 1 小时再进位为 "Xh Ym"）
+const formatDuration = (ms: number | null | undefined): string => {
+  if (ms == null) return '-'
+  if (ms < 1000) return `${ms}ms`
+  if (ms < 60_000) return `${(ms / 1000).toFixed(2)}s`
+  const totalSec = Math.round(ms / 1000)
+  if (totalSec < 3600) return `${Math.floor(totalSec / 60)}m ${totalSec % 60}s`
+  return `${Math.floor(totalSec / 3600)}h ${Math.floor((totalSec % 3600) / 60)}m`
+}
+
+/**
+ * Average output throughput for the whole request, in output tokens/sec.
+ *
+ * The column tooltip promises an average, and `first_token_ms` is not a
+ * consistent signal across upstreams (a Responses upstream can report a
+ * semantic TTFT that is not the first byte), so the post-first-token window is
+ * not a trustworthy denominator. Dividing by the full duration matches both the
+ * tooltip and the ops dashboard. Requests too small or too short to say anything
+ * about throughput show nothing instead of a misleading number.
+ */
+const MIN_OUTPUT_TOKENS_FOR_RATE = 20
+const MIN_DURATION_MS_FOR_RATE = 500
+
+const formatOutputRate = (
+  outputTokens: number | null | undefined,
+  durationMs: number | null | undefined,
+): string => {
+  if (outputTokens == null || durationMs == null) return '-'
+  const tokens = Number(outputTokens)
+  const duration = Number(durationMs)
+  if (
+    !Number.isFinite(tokens) || tokens < MIN_OUTPUT_TOKENS_FOR_RATE
+    || !Number.isFinite(duration) || duration < MIN_DURATION_MS_FOR_RATE
+  ) return '-'
+  return `${(tokens * 1000 / duration).toFixed(1)} t/s`
+}
+
+const clampTooltipX = (rect: DOMRect, width: number): number => {
+  const preferred = rect.right + 8
+  const max = window.innerWidth - width - 8
+  return Math.max(8, Math.min(preferred, max))
+}
+
+// Cost tooltip functions
+const showTooltip = (event: MouseEvent, row: AdminUsageLog) => {
+  const target = event.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  tooltipData.value = row
+  tooltipPosition.value.x = clampTooltipX(rect, 380)
+  tooltipPosition.value.y = rect.top + rect.height / 2
+  tooltipVisible.value = true
+}
+
+const hideTooltip = () => {
+  tooltipVisible.value = false
+  tooltipData.value = null
+}
+
+// Token tooltip functions
+const showTokenTooltip = (event: MouseEvent, row: AdminUsageLog) => {
+  const target = event.currentTarget as HTMLElement
+  const rect = target.getBoundingClientRect()
+  tokenTooltipData.value = row
+  tokenTooltipPosition.value.x = clampTooltipX(rect, 320)
+  tokenTooltipPosition.value.y = rect.top + rect.height / 2
+  tokenTooltipVisible.value = true
+}
+
+const hideTokenTooltip = () => {
+  tokenTooltipVisible.value = false
+  tokenTooltipData.value = null
+}
+</script>
+
+<style scoped>
+.usage-table {
+  min-width: 0;
+  width: 100%;
+}
+
+.usage-table :deep(table) {
+  min-width: 100%;
+}
+
+.usage-table :deep(td.usage-text-column) {
+  min-width: 5rem;
+  max-width: 14rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.usage-table :deep(td.usage-date-column) {
+  min-width: 6.5rem;
+  white-space: normal;
+}
+
+.usage-cost-tooltip > div,
+.usage-token-tooltip > div {
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+}
+
+.usage-tooltip-close {
+  display: none;
+}
+
+@media (max-width: 640px) {
+  .usage-cost-tooltip,
+  .usage-token-tooltip {
+    left: 8px !important;
+    right: 8px !important;
+    top: auto !important;
+    bottom: 8px !important;
+    transform: none !important;
+    translate: none !important;
+    max-height: 70dvh;
+    overflow-y: auto;
+    pointer-events: auto;
+  }
+
+  .usage-cost-tooltip > div,
+  .usage-token-tooltip > div {
+    max-width: none;
+    white-space: normal;
+  }
+
+  .usage-tooltip-close {
+    display: block;
+    width: 100%;
+    margin-top: 0.5rem;
+    border-top: 1px solid var(--ui-border);
+    padding-top: 0.5rem;
+    font-size: 0.75rem;
+    color: var(--ui-text-muted);
+  }
+}
+</style>

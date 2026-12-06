@@ -1,0 +1,53 @@
+import adminAccessKeys from './adminAccessKeys'
+import opsCenter from './opsCenter'
+import upstreamChannels from './upstreamChannels'
+import landing from './landing'
+import common from './common'
+import dashboard from './dashboard'
+import channelMonitorV2 from './channelMonitorV2'
+import channelMonitorV3 from './channelMonitorV3'
+import vendorStatus from './vendorStatus'
+import groupSignals from './groupSignals'
+import batchImage from './batchImage'
+import tickets from './tickets'
+import admin from './admin'
+import misc from './misc'
+import deposit from './deposit'
+import docs from './docs'
+import connections from './connections'
+import requestTiming from './requestTiming'
+import traffic from './traffic'
+import subsiteAdmin from './subsiteAdmin'
+import subsiteApply from './subsiteApply'
+import teams from './teams'
+import ipAudit from '@/features/ip-audit/locale.zh'
+import {zh as moderationCategories} from '@/features/ip-risk/moderationCategories.locale'
+
+import accountOps from '@/components/admin/operations/accountOps.zh'
+import channelOps from '@/components/admin/operations/channelOps.zh'
+
+import { opsAutomationMessages } from '@/components/admin/operations/opsAutomationMessages'
+
+import { serverlessMessages } from '@/components/admin/operations/serverlessMessages'
+
+export default {
+ serverless: serverlessMessages.zh.serverless,
+  opsAutomation: opsAutomationMessages.zh.opsAutomation,
+  accountOps, channelOps, opsCenter, upstreamChannels,
+  qualityOps: { refresh: '刷新', accounts: '账号', loadMore: '加载更多' },
+  adminAccessKeys,
+  ...landing,
+  ...common,
+  ...dashboard,
+  ...channelMonitorV2,
+  ...channelMonitorV3,
+  ...vendorStatus,
+  ...groupSignals,
+  ...batchImage,
+  ...tickets,
+  admin,
+  ...misc,
+  ...deposit,
+  ...docs,
+  connections,requestTiming,traffic,subsiteAdmin,subsiteApply,teams,ipAudit,moderationCategories,
+}

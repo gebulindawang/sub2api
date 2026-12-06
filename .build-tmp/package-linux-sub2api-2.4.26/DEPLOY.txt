@@ -1,0 +1,20 @@
+Sub2API 2.4.26 Linux amd64
+
+This package contains the Linux x86_64 server with the Vue frontend embedded, a sample config, a systemd unit, and project docs. PostgreSQL and Redis are separate prerequisites.
+
+Quick start on a systemd server
+1. Install/start PostgreSQL 15+ and Redis 7+. Prepare a PostgreSQL database and account for Sub2API.
+2. Create the service account if needed:
+   getent passwd sub2api >/dev/null || sudo useradd --system --home-dir /opt/sub2api --shell /usr/sbin/nologin sub2api
+3. Install the files:
+   sudo install -d -o sub2api -g sub2api /opt/sub2api/data
+   sudo install -o sub2api -g sub2api -m 0755 sub2api /opt/sub2api/sub2api
+   sudo install -o root -g root -m 0644 sub2api.service /etc/systemd/system/sub2api.service
+4. For a new installation, leave config.yaml absent and start the service. The first visit opens the setup wizard, where you enter PostgreSQL and Redis connection details:
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now sub2api
+   sudo journalctl -u sub2api -f
+   Then open http://<server-ip>:18080 in a browser.
+5. If you already have a config, copy config.example.yaml to /opt/sub2api/data/config.yaml and edit the database and Redis settings before starting the service.
+
+The service runs as the unprivileged sub2api account. For production, put HTTPS reverse proxying and firewall rules in front of the app. See README_CN.md and deploy docs for configuration and upgrade details.
