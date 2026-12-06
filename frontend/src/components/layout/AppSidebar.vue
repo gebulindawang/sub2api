@@ -517,7 +517,6 @@ const routeSubPanel = computed<SidebarSubPanel | null>(() => {
     isActive('/redeem') ||
     isActive('/profile') ||
     isActive('/security') ||
-    isActive('/tickets') ||
     isActive('/affiliate')
   ) {
     return 'account'
@@ -606,6 +605,7 @@ interface NavSection {
 // 分组结构：工作台 → AI 工具与渠道 → 计费与额度 → 账户与支持；
 // 精简模式或折叠栏下隐藏分组标题，保持导航简洁。
 function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDashboard): NavItem[] {
+  const tickets: NavItem = { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' }
   const sections: NavSection[] = [
     {
       id: '#section-workspace',
@@ -613,6 +613,7 @@ function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDas
       items: [
         ...(withDashboard ? [{ path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' }] : []),
         { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
+        ...(withDashboard ? [tickets] : []),
         { path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', hideInSimpleMode: true },
         { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
       ],
@@ -665,7 +666,7 @@ function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDas
       id: '#section-account',
       label: t('nav.sectionAccount'),
       items: [
-        { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
+        ...(withDashboard ? [] : [tickets]),
         { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
         { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
         ...customUserNavItems.value,
@@ -715,7 +716,7 @@ function buildFocusedUserNavItems(): NavItem[] {
       : []
   }
 
-  // Unified Billing & Account L2 panel: switching between /billing, /profile, /security, /tickets,
+  // Unified Billing & Account L2 panel: switching between /billing, /profile, /security,
   // /affiliate, /purchase, /deposit, and /redeem keeps the exact same stable menu with zero renaming
   // or disappearing items.
   if (activeSubPanel.value === 'account') {
@@ -751,7 +752,6 @@ function buildFocusedUserNavItems(): NavItem[] {
       },
       { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
       { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
-      { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
       { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
       { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
     ])
@@ -773,6 +773,7 @@ function buildFocusedUserNavItems(): NavItem[] {
       items: [
         { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
         { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
+        { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
         ...(userToolsSubPanelItems.value.length > 0
           ? [{
               path: '#panel-tools',
@@ -789,7 +790,6 @@ function buildFocusedUserNavItems(): NavItem[] {
           icon: 'i-lucide-sliders-vertical',
           subPanel: 'account' as const,
           active: routeSubPanel.value === 'account' && !isRechargeRouteActive.value,
-          customBadge: ticketBadge('/tickets'),
         },
         ...customUserNavItems.value,
       ],

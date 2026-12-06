@@ -561,7 +561,7 @@ describe('AppSidebar secondary subsite application entry', () => {
     expect(wrapper.find('[data-testid="sidebar-quick-recharge"]').exists()).toBe(false)
 
     // Unified L2 'account': surfaces recharge methods (/purchase, /redeem; /deposit gated by crypto_enabled)
-    // alongside account/support items (/billing, /profile, /security, /tickets) with NO /orders duplicate.
+    // alongside account items (/billing, /profile, /security) with NO /orders duplicate.
     const subMenu = wrapper.findAll('[data-testid="nav-menu"]')[0]
     expect(subMenu.find('[data-to="/purchase"]').exists()).toBe(true)
     expect(subMenu.find('[data-to="/redeem"]').exists()).toBe(true)
@@ -569,7 +569,7 @@ describe('AppSidebar secondary subsite application entry', () => {
     expect(subMenu.find('[data-to="/billing"]').exists()).toBe(true)
     expect(subMenu.find('[data-to="/profile"]').exists()).toBe(true)
     expect(subMenu.find('[data-to="/security"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/tickets"]').exists()).toBe(true)
+    expect(subMenu.find('[data-to="/tickets"]').exists()).toBe(false)
     expect(subMenu.find('[data-to="/orders"]').exists()).toBe(false)
     expect(subMenu.find('[data-to="/connect/magpie"]').exists()).toBe(false)
 
@@ -611,7 +611,7 @@ describe('AppSidebar secondary subsite application entry', () => {
     wrapper.unmount()
   })
 
-  it('keeps the unified account/billing L2 sidebar stable with zero remount, renaming, or missing items across /profile, /billing, /security, /tickets, and recharge routes', async () => {
+  it('keeps the unified account/billing L2 sidebar stable with zero remount, renaming, or missing items across /profile, /billing, /security, and recharge routes', async () => {
     sidebarAppState.cachedPublicSettings = {
       ...sidebarAppState.cachedPublicSettings,
       crypto_enabled: true,
@@ -637,15 +637,34 @@ describe('AppSidebar secondary subsite application entry', () => {
     expect(initialItems).toContain('/billing:connectHub.sidebar.viewBillingInvoices')
     expect(initialItems).toContain('/profile:nav.profile')
     expect(initialItems).toContain('/security:nav.securityRecords')
-    expect(initialItems).toContain('/tickets:tickets.title')
     expect(initialItems).toContain('/affiliate:nav.affiliate')
 
-    for (const nextPath of ['/billing', '/security', '/tickets', '/affiliate', '/purchase', '/deposit', '/redeem', '/profile']) {
+    for (const nextPath of ['/billing', '/security', '/affiliate', '/purchase', '/deposit', '/redeem', '/profile']) {
       await router.push(nextPath)
       await flushPromises()
       expect(wrapper.get('.sidebar-nav .sidebar-subpanel-enter').element).toBe(initialPanelEl)
       expect(snapshotItems()).toEqual(initialItems)
       expect(wrapper.get('[data-testid="sidebar-subpanel-title"]').text()).toBe('connectHub.sidebar.entryBillingAccount')
+    }
+    wrapper.unmount()
+  })
+
+  it('shows tickets in Features with the unread badge and highlights ticket details on the main sidebar', async () => {
+    sidebarTicketState.unreadUser = 4
+    const { wrapper, router } = mountSidebar('/dashboard')
+    await router.isReady()
+    await flushPromises()
+    const menu = () => wrapper.findAll('[data-testid="nav-menu"]')[0]
+    const labels = menu().findAll('.nav-entry').map(entry => entry.attributes('data-label'))
+    expect(labels.indexOf('tickets.title')).toBeGreaterThan(labels.indexOf('connectHub.sidebar.groupFeatures'))
+    expect(labels.indexOf('tickets.title')).toBeLessThan(labels.indexOf('nav.sectionConnect'))
+    expect(menu().get('[data-to="/tickets"]').attributes('data-badge')).toBe('4')
+    expect(menu().get('[data-subpanel="account"]').attributes('data-badge')).toBe('')
+    for (const path of ['/tickets', '/tickets/42']) {
+      await router.push(path)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
+      expect(menu().get('[data-to="/tickets"]').attributes('data-active')).toBe('true')
     }
     wrapper.unmount()
   })
