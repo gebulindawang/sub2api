@@ -437,6 +437,7 @@ func normalizeInjectedSettings(settingsJSON []byte) []byte {
 			"subsite_domain",
 			"subsite_footer_text",
 			"subsite_contact_url",
+			"subsite_enabled",
 			"subsite_self_apply_enabled",
 			"oauth_custom_providers",
 			"version",
@@ -625,7 +626,7 @@ func (s *FrontendServer) cachedSiteLogo(reqCtx context.Context) *siteLogoAsset {
 }
 
 func decodeSiteLogoDataURL(value string) (string, []byte, bool) {
-	contentType, content, err := service.DecodeAndValidateRasterDataURL(value, 2*1024*1024)
+	contentType, content, err := service.DecodeAndValidateRasterDataURLCanonical(value, 2*1024*1024)
 	if err != nil {
 		return "", nil, false
 	}

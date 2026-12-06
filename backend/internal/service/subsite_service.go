@@ -233,25 +233,27 @@ type SubsiteDashboardSummary struct {
 }
 
 type SubsiteUserSummary struct {
-	ID                   int64             `json:"id"`
-	Email                string            `json:"email"`
-	Username             string            `json:"username"`
-	Status               string            `json:"status"`
-	Balance              float64           `json:"balance"`
-	BonusBalance         float64           `json:"bonus_balance"`
-	OwnerNetFunded       float64           `json:"owner_net_funded"`
-	MaxBalanceClawback   float64           `json:"max_balance_clawback"`
-	TotalSpent           float64           `json:"total_spent"`
-	TotalRecharged       float64           `json:"total_recharged"`
-	TotalRequests        int64             `json:"total_requests"`
-	RestrictPublicGroups bool              `json:"restrict_public_groups"`
-	AllowedGroups        []int64           `json:"allowed_groups"`
-	GroupRates           map[int64]float64 `json:"group_rates,omitempty"`
-	APIKeysCount         int64             `json:"api_keys_count"`
-	SubsiteID            int64             `json:"subsite_id"`
-	LastLoginAt          *time.Time        `json:"last_login_at,omitempty"`
-	LastActiveAt         *time.Time        `json:"last_active_at,omitempty"`
-	CreatedAt            time.Time         `json:"created_at"`
+	ID                    int64             `json:"id"`
+	Email                 string            `json:"email"`
+	Username              string            `json:"username"`
+	Status                string            `json:"status"`
+	BalanceDisabled       bool              `json:"balance_disabled"`
+	Balance               float64           `json:"balance"`
+	BonusBalance          float64           `json:"bonus_balance"`
+	OwnerNetFunded        float64           `json:"owner_net_funded"`
+	MaxRefundableClawback float64           `json:"max_refundable_clawback"`
+	MaxBalanceClawback    float64           `json:"max_balance_clawback"`
+	TotalSpent            float64           `json:"total_spent"`
+	TotalRecharged        float64           `json:"total_recharged"`
+	TotalRequests         int64             `json:"total_requests"`
+	RestrictPublicGroups  bool              `json:"restrict_public_groups"`
+	AllowedGroups         []int64           `json:"allowed_groups"`
+	GroupRates            map[int64]float64 `json:"group_rates,omitempty"`
+	APIKeysCount          int64             `json:"api_keys_count"`
+	SubsiteID             int64             `json:"subsite_id"`
+	LastLoginAt           *time.Time        `json:"last_login_at,omitempty"`
+	LastActiveAt          *time.Time        `json:"last_active_at,omitempty"`
+	CreatedAt             time.Time         `json:"created_at"`
 }
 
 type SubsiteDistributableGroup struct {
@@ -350,8 +352,9 @@ type SubsiteListFilter struct {
 }
 
 type SubsiteUserFilter struct {
-	Status string
-	Search string
+	Status          string
+	BalanceDisabled *bool
+	Search          string
 	pagination.PaginationParams
 }
 
@@ -864,6 +867,15 @@ func (s *SubsiteService) SetSettingService(settingService *SettingService) {
 		return
 	}
 	s.settingService = settingService
+}
+
+// IsSubsiteEnabled reports whether the global subsite feature toggle is enabled
+// (defaults to true for backwards compatibility when unset or unconfigured).
+func (s *SubsiteService) IsSubsiteEnabled(ctx context.Context) (bool, error) {
+	if s == nil || s.settingService == nil {
+		return SubsiteEnabledDefault, nil
+	}
+	return s.settingService.IsSubsiteEnabled(ctx)
 }
 
 func (s *SubsiteService) SetAffiliateBinder(binder SubsiteAffiliateBinder) {
@@ -1865,10 +1877,10 @@ func (s *SubsiteService) ApplySubsite(ctx context.Context, ownerUserID int64, si
 	return sub, nil
 }
 
-// EdgeSecretConfigured reports whether SUBSITE_EDGE_SECRET is non-empty.
-// Never exposes the secret value itself.
+// EdgeSecretConfigured reports whether at least one SUBSITE_EDGE_SECRET
+// (primary or previous) is non-empty. Never exposes any secret value.
 func (s *SubsiteService) EdgeSecretConfigured() bool {
-	return s != nil && s.cfg != nil && strings.TrimSpace(s.cfg.Subsite.EdgeSecret) != ""
+	return s != nil && s.cfg != nil && len(s.cfg.Subsite.EdgeSecrets()) > 0
 }
 
 func (s *SubsiteService) clearOwnerPriorSubsiteMembership(ctx context.Context, ownerUserID int64) error {

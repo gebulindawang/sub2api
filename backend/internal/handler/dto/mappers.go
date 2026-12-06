@@ -22,6 +22,7 @@ func UserFromServiceShallow(u *service.User) *User {
 		FrozenBalance:              u.FrozenBalance,
 		Concurrency:                u.Concurrency,
 		Status:                     u.Status,
+		BalanceDisabled:            u.BalanceDisabled,
 		AllowedGroups:              u.AllowedGroups,
 		LastActiveAt:               u.LastActiveAt,
 		CreatedAt:                  u.CreatedAt,
@@ -766,6 +767,27 @@ func RedeemCodeFromService(rc *service.RedeemCode) *RedeemCode {
 	}
 	out := redeemCodeFromServiceBase(rc)
 	return &out
+}
+
+// ApplyRedeemInvoiceEnrichment attaches main-site invoice eligibility, CNY face value,
+// and active invoice summary onto a user-facing RedeemCode DTO.
+func ApplyRedeemInvoiceEnrichment(out *RedeemCode, enrichment service.RedeemInvoiceEnrichment) {
+	if out == nil {
+		return
+	}
+	if enrichment.Invoice != nil {
+		copied := *enrichment.Invoice
+		out.Invoice = &copied
+	} else {
+		out.Invoice = nil
+	}
+	out.InvoiceEligible = enrichment.InvoiceEligible
+	if enrichment.InvoiceAmountCNY != nil {
+		amt := *enrichment.InvoiceAmountCNY
+		out.InvoiceAmountCNY = &amt
+	} else {
+		out.InvoiceAmountCNY = nil
+	}
 }
 
 // RedeemCodeFromServiceAdmin converts a service RedeemCode to DTO for admin users.

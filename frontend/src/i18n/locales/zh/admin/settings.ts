@@ -114,6 +114,13 @@ export default {
           enabled: '启用团队协作',
           enabledHint: '关闭后将隐藏用户端团队工作台及侧边栏/快捷搜索入口。',
         },
+        subsite: {
+          title: '分站系统',
+          description: '允许主站用户申请开通分站、管理自有分站并在控制台展示分站入口。默认开启。',
+          configureLink: '前往 分站管理 管理全站分站',
+          enabled: '启用分站功能',
+          enabledHint: '关闭后将隐藏主站用户端开通分站/分站后台入口与管理端分站侧边栏菜单，并拦截自助开通与分站控制台接口（不影响已绑定自定义域名的现有分站正常运行）。',
+        },
         modelPlaza: {
           title: '模型广场',
           description: '以分组为单位向访客展示可用模型与价格的公开页面。默认关闭。',
@@ -601,6 +608,16 @@ export default {
         saved: '上游倍率自动探测设置已保存',
         saveFailed: '保存上游倍率自动探测设置失败'
       },
+      modelWhitelistAutoSync: {
+        title: '上游模型自动同步',
+        description: '按周期自动拉取 API Key 账号的上游 /models 目录并更新模型白名单；存在自定义映射或上游失败时自动跳过并保留现有白名单。',
+        enabled: '启用全局自动同步',
+        enabledHint: '关闭后停止所有后台定时同步任务；单账号手动「立即同步」不受影响。',
+        defaultIntervalHours: '默认同步周期（小时）',
+        defaultIntervalHint: '范围 1–720 小时。对未单独指定周期的账号生效；单账号配置的周期优先生效。',
+        saved: '上游模型自动同步设置已保存',
+        saveFailed: '保存上游模型自动同步设置失败'
+      },
       ollamaCloudUsage: {
         title: 'Ollama Cloud 用量刷新',
         description: '在模型请求驱动下刷新账号在 Ollama 官方设置页展示的用量；默认关闭。无新请求时不会自动抓取。',
@@ -919,7 +936,7 @@ export default {
         enabled: '启用支付',
         enabledHint: '启用或禁用支付系统',
         rechargeCenterEnabled: '显示支付宝 / 微信入口',
-        rechargeCenterEnabledHint: '默认关闭。开启后，在充值页显示已配置的支付宝 / 微信页面；USDT 充值不受影响。',
+        rechargeCenterEnabledHint: '默认关闭。开启后，在充值页自动嵌入「自定义菜单」中面向用户的充值/发卡外链页面；USDT 充值不受影响。',
         enabledPaymentTypes: '启用的服务商',
         enabledPaymentTypesHint: '禁用服务商将同时禁用对应的实例。',
         minAmount: '最低金额',

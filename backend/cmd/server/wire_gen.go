@@ -203,7 +203,13 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	opsService := service.ProvideOpsService(opsRepository, settingRepository, configConfig, accountRepository, userRepository, concurrencyService, gatewayService, openAIGatewayService, geminiMessagesCompatService, antigravityGatewayService, opsSystemLogSink, settingService, authCacheInvalidationWorker, liveBalanceAdjustmentOutboxWorker, usageBalanceSettlementWorker, apiKeyService)
 	teamService := service.ProvideTeamService(teamRepository, billingCacheService, apiKeyAuthCacheInvalidator, settingService, apiKeyService)
 	usageHandler := handler.ProvideUsageHandler(usageService, apiKeyService, opsService, settingService, teamService, channelService)
-	redeemHandler := handler.NewRedeemHandler(redeemService)
+	invoiceRepository := repository.NewInvoiceRepository(db)
+	encryptionKey, err := payment.ProvideEncryptionKey(configConfig)
+	if err != nil {
+		return nil, err
+	}
+	invoiceService := service.NewInvoiceService(invoiceRepository, settingRepository, settingService, billingCacheService, apiKeyAuthCacheInvalidator, encryptionKey)
+	redeemHandler := handler.ProvideRedeemHandler(redeemService, invoiceService)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService)
 	announcementRepository := repository.NewAnnouncementRepository(client)
 	announcementReadRepository := repository.NewAnnouncementReadRepository(client)
@@ -251,14 +257,14 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	pluginManager := service.NewPluginManager(pluginRepository, secretEncryptor, configConfig, pluginHostInfo)
 	accountTestService := service.ProvideAccountTestService(accountRepository, geminiTokenProvider, claudeTokenProvider, grokTokenProvider, antigravityGatewayService, httpUpstream, configConfig, tlsFingerprintProfileService, openAIGatewayService, settingService, pluginManager)
 	crsSyncService := service.NewCRSSyncService(accountRepository, proxyRepository, oAuthService, openAIOAuthService, geminiOAuthService, configConfig)
-	modelWhitelistAutoSyncService := service.ProvideModelWhitelistAutoSyncService(accountRepository, accountTestService, leaderLockCache, db)
+	modelWhitelistAutoSyncService := service.ProvideModelWhitelistAutoSyncService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	accountHandler := admin.ProvideAccountHandler(configConfig, adminService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, rateLimitService, accountUsageService, accountTestService, concurrencyService, crsSyncService, sessionLimitCache, rpmCache, compositeTokenCacheInvalidator, grokQuotaService, modelWhitelistAutoSyncService)
 	adminAnnouncementHandler := handler.ProvideAdminAnnouncementHandler(announcementService, totpService, userService, settingService)
 	dataManagementService := service.NewDataManagementService()
 	dataManagementHandler := admin.NewDataManagementHandler(dataManagementService)
 	backupObjectStoreFactory := repository.NewS3BackupStoreFactory()
 	dbDumper := repository.NewPgDumper(configConfig, db)
-	backupService := service.ProvideBackupService(settingRepository, configConfig, secretEncryptor, backupObjectStoreFactory, dbDumper, leaderLockCache, db)
+	backupService := service.ProvideBackupService(settingRepository, configConfig, secretEncryptor, backupObjectStoreFactory, dbDumper, leaderLockCache, db, settingCacheInvalidationBus)
 	imageStorageFactory := repository.ProvideImageStorageFactory()
 	imageStorageSettingService := service.ProvideImageStorageSettingService(settingRepository, secretEncryptor, backupService, imageStorageFactory, configConfig)
 	backupHandler := admin.NewBackupHandler(backupService, userService, imageStorageSettingService)
@@ -274,15 +280,9 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	proxyHandler := admin.NewProxyHandler(adminService)
 	adminRedeemHandler := admin.NewRedeemHandler(adminService, redeemService)
 	promoHandler := admin.NewPromoHandler(promoService)
-	encryptionKey, err := payment.ProvideEncryptionKey(configConfig)
-	if err != nil {
-		return nil, err
-	}
 	paymentConfigService := service.ProvidePaymentConfigService(client, settingRepository, encryptionKey)
 	registry := payment.ProvideRegistry()
 	defaultLoadBalancer := payment.ProvideDefaultLoadBalancer(client, encryptionKey)
-	invoiceRepository := repository.NewInvoiceRepository(db)
-	invoiceService := service.NewInvoiceService(invoiceRepository, settingRepository, settingService, billingCacheService, apiKeyAuthCacheInvalidator, encryptionKey)
 	paymentService := service.ProvidePaymentService(client, registry, defaultLoadBalancer, redeemService, subscriptionService, paymentConfigService, userRepository, groupRepository, affiliateService, notificationEmailService, subsiteService, invoiceService, configConfig)
 	settingHandler := handler.ProvideAdminSettingHandler(settingService, emailService, turnstileService, aliyunCaptchaService, opsService, paymentConfigService, paymentService, invoiceService, userAttributeService, notificationEmailService, totpService, userService)
 	opsHandler := admin.NewOpsHandler(opsService)
@@ -336,7 +336,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	subsiteSecurityRepository := repository.NewSubsiteSecurityRepository(db, secretEncryptor)
 	subsiteSecurityVersionStore := repository.NewSubsiteSecurityVersionStore(redisClient)
 	subsiteSecurityService := service.ProvideSubsiteSecurityService(subsiteSecurityRepository, subsiteService, settingService, emailService, turnstileService, aliyunCaptchaService, subsiteSecurityVersionStore)
-	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db, accountOpsService)
+	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, groupRepository, accountTestService, settingService, leaderLockCache, db, accountOpsService)
 	subsiteConsoleService := service.ProvideSubsiteConsoleService(subsiteService, userRepository, apiKeyRepository, announcementService, authService, emailService, totpService, billingCacheService, apiKeyAuthCacheInvalidator, settingService, subsiteSecurityService, groupWatchService, accountRepository, groupRepository, schedulerSnapshotService, accountTestService, upstreamBillingProbeService, rateLimitService, paymentService)
 	subsiteHandler := admin.NewSubsiteHandler(subsiteConsoleService)
 	teamHandler := admin.NewTeamHandler(teamService, usageService)
@@ -387,7 +387,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	batchImageCleanupService := service.ProvideBatchImageCleanupService(batchImageRepository, accountRepository, configConfig)
 	batchImageHandler := handler.ProvideBatchImageHandler(batchImagePublicService, batchImageDownloadService, batchImageCleanupService, openAIGatewayHandler)
 	cnProviderBalanceCheckService := service.ProvideCNProviderBalanceCheckService(accountRepository, cnProviderBalanceService, cnProviderQuotaService, configConfig)
-	userBarkService := provideNotificationRuntime(db, secretEncryptor, redisClient, balanceNotifyService, cnProviderBalanceCheckService, groupWatchService)
+	userBarkService := provideNotificationRuntime(db, secretEncryptor, redisClient, balanceNotifyService, cnProviderBalanceCheckService, groupWatchService, userService)
 	mainLocalCryptoRuntime := provideLocalCryptoRuntime(configConfig, db, client, settingService, paymentService, userBarkService, totpService, emailService, redisClient)
 	cryptoHandler := mainLocalCryptoRuntime.CryptoHandler
 	cryptoDepositHandler := mainLocalCryptoRuntime.CryptoDepositHandler

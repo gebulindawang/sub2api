@@ -2489,22 +2489,33 @@ func debitSubsiteOwnerTx(ctx context.Context, tx *sql.Tx, subsiteID, ownerUserID
 	case "", "balance":
 		// Default funding source: users.balance already reflects frozen_balance holds.
 		var balRaw, frozenRaw string
+		var balanceDisabled bool
 		if err := tx.QueryRowContext(ctx,
-			`SELECT balance::text, frozen_balance::text FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+			`SELECT balance::text, frozen_balance::text, balance_disabled FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
 			ownerUserID,
-		).Scan(&balRaw, &frozenRaw); err != nil {
+		).Scan(&balRaw, &frozenRaw, &balanceDisabled); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return service.ErrUserNotFound
 			}
 			return err
 		}
 		_ = frozenRaw
-		spendable := subsiteParseDecimal(balRaw)
+		if balanceDisabled {
+			return service.ErrBalanceDisabled
+		}
+		unsettledPersonal, err := sumUnsettledPersonalSettlementsQuery(ctx, tx, ownerUserID)
+		if err != nil {
+			return err
+		}
+		spendable := subsiteTrunc8(subsiteParseDecimal(balRaw).Sub(unsettledPersonal))
+		if spendable.IsNegative() {
+			spendable = decimal.Zero
+		}
 		if spendable.LessThan(amount) {
 			return service.ErrSubsiteInsufficientBalance
 		}
 		res, err := tx.ExecContext(ctx,
-			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance >= $1`,
+			`UPDATE users SET balance = balance - $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL AND balance_disabled = FALSE AND balance >= $1`,
 			amount.StringFixed(8), ownerUserID,
 		)
 		if err != nil {
@@ -3395,6 +3406,10 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 		args = append(args, st)
 		where = append(where, fmt.Sprintf("u.status = $%d", len(args)))
 	}
+	if filter.BalanceDisabled != nil {
+		args = append(args, *filter.BalanceDisabled)
+		where = append(where, fmt.Sprintf("u.balance_disabled = $%d", len(args)))
+	}
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		pattern := "%" + escapeSQLLike(search) + "%"
 		args = append(args, pattern)
@@ -3409,7 +3424,7 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 	}
 	args = append(args, filter.Limit(), filter.Offset())
 	rows, err := r.db.QueryContext(ctx,
-		fmt.Sprintf(`SELECT u.id, u.email, COALESCE(u.username, ''), u.status,
+		fmt.Sprintf(`SELECT u.id, u.email, COALESCE(u.username, ''), u.status, u.balance_disabled,
 		                    u.balance::double precision, u.total_recharged::double precision,
 		                    u.restrict_public_groups, u.subsite_id, u.last_login_at, u.created_at
 		               FROM users u
@@ -3428,7 +3443,7 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 	for rows.Next() {
 		var u service.SubsiteUserSummary
 		var lastLogin sql.NullTime
-		if err := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Status, &u.Balance, &u.TotalRecharged, &u.RestrictPublicGroups, &u.SubsiteID, &lastLogin, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.Email, &u.Username, &u.Status, &u.BalanceDisabled, &u.Balance, &u.TotalRecharged, &u.RestrictPublicGroups, &u.SubsiteID, &lastLogin, &u.CreatedAt); err != nil {
 			return nil, nil, err
 		}
 		if lastLogin.Valid {
@@ -3553,7 +3568,7 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		subsiteID, pq.Array(ids),
 	)
 	clawbackMap := r.queryDecimalMapByUserID(ctx,
-		`SELECT user_id, COALESCE(SUM(amount), 0)::text
+		`SELECT user_id, COALESCE(SUM(debt_offset + owner_refunded), 0)::text
 		   FROM subsite_offline_clawbacks
 		  WHERE subsite_id = $1
 		    AND user_id = ANY($2)
@@ -3615,11 +3630,12 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 		if withdrawable.IsNegative() {
 			withdrawable = decimal.Zero
 		}
-		maxClawback := withdrawable
-		if netFunded.LessThan(maxClawback) {
-			maxClawback = netFunded
+		maxRefundable := withdrawable
+		if netFunded.LessThan(maxRefundable) {
+			maxRefundable = netFunded
 		}
-		users[i].MaxBalanceClawback, _ = maxClawback.Float64()
+		users[i].MaxRefundableClawback, _ = maxRefundable.Float64()
+		users[i].MaxBalanceClawback, _ = withdrawable.Float64()
 	}
 }
 
@@ -3627,13 +3643,13 @@ func (r *subsiteRepository) GetSubsiteUserByID(ctx context.Context, subsiteID, u
 	var u service.SubsiteUserSummary
 	var lastLogin sql.NullTime
 	err := r.db.QueryRowContext(ctx,
-		`SELECT id, email, COALESCE(username, ''), status,
+		`SELECT id, email, COALESCE(username, ''), status, balance_disabled,
 		        balance::double precision, total_recharged::double precision,
 		        restrict_public_groups, subsite_id, last_login_at, created_at
 		   FROM users
 		  WHERE id = $1 AND subsite_id = $2 AND deleted_at IS NULL`,
 		userID, subsiteID,
-	).Scan(&u.ID, &u.Email, &u.Username, &u.Status, &u.Balance, &u.TotalRecharged, &u.RestrictPublicGroups, &u.SubsiteID, &lastLogin, &u.CreatedAt)
+	).Scan(&u.ID, &u.Email, &u.Username, &u.Status, &u.BalanceDisabled, &u.Balance, &u.TotalRecharged, &u.RestrictPublicGroups, &u.SubsiteID, &lastLogin, &u.CreatedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrSubsiteUserNotMember
@@ -5792,7 +5808,14 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 	}
 	if qualType == service.SubsiteQualificationBalanceFee && feeDec.IsPositive() {
 		_ = frozenRaw
-		spendable := subsiteParseDecimal(balRaw)
+		unsettledPersonal, uErr := sumUnsettledPersonalSettlementsQuery(ctx, tx, input.UserID)
+		if uErr != nil {
+			return nil, fmt.Errorf("sum unsettled personal settlements: %w", uErr)
+		}
+		spendable := subsiteTrunc8(subsiteParseDecimal(balRaw).Sub(unsettledPersonal))
+		if spendable.IsNegative() {
+			spendable = decimal.Zero
+		}
 		if spendable.LessThan(feeDec) {
 			return nil, service.ErrSubsiteInsufficientBalance
 		}

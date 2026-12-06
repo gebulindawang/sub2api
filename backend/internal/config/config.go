@@ -3,6 +3,7 @@ package config
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -83,7 +84,7 @@ const (
 
 // DefaultCSPPolicy is the default Content-Security-Policy with nonce support
 // __CSP_NONCE__ will be replaced with actual nonce at request time by the SecurityHeaders middleware
-const DefaultCSPPolicy = "default-src 'self'; worker-src 'self' blob:; script-src 'self' __CSP_NONCE__ https://challenges.cloudflare.com https://*.alicdn.com https://static.cloudflareinsights.com https://turing.captcha.qcloud.com https://turing.captcha.gtimg.com https://ca.turing.captcha.qcloud.com https://global.turing.captcha.gtimg.com https://www.tycaptcha.com https://cloudcache.tencentcs.com https://*.stripe.com https://static.airwallex.com https://checkout.airwallex.com https://static-demo.airwallex.com https://checkout-demo.airwallex.com; style-src 'self' 'unsafe-inline' https://*.captcha.gtimg.com https://fonts.googleapis.com https://*.alicdn.com https://static.airwallex.com https://checkout.airwallex.com https://static-demo.airwallex.com https://checkout-demo.airwallex.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://turing.captcha.qcloud.com https://www.tycaptcha.com https://rce.tencentrio.com https:; frame-src 'self' https://challenges.cloudflare.com https://turing.captcha.qcloud.com https://ca.turing.captcha.qcloud.com https://www.tycaptcha.com https://*.stripe.com https://checkout.airwallex.com https://checkout-demo.airwallex.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+const DefaultCSPPolicy = "default-src 'self'; worker-src 'self' blob:; script-src 'self' __CSP_NONCE__ https://challenges.cloudflare.com https://*.alicdn.com https://static.cloudflareinsights.com https://turing.captcha.qcloud.com https://turing.captcha.gtimg.com https://ca.turing.captcha.qcloud.com https://global.turing.captcha.gtimg.com https://www.tycaptcha.com https://cloudcache.tencentcs.com https://*.stripe.com https://static.airwallex.com https://checkout.airwallex.com; style-src 'self' 'unsafe-inline' https://*.captcha.gtimg.com https://fonts.googleapis.com https://*.alicdn.com https://static.airwallex.com https://checkout.airwallex.com; img-src 'self' data: blob: https:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://turing.captcha.qcloud.com https://www.tycaptcha.com https://rce.tencentrio.com https:; frame-src 'self' https://challenges.cloudflare.com https://turing.captcha.qcloud.com https://ca.turing.captcha.qcloud.com https://www.tycaptcha.com https://*.stripe.com https://checkout.airwallex.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 // UMQ（用户消息队列）模式常量
 const (
@@ -173,10 +174,53 @@ type AliyunMachineTranslationConfig struct {
 // SubsiteConfig 控制分站边缘层认证、DNS CNAME 目标、保留域名与 On-Demand TLS 签发限流。
 type SubsiteConfig struct {
 	EdgeSecret                 string   `mapstructure:"edge_secret"`
+	EdgeSecretPrevious         string   `mapstructure:"edge_secret_previous"`
 	CnameTarget                string   `mapstructure:"cname_target"`
 	ReservedDomains            []string `mapstructure:"reserved_domains"`
 	TLSCertRatePerDomainPerDay int      `mapstructure:"tls_cert_rate_per_domain_per_day"`
 	TLSCertGlobalPerMinute     int      `mapstructure:"tls_cert_global_per_minute"`
+}
+
+// EdgeSecrets returns the deduplicated, trimmed, non-empty secrets accepted for
+// X-Subsite-Edge-Secret verification. EdgeSecret is treated as one opaque
+// literal secret (never split on commas so existing secrets containing commas
+// remain compatible with Caddy/Nginx templates); zero-downtime key rotation is
+// performed via EdgeSecretPrevious (SUBSITE_EDGE_SECRET_PREVIOUS).
+func (c SubsiteConfig) EdgeSecrets() []string {
+	out := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return
+		}
+		if _, ok := seen[s]; ok {
+			return
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	add(c.EdgeSecret)
+	add(c.EdgeSecretPrevious)
+	return out
+}
+
+// MatchSubsiteEdgeSecrets checks whether provided matches any configured secret
+// in expected using constant-time comparison across all slots without
+// short-circuiting.
+func MatchSubsiteEdgeSecrets(provided string, expected []string) bool {
+	if provided == "" || len(expected) == 0 {
+		return false
+	}
+	providedBytes := []byte(provided)
+	matched := 0
+	for _, secret := range expected {
+		if secret == "" {
+			continue
+		}
+		matched |= subtle.ConstantTimeCompare(providedBytes, []byte(secret))
+	}
+	return matched == 1
 }
 
 // PluginConfig 控制管理员手动上传的本地进程插件。
@@ -1431,6 +1475,11 @@ type GatewayConfig struct {
 	// 超过此时间未使用的客户端会被标记为可回收
 	// 建议值：根据用户访问频率设置，一般 10-30 分钟
 	ClientIdleTTLSeconds int `mapstructure:"client_idle_ttl_seconds"`
+	// UpstreamRequestGzipHosts: 允许发送 Content-Encoding: gzip 压缩 JSON 请求体的上游主机白名单
+	// 每项支持精确 "host:port" 或裸主机名/IP；默认为空（按需显式启用）。
+	UpstreamRequestGzipHosts []string `mapstructure:"upstream_request_gzip_hosts"`
+	// UpstreamRequestGzipMinBytes: 触发上游请求体 gzip 压缩的最小字节阈值（默认 4096 字节，设为 0 时回退默认 4096 字节）
+	UpstreamRequestGzipMinBytes int `mapstructure:"upstream_request_gzip_min_bytes"`
 	// ConcurrencySlotTTLMinutes: 并发槽位过期时间（分钟）
 	// 应大于最长 LLM 请求时间，防止请求完成前槽位过期
 	ConcurrencySlotTTLMinutes int `mapstructure:"concurrency_slot_ttl_minutes"`
@@ -2416,6 +2465,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	// viper 的 AutomaticEnv 无法把逗号分隔的字符串反序列化成 []string，列表型配置
 	// 需要像 trusted_proxies 一样显式读取环境变量。
 	imagesExtraPrefixesEnv, imagesExtraPrefixesEnvConfigured := os.LookupEnv("GATEWAY_OPENAI_IMAGES_EXTRA_MODEL_PREFIXES")
+	upstreamRequestGzipHostsEnv, upstreamRequestGzipHostsEnvConfigured := os.LookupEnv("GATEWAY_UPSTREAM_REQUEST_GZIP_HOSTS")
 	trustedProxiesConfigured := viper.InConfig("server.trusted_proxies") ||
 		viper.IsSet("server.trusted_proxies") || trustedProxiesEnvConfigured
 
@@ -2431,6 +2481,11 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	}
 	if imagesExtraPrefixesEnvConfigured {
 		cfg.Gateway.OpenAIImagesExtraModelPrefixes = normalizeStringSlice(strings.Split(imagesExtraPrefixesEnv, ","))
+	}
+	if upstreamRequestGzipHostsEnvConfigured {
+		cfg.Gateway.UpstreamRequestGzipHosts = normalizeStringSlice(strings.Split(upstreamRequestGzipHostsEnv, ","))
+	} else {
+		cfg.Gateway.UpstreamRequestGzipHosts = normalizeStringSlice(cfg.Gateway.UpstreamRequestGzipHosts)
 	}
 	if honeypotExemptEnv, ok := os.LookupEnv("SECURITY_HONEYPOT_EXEMPT_NETS"); ok {
 		cfg.Security.HoneypotExemptNets = normalizeStringSlice(strings.Split(honeypotExemptEnv, ","))
@@ -3210,9 +3265,11 @@ func setDefaults() {
 	viper.SetDefault("gateway.max_idle_conns", 2560)          // 最大空闲连接总数（高并发场景可调大）
 	viper.SetDefault("gateway.max_idle_conns_per_host", 120)  // 每主机最大空闲连接（HTTP/2 场景默认）
 	viper.SetDefault("gateway.max_conns_per_host", 1024)      // 每主机最大连接数（含活跃；流式/HTTP1.1 场景可调大，如 2400+）
-	viper.SetDefault("gateway.idle_conn_timeout_seconds", 90) // 空闲连接超时（秒）
+	viper.SetDefault("gateway.idle_conn_timeout_seconds", 45) // 空闲连接超时（秒，严格小于上游常见 60–65s 空闲断连阈值）
 	viper.SetDefault("gateway.max_upstream_clients", 5000)
 	viper.SetDefault("gateway.client_idle_ttl_seconds", 900)
+	viper.SetDefault("gateway.upstream_request_gzip_hosts", []string{})
+	viper.SetDefault("gateway.upstream_request_gzip_min_bytes", 4096)
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
 	viper.SetDefault("gateway.stream_keepalive_interval", 10)
@@ -3399,6 +3456,7 @@ func setEnvReachableDefaults() {
 	viper.SetDefault("aliyun_machine_translation.access_key_id", "")
 	viper.SetDefault("aliyun_machine_translation.access_key_secret", "")
 	viper.SetDefault("subsite.edge_secret", "")
+	viper.SetDefault("subsite.edge_secret_previous", "")
 	viper.SetDefault("subsite.cname_target", "")
 	viper.SetDefault("subsite.reserved_domains", []string{})
 	viper.SetDefault("subsite.tls_cert_rate_per_domain_per_day", 5)
@@ -3459,7 +3517,16 @@ func (c *Config) Validate() error {
 	if c.Subsite.TLSCertGlobalPerMinute < 0 || c.Subsite.TLSCertGlobalPerMinute > 10000 {
 		return fmt.Errorf("subsite.tls_cert_global_per_minute must be between 0 and 10000")
 	}
-	c.Subsite.EdgeSecret = strings.TrimSpace(c.Subsite.EdgeSecret)
+	rawEdgeSecret := c.Subsite.EdgeSecret
+	c.Subsite.EdgeSecret = strings.TrimSpace(rawEdgeSecret)
+	if rawEdgeSecret != "" && c.Subsite.EdgeSecret == "" {
+		return fmt.Errorf("subsite.edge_secret must not be whitespace-only")
+	}
+	rawEdgeSecretPrevious := c.Subsite.EdgeSecretPrevious
+	c.Subsite.EdgeSecretPrevious = strings.TrimSpace(rawEdgeSecretPrevious)
+	if rawEdgeSecretPrevious != "" && c.Subsite.EdgeSecretPrevious == "" {
+		return fmt.Errorf("subsite.edge_secret_previous must not be whitespace-only")
+	}
 	c.Subsite.CnameTarget = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Subsite.CnameTarget), "."))
 	if c.Server.ReadHeaderTimeout < 1 || c.Server.ReadHeaderTimeout > 60 {
 		return fmt.Errorf("server.read_header_timeout must be between 1 and 60 seconds")
@@ -4231,13 +4298,16 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("gateway.idle_conn_timeout_seconds must be positive")
 	}
 	if c.Gateway.IdleConnTimeoutSeconds > 180 {
-		slog.Warn("gateway.idle_conn_timeout_seconds is high; consider 60-120 seconds for better connection reuse", "idle_conn_timeout_seconds", c.Gateway.IdleConnTimeoutSeconds)
+		slog.Warn("gateway.idle_conn_timeout_seconds is high; consider 30-55 seconds to stay below upstream keep-alive timeouts", "idle_conn_timeout_seconds", c.Gateway.IdleConnTimeoutSeconds)
 	}
 	if c.Gateway.MaxUpstreamClients <= 0 {
 		return fmt.Errorf("gateway.max_upstream_clients must be positive")
 	}
 	if c.Gateway.ClientIdleTTLSeconds <= 0 {
 		return fmt.Errorf("gateway.client_idle_ttl_seconds must be positive")
+	}
+	if c.Gateway.UpstreamRequestGzipMinBytes < 0 {
+		return fmt.Errorf("gateway.upstream_request_gzip_min_bytes must be non-negative")
 	}
 	if c.Gateway.ConcurrencySlotTTLMinutes <= 0 {
 		return fmt.Errorf("gateway.concurrency_slot_ttl_minutes must be positive")

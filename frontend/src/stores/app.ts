@@ -7,10 +7,9 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import type { Toast, ToastType, PublicSettings } from '@/types'
 import { i18n } from '@/i18n'
-import {
-  checkUpdates as checkUpdatesAPI,
-  type VersionInfo,
-  type ReleaseInfo
+import type {
+  VersionInfo,
+  ReleaseInfo
 } from '@/api/admin/system'
 import { getPublicSettings as fetchPublicSettingsAPI } from '@/api/auth'
 import { hasUnsafeControlOrBackslash, isForbiddenSvgUrl, sanitizeUrl } from '@/utils/url'
@@ -105,6 +104,7 @@ export const useAppStore = defineStore('app', () => {
       ''
   )
   const teamsEnabled = computed(() => cachedPublicSettings.value?.teams_enabled !== false)
+  const subsiteEnabled = computed(() => cachedPublicSettings.value?.subsite_enabled !== false)
 
   const loadingCount = ref<number>(0)
 
@@ -315,7 +315,8 @@ export const useAppStore = defineStore('app', () => {
 
     versionLoading.value = true
     try {
-      const data = await checkUpdatesAPI(force)
+      const { checkUpdates } = await import('@/api/admin/system')
+      const data = await checkUpdates(force)
       currentVersion.value = data.current_version
       latestVersion.value = data.latest_version
       hasUpdate.value = data.has_update
@@ -494,6 +495,7 @@ export const useAppStore = defineStore('app', () => {
         service_quota_enabled: false,
         affiliate_enabled: false,
         teams_enabled: true,
+        subsite_enabled: true,
         allow_user_view_error_requests: false,
         theme_primary: 'blue',
         theme_neutral: 'neutral',
@@ -704,6 +706,7 @@ export const useAppStore = defineStore('app', () => {
     subsiteFooterText,
     subsiteContactUrl,
     teamsEnabled,
+    subsiteEnabled,
 
     // Actions
     toggleSidebar,

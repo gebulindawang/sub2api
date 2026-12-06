@@ -2367,6 +2367,10 @@ func init() {
 	userDescRpmLimit := userFields[23].Descriptor()
 	// user.DefaultRpmLimit holds the default value on creation for the rpm_limit field.
 	user.DefaultRpmLimit = userDescRpmLimit.Default.(int)
+	// userDescBalanceDisabled is the schema descriptor for balance_disabled field.
+	userDescBalanceDisabled := userFields[25].Descriptor()
+	// user.DefaultBalanceDisabled holds the default value on creation for the balance_disabled field.
+	user.DefaultBalanceDisabled = userDescBalanceDisabled.Default.(bool)
 	userallowedgroupFields := schema.UserAllowedGroup{}.Fields()
 	_ = userallowedgroupFields
 	// userallowedgroupDescCreatedAt is the schema descriptor for created_at field.

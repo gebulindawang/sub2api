@@ -198,7 +198,16 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 
 	sessionID := explicitOpenAIRequestSessionID(c, body)
 	if sessionID == "" && len(body) > 0 {
-		sessionID = deriveOpenAIContentSessionSeed(body)
+		prefix := ""
+		if isGrokRequestContext(c, body) {
+			prefix = grokStickyAffinityPrefixCtx(c, body)
+		}
+		currentHash, legacyHash := deriveOpenAIContentSessionHashes(body, prefix)
+		if currentHash == "" {
+			return ""
+		}
+		attachOpenAILegacySessionHashToGin(c, legacyHash)
+		return currentHash
 	}
 	if sessionID == "" {
 		return ""
@@ -211,6 +220,17 @@ func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) 
 	currentHash, legacyHash := deriveOpenAISessionHashes(sessionID)
 	attachOpenAILegacySessionHashToGin(c, legacyHash)
 	return currentHash
+}
+
+func grokStickyAffinityPrefixCtx(c *gin.Context, body []byte) string {
+	model := ""
+	if len(body) > 0 {
+		model = strings.ToLower(strings.TrimSpace(RequestBodyTop(c, body).Get("model").String()))
+	}
+	if model == "" {
+		return "grok-affinity:v1:"
+	}
+	return "grok-affinity:v1:" + model + ":"
 }
 
 // grokStickyAffinitySeedCtx scopes sticky routing by model without changing the
@@ -1109,7 +1129,7 @@ func (s *OpenAIGatewayService) tryStickySessionHit(ctx context.Context, groupID 
 	// 刷新会话 TTL 并返回账号
 	// Refresh session TTL and return account
 	_ = s.refreshStickySessionTTL(ctx, groupID, sessionHash, openaiStickySessionTTL)
-	return account
+	return s.isolateSelectedAccount(account)
 }
 
 // selectBestAccount 从候选账号中选择最佳账号（优先级 + LRU）。
@@ -1401,7 +1421,7 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 			return a
 		}
 		if schedulerSnapshotOnlyFromContext(ctx) && s.schedulerSnapshot != nil {
-			a, err := s.schedulerSnapshot.getAccountForRequest(ctx, id)
+			a, err := s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, id)
 			if err == nil {
 				parentCacheL2[id] = a
 				return a
@@ -1901,7 +1921,7 @@ func (s *OpenAIGatewayService) openAIAccountMatchesSchedulingGroup(account *Acco
 }
 
 func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accountID int64) (*Account, error) {
-	if account, ok := schedulerHydratedAccount(ctx, accountID); ok {
+	if account, ok := schedulerHydratedAccountReadOnly(ctx, accountID); ok {
 		if s.isOpenAIAccountBlockedBySchedulingThreshold(ctx, account) {
 			return nil, nil
 		}
@@ -1917,7 +1937,7 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 		err     error
 	)
 	if s.schedulerSnapshot != nil {
-		account, err = s.schedulerSnapshot.getAccountForRequest(ctx, accountID)
+		account, err = s.schedulerSnapshot.getAccountForRequestReadOnly(ctx, accountID)
 	} else {
 		account, err = s.accountRepo.GetByID(ctx, accountID)
 	}
@@ -1940,7 +1960,7 @@ func (s *OpenAIGatewayService) getSchedulableAccount(ctx context.Context, accoun
 			return nil, nil
 		}
 	}
-	rememberSchedulerHydratedAccount(ctx, account)
+	rememberSchedulerHydratedAccountReadOnly(ctx, account)
 	return account, nil
 }
 
@@ -1976,6 +1996,13 @@ func (s *OpenAIGatewayService) isOpenAIAccountBlockedBySchedulingThreshold(ctx c
 		return false
 	}
 	return s.rateLimitService.ApplyAccountSchedulingThreshold(ctx, account)
+}
+
+func (s *OpenAIGatewayService) isolateSelectedAccount(account *Account) *Account {
+	if account == nil || s == nil || s.schedulerSnapshot == nil {
+		return account
+	}
+	return isolateSelectedSnapshotAccount(account)
 }
 
 func (s *OpenAIGatewayService) hydrateSelectedAccount(ctx context.Context, account *Account) (*Account, error) {

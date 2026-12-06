@@ -56,11 +56,11 @@
               {{ t('keys.rotationShowAll') }}
             </UButton>
           </div>
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
             <SearchInput
               v-model="filterSearch"
               :placeholder="t('keys.searchPlaceholder')"
-              class="w-full sm:w-64"
+              class="col-span-2 w-full sm:w-64"
               @search="onFilterChange"
             />
             <Select
@@ -246,7 +246,7 @@
                 :icon="copiedKeyId === row.id ? 'i-lucide-check' : 'i-lucide-copy'"
                 :aria-label="t('keys.copyKey')"
                 :title="t('keys.copyKey')"
-                class="shrink-0"
+                class="shrink-0 max-md:min-h-9 max-md:min-w-9 pointer-coarse:min-h-11 pointer-coarse:min-w-11"
                 data-test="key-copy"
                 @click.stop="copyRowKey(row)"
               />
@@ -254,9 +254,9 @@
           </template>
 
           <template #cell-name="{ value, row }">
-            <div class="flex flex-col gap-1">
-              <div class="flex items-center gap-1.5">
-                <span class="font-medium text-highlighted">{{ value }}</span>
+            <div class="flex min-w-0 max-w-[220px] flex-col gap-1">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="truncate font-medium text-highlighted" :title="value">{{ value }}</span>
                 <Icon
                   v-if="row.ip_whitelist?.length > 0 || row.ip_blacklist?.length > 0"
                   name="shield"
@@ -574,17 +574,17 @@
 
           <template #cell-expires_at="{ value }">
             <span v-if="value" :class="[
-              'text-sm tabular-nums',
+              'whitespace-nowrap text-sm tabular-nums',
               new Date(value) < new Date() ? 'text-error' : 'text-muted'
             ]">
               {{ formatDateTime(value) }}
             </span>
-            <span v-else class="text-sm text-dimmed">{{ t('keys.noExpiration') }}</span>
+            <span v-else class="whitespace-nowrap text-sm text-dimmed">{{ t('keys.noExpiration') }}</span>
           </template>
 
           <template #cell-status="{ value }">
             <span :class="[
-              'badge',
+              'badge whitespace-nowrap',
               value === 'active' ? 'badge-success' :
               value === 'quota_exhausted' ? 'badge-warning' :
               value === 'expired' || value === 'disabled' ? 'badge-danger' :
@@ -595,21 +595,21 @@
           </template>
 
           <template #cell-last_used_at="{ value }">
-            <span v-if="value" class="text-sm tabular-nums text-muted">
+            <span v-if="value" class="whitespace-nowrap text-sm tabular-nums text-muted">
               {{ formatDateTime(value) }}
             </span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
           <template #cell-last_used_ip="{ value }">
-            <span v-if="value" class="font-mono text-sm tabular-nums text-muted">
+            <span v-if="value" class="font-mono text-sm tabular-nums text-muted md:whitespace-nowrap">
               {{ value }}
             </span>
             <span v-else class="text-sm text-dimmed">-</span>
           </template>
 
           <template #cell-created_at="{ value }">
-            <span class="text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
+            <span class="whitespace-nowrap text-sm tabular-nums text-muted">{{ formatDateTime(value) }}</span>
           </template>
 
           <template #cell-actions="{ row }">
@@ -1816,6 +1816,8 @@
           <button
             v-for="option in filteredGroupOptions"
             :key="option.value ?? 'null'"
+            data-test="group-selector-option"
+            :data-group-id="option.value ?? undefined"
             @click="changeGroup(selectedKeyForGroup!, option.value)"
             :class="[
               'flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm transition-colors',
@@ -3369,13 +3371,19 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   }
   if (key.group_id === newGroupId) return
 
+  const previousGroupId = key.group_id
+  const previousGroupIds = key.group_ids
   try {
+    // The badge reads group_ids first, so the optimistic patch must move both fields together.
     key.group_id = newGroupId
+    key.group_ids = newGroupId == null ? [] : [newGroupId]
     const updated = await keysAPI.update(key.id, { group_id: newGroupId })
     // Merge the response so the row and its group badge update in place.
     mergeKeyLocally(updated)
     appStore.showSuccess(t('keys.groupChangedSuccess'))
   } catch (error) {
+    key.group_id = previousGroupId
+    key.group_ids = previousGroupIds
     appStore.showError(t('keys.failedToChangeGroup'))
   }
 }
@@ -3523,6 +3531,16 @@ const mergeKeyLocally = (updated: ApiKey | null | undefined): ApiKey | null => {
     if (value === undefined) continue
     if (value === null && (field === 'group' || field === 'user')) continue
     target[field] = value
+  }
+  // The server omits group_ids (omitempty) for single-route keys. Without this reset the
+  // route list resolved after the first switch stays on the row and wins over every later
+  // group_id, so the badge froze after one change (#888).
+  if (
+    Object.prototype.hasOwnProperty.call(patch, 'group_id') &&
+    !(Array.isArray(patch.group_ids) && patch.group_ids.length > 0) &&
+    patch.route_mode !== 'smart'
+  ) {
+    merged.group_ids = merged.group_id == null ? [] : [merged.group_id]
   }
   if (merged.group_id == null) {
     merged.group = undefined
@@ -4341,6 +4359,13 @@ onUnmounted(() => {
 .key-row-action { display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; padding: 5px 6px; border-radius: 6px; color: var(--ui-text-muted); font-size: 11px; line-height: 14px; white-space: nowrap; transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 .key-row-action:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 1px; }
 .key-risk-rotate { display: inline-flex; align-items: center; gap: 3px; padding: 1px 7px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--ui-warning) 45%, transparent); color: color-mix(in srgb, var(--ui-warning) 90%, var(--ui-text)); font-size: 11px; line-height: 16px; white-space: nowrap; transition: background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
+@media (pointer: coarse), (max-width: 767px) {
+  .key-row-action {
+    min-height: 40px;
+    min-width: 44px;
+    padding: 6px 10px;
+  }
+}
 @media (pointer: coarse) {
   .key-row-action {
     min-height: 44px;

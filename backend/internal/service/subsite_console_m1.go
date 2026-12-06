@@ -2,8 +2,11 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -312,6 +315,21 @@ func (s *SubsiteConsoleService) ValidateOwnerUsageScopeFilters(ctx context.Conte
 
 // --- R3: Batch Operations ---
 
+// SubsiteBatchUsersOptions carries optional parameters for BatchOwnerUsersWithOptions.
+type SubsiteBatchUsersOptions struct {
+	AllowedGroups  *[]int64
+	Reason         string
+	ReclaimMode    string
+	IdempotencyKey string
+	ActorUserID    int64
+	ClientIP       string
+}
+
+func buildBatchUserReclaimIdempotencyKey(batchKey string, userID int64) string {
+	sum := sha256.Sum256([]byte(batchKey))
+	return fmt.Sprintf("bd:%s:u:%d", hex.EncodeToString(sum[:16]), userID)
+}
+
 func (s *SubsiteConsoleService) BatchOwnerUsers(
 	ctx context.Context,
 	subsite *Subsite,
@@ -320,9 +338,33 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 	allowedGroups *[]int64,
 	reason string,
 ) (*SubsiteBatchUpdateResult, error) {
+	return s.BatchOwnerUsersWithOptions(ctx, subsite, rawIDs, action, SubsiteBatchUsersOptions{
+		AllowedGroups: allowedGroups,
+		Reason:        reason,
+		ActorUserID:   subsiteOwnerIDOrZero(subsite),
+	})
+}
+
+func subsiteOwnerIDOrZero(subsite *Subsite) int64 {
+	if subsite == nil {
+		return 0
+	}
+	return subsite.OwnerUserID
+}
+
+func (s *SubsiteConsoleService) BatchOwnerUsersWithOptions(
+	ctx context.Context,
+	subsite *Subsite,
+	rawIDs []int64,
+	action string,
+	opts SubsiteBatchUsersOptions,
+) (*SubsiteBatchUpdateResult, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
+	}
+	if subsite.Status != SubsiteStatusActive {
+		return nil, ErrSubsiteInactive
 	}
 	ids, err := NormalizeSubsiteBatchIDs(rawIDs, subsiteMaxBatchIDs)
 	if err != nil {
@@ -330,14 +372,44 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 	}
 	act := strings.TrimSpace(strings.ToLower(action))
 	switch act {
-	case "enable", "disable", "set_allowed_groups":
+	case "enable", "disable", "disable_balance", "enable_balance", "set_allowed_groups":
 	default:
-		return nil, infraerrors.BadRequest("INVALID_REQUEST", "action must be enable, disable, or set_allowed_groups")
+		return nil, infraerrors.BadRequest("INVALID_REQUEST", "action must be enable, disable, disable_balance, enable_balance, or set_allowed_groups")
+	}
+
+	reclaimMode := SubsiteDisableReclaimModeNone
+	if act == "disable" && strings.TrimSpace(opts.ReclaimMode) != "" {
+		reclaimMode, err = NormalizeSubsiteDisableReclaimMode(opts.ReclaimMode)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cleanReason := SanitizeSubsitePlainText(opts.Reason, 500)
+	rawBatchKey := strings.TrimSpace(opts.IdempotencyKey)
+	if len(rawBatchKey) > 128 {
+		return nil, infraerrors.BadRequest("INVALID_REQUEST", "idempotency_key must be at most 128 characters")
+	}
+	cleanBatchKey := SanitizeSubsitePlainText(rawBatchKey, 128)
+	if act == "disable" && reclaimMode != SubsiteDisableReclaimModeNone {
+		if cleanReason == "" {
+			return nil, infraerrors.BadRequest("INVALID_REQUEST", "reason is required when reclaiming balance")
+		}
+		if cleanBatchKey == "" {
+			return nil, infraerrors.BadRequest("INVALID_REQUEST", "idempotency_key is required when reclaiming balance")
+		}
+	}
+
+	var bcRepo SubsiteUserBalanceControlRepository
+	if act == "disable_balance" || act == "enable_balance" || (act == "disable" && reclaimMode != SubsiteDisableReclaimModeNone) {
+		bcRepo, err = s.balanceControlRepo()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var validatedGroupIDs []int64
 	restrictPublic := false
-	if act == "set_allowed_groups" && allowedGroups != nil {
+	if act == "set_allowed_groups" && opts.AllowedGroups != nil {
 		restrictPublic = true
 		assignableGroups, gErr := s.listOwnerAssignableGroups(ctx, subsite)
 		if gErr != nil {
@@ -347,8 +419,8 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 		for _, ag := range assignableGroups {
 			assignableSet[ag.ID] = struct{}{}
 		}
-		seen := make(map[int64]struct{}, len(*allowedGroups))
-		for _, gid := range *allowedGroups {
+		seen := make(map[int64]struct{}, len(*opts.AllowedGroups))
+		for _, gid := range *opts.AllowedGroups {
 			if _, ok := assignableSet[gid]; !ok {
 				return nil, ErrSubsiteGroupNotDistributable
 			}
@@ -360,12 +432,24 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 		}
 	}
 
+	actorID := opts.ActorUserID
+	if actorID <= 0 {
+		actorID = subsite.OwnerUserID
+	}
+
 	res := &SubsiteBatchUpdateResult{
 		Total:      len(ids),
 		SuccessIDs: make([]int64, 0, len(ids)),
 		FailedIDs:  make([]int64, 0),
 		Results:    make([]SubsiteBatchItemResult, 0, len(ids)),
 	}
+	var (
+		totalReclaimedBal   = decimal.Zero
+		totalReclaimedBonus = decimal.Zero
+		totalDebtOffset     = decimal.Zero
+		totalOwnerRefunded  = decimal.Zero
+		totalForfeited      = decimal.Zero
+	)
 	for _, uid := range ids {
 		if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, uid); err != nil {
 			res.FailedCount++
@@ -381,13 +465,44 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 				s.invalidateAuthCache(ctx, uid)
 			}
 		case "disable":
-			opErr = repo.UpdateSubsiteUserStatus(ctx, subsite.ID, uid, StatusDisabled)
-			if opErr == nil {
-				revokeReason := SanitizeSubsitePlainText(reason, 500)
-				if revokeReason == "" {
-					revokeReason = "subsite_owner_disable_user_batch"
+			if reclaimMode != SubsiteDisableReclaimModeNone {
+				itemRes, rErr := s.DisableOwnerUserAndReclaim(ctx, subsite, actorID, uid, SubsiteDisableAndReclaimInput{
+					ReclaimMode:    reclaimMode,
+					Reason:         cleanReason,
+					IdempotencyKey: buildBatchUserReclaimIdempotencyKey(cleanBatchKey, uid),
+				}, opts.ClientIP)
+				opErr = rErr
+				if rErr == nil && itemRes != nil {
+					totalReclaimedBal = totalReclaimedBal.Add(decimal.NewFromFloat(itemRes.BalanceDeducted)).Truncate(8)
+					totalReclaimedBonus = totalReclaimedBonus.Add(decimal.NewFromFloat(itemRes.BonusDeducted)).Truncate(8)
+					totalDebtOffset = totalDebtOffset.Add(decimal.NewFromFloat(itemRes.DebtOffset)).Truncate(8)
+					totalOwnerRefunded = totalOwnerRefunded.Add(decimal.NewFromFloat(itemRes.OwnerRefunded)).Truncate(8)
+					totalForfeited = totalForfeited.Add(decimal.NewFromFloat(itemRes.ForfeitedAmount)).Truncate(8)
 				}
-				s.revokeUserAccessEverywhere(ctx, uid, revokeReason)
+			} else {
+				opErr = repo.UpdateSubsiteUserStatus(ctx, subsite.ID, uid, StatusDisabled)
+				if opErr == nil {
+					revokeReason := cleanReason
+					if revokeReason == "" {
+						revokeReason = "subsite_owner_disable_user_batch"
+					}
+					s.revokeUserAccessEverywhere(ctx, uid, revokeReason)
+				}
+			}
+		case "disable_balance", "enable_balance":
+			disabled := act == "disable_balance"
+			opErr = bcRepo.UpdateSubsiteUserBalanceDisabled(ctx, subsite.ID, uid, disabled)
+			if opErr == nil {
+				// Evict the Redis balance-freeze bit before invalidating auth cache so
+				// concurrent refills cannot publish stale state; PG commit succeeded, so
+				// Redis invalidation errors warn/rely on outbox without marking the user failed.
+				if s.billingCache != nil {
+					if invErr := s.billingCache.InvalidateUserBalanceDisabled(ctx, uid); invErr != nil {
+						slog.Warn("subsite batch balance_disabled cache invalidation failed after PG commit",
+							"subsite_id", subsite.ID, "user_id", uid, "balance_disabled", disabled, "error", invErr)
+					}
+				}
+				s.invalidateAuthCache(ctx, uid)
 			}
 		case "set_allowed_groups":
 			opErr = repo.SetSubsiteUserAllowedGroups(ctx, subsite.ID, uid, validatedGroupIDs, restrictPublic)
@@ -404,6 +519,18 @@ func (s *SubsiteConsoleService) BatchOwnerUsers(
 		res.SuccessCount++
 		res.SuccessIDs = append(res.SuccessIDs, uid)
 		res.Results = append(res.Results, SubsiteBatchItemResult{ID: uid, Success: true})
+	}
+	if act == "disable" && reclaimMode != SubsiteDisableReclaimModeNone {
+		balF, _ := totalReclaimedBal.Float64()
+		bonusF, _ := totalReclaimedBonus.Float64()
+		debtF, _ := totalDebtOffset.Float64()
+		refF, _ := totalOwnerRefunded.Float64()
+		forfF, _ := totalForfeited.Float64()
+		res.ReclaimedBalance = &balF
+		res.ReclaimedBonus = &bonusF
+		res.DebtOffset = &debtF
+		res.OwnerRefunded = &refF
+		res.ForfeitedAmount = &forfF
 	}
 	return res, nil
 }

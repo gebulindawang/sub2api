@@ -194,12 +194,15 @@ func cryptoConfigEnabled(raw string) bool {
 		return false
 	}
 	var cfg struct {
-		Enabled bool `json:"enabled"`
+		Enabled       bool `json:"enabled"`
+		SharedAddress *struct {
+			Enabled bool `json:"enabled"`
+		} `json:"shared_address"`
 	}
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
 		return false
 	}
-	return cfg.Enabled
+	return cfg.Enabled || (cfg.SharedAddress != nil && cfg.SharedAddress.Enabled)
 }
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
@@ -308,6 +311,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
 		SettingKeyTeamsEnabled,
+		SettingKeySubsiteEnabled,
 		SettingKeyCryptoConfig,
 		SettingKeySubsiteSelfApplyEnabled,
 	}
@@ -455,6 +459,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 
 		TeamsEnabled: !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
 
+		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
 		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
 
 		SiteTheme: parseSiteThemeSettings(settings),
@@ -482,6 +487,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		// B-6: Clear main-site branding/link fallbacks on subsite domains; subsite invite rebate
 		// requires both the platform affiliate switch and the subsite's invite_rebate_enabled toggle.
 		pub.AffiliateEnabled = pub.AffiliateEnabled && tenant.InviteRebateEnabled
+		pub.SubsiteEnabled = false
 		pub.SubsiteSelfApplyEnabled = false
 		pub.InvoiceEnabled = false
 		pub.DocURL = ""
@@ -953,6 +959,7 @@ type PublicSettingsInjectionPayload struct {
 	OAuthCustomProviders    []string `json:"oauth_custom_providers,omitempty"`
 	SubsiteFooterText       string   `json:"subsite_footer_text,omitempty"`
 	SubsiteContactURL       string   `json:"subsite_contact_url,omitempty"`
+	SubsiteEnabled          *bool    `json:"subsite_enabled,omitempty"`
 	SubsiteSelfApplyEnabled *bool    `json:"subsite_self_apply_enabled,omitempty"`
 }
 
@@ -965,10 +972,13 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 	}
 
 	version := s.version
+	var subsiteEnabled *bool
 	var subsiteSelfApply *bool
 	if settings.TenantIsolated {
 		version = ""
 	} else {
+		e := settings.SubsiteEnabled
+		subsiteEnabled = &e
 		v := settings.SubsiteSelfApplyEnabled
 		subsiteSelfApply = &v
 	}
@@ -1061,6 +1071,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		SiteContactURL:          settings.SiteContactURL,
 		OAuthProviders:          append([]string(nil), settings.OAuthProviders...),
 		OAuthBrokerOrigin:       settings.OAuthBrokerOrigin,
+		SubsiteEnabled:          subsiteEnabled,
 		SubsiteSelfApplyEnabled: subsiteSelfApply,
 	}
 	if !settings.TenantIsolated {

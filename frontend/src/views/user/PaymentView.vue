@@ -28,9 +28,16 @@
         />
         <UserPageHeader v-if="paymentPhase === 'select' && !selectedPlan" flush :title="t('nav.buySubscription')">
           <template #actions>
-            <UButton to="/orders" color="neutral" variant="outline" icon="i-lucide-receipt-text">{{ t('payment.orders.title') }}</UButton>
+            <UButton to="/billing" color="neutral" variant="outline" icon="i-lucide-receipt-text">{{ t('payment.orders.title') }}</UButton>
           </template>
         </UserPageHeader>
+        <RechargeMethodNav
+          v-if="paymentPhase === 'select' && !selectedPlan"
+          active="payment"
+          :payment-enabled="paymentMethodEnabled"
+          :crypto-enabled="cryptoMethodEnabled"
+          :redeem-enabled="redeemMethodEnabled"
+        />
         <div
           v-if="showTeamBillingNote && paymentPhase === 'select' && !selectedPlan"
           class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-default bg-elevated/40 px-3.5 py-2 text-xs text-muted"
@@ -203,6 +210,31 @@
                     {{ t('payment.rechargeCenterOpen') }}
                   </a>
                 </div>
+              </div>
+              <div
+                v-if="rechargeCenterItems.length > 1"
+                class="recharge-center-channels"
+                role="group"
+                :aria-label="t('payment.rechargeCenterTitle')"
+              >
+                <UButton
+                  v-for="(channel, idx) in rechargeCenterItems"
+                  :key="channel.id || idx"
+                  color="neutral"
+                  variant="ghost"
+                  size="sm"
+                  :data-recharge-channel-id="channel.id || String(idx)"
+                  :aria-pressed="(channel.id || String(idx)) === activeRechargeCenterKey"
+                  :class="[
+                    'recharge-center-channel-btn',
+                    (channel.id || String(idx)) === activeRechargeCenterKey
+                      ? 'recharge-center-channel-btn--active'
+                      : '',
+                  ]"
+                  @click="selectedRechargeCenterId = channel.id || String(idx)"
+                >
+                  {{ channel.label || t('payment.rechargeCenterTitle') }}
+                </UButton>
               </div>
               <div v-if="rechargeCenterUrl && rechargeCenterFailed" class="recharge-center-fallback" role="status">
                 <p class="text-base font-semibold text-highlighted">{{ t('payment.rechargeCenterNetworkTitle') }}</p>
@@ -430,6 +462,7 @@ import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import AmountInput from '@/components/payment/AmountInput.vue'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConsoleTabs from '@/components/common/ConsoleTabs.vue'
+import RechargeMethodNav from '@/components/payment/RechargeMethodNav.vue'
 import PaymentMethodSelector from '@/components/payment/PaymentMethodSelector.vue'
 import { METHOD_ORDER, getPaymentPopupFeatures, isBuiltInAlipayMethod, isBuiltInWxpayMethod } from '@/components/payment/providerConfig'
 import {
@@ -451,6 +484,7 @@ import { planValiditySuffix as validitySuffixOf } from '@/components/payment/val
 import type { PaymentMethodOption } from '@/components/payment/PaymentMethodSelector.vue'
 import { buildPaymentErrorToastMessage, describePaymentScenarioError } from './paymentUx'
 import { buildEmbeddedUrl, detectTheme } from '@/utils/embedded-url'
+import { isEmbeddableRechargeCenterUrl, resolveRechargeCenterItems } from '@/utils/rechargeCenter'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import KeyRotationGateNotice from '@/components/user/KeyRotationGateNotice.vue'
 import KeyRotationRiskAckBanner from '@/components/user/KeyRotationRiskAckBanner.vue'
@@ -469,6 +503,9 @@ const authStore = useAuthStore()
 const paymentStore = usePaymentStore()
 const subscriptionStore = useSubscriptionStore()
 const appStore = useAppStore()
+const paymentMethodEnabled = computed(() => appStore.cachedPublicSettings?.payment_enabled !== false)
+const cryptoMethodEnabled = computed(() => appStore.cachedPublicSettings?.crypto_enabled === true)
+const redeemMethodEnabled = computed(() => !authStore.isSimpleMode)
 const teamsEnabled = computed(() => appStore.cachedPublicSettings?.teams_enabled !== false)
 const isBillingEligibleTeam = (team: { my_role?: string } | null | undefined): boolean =>
   team?.my_role === 'owner' || team?.my_role === 'admin'
@@ -877,19 +914,31 @@ const localeCode = computed(() => {
   return undefined
 })
 
-const RECHARGE_CENTER_MENU_ID = '322273f5aaa4d036'
+const selectedRechargeCenterId = ref('')
+const rechargeCenterItems = computed(() => {
+  if (!rechargeCenterEnabled.value) return []
+  return resolveRechargeCenterItems(appStore.cachedPublicSettings?.custom_menu_items)
+})
+const activeRechargeCenterItem = computed(() => {
+  const items = rechargeCenterItems.value
+  if (items.length === 0) return null
+  if (selectedRechargeCenterId.value) {
+    const matched = items.find((item, index) => (item.id || String(index)) === selectedRechargeCenterId.value)
+    if (matched) return matched
+  }
+  return items[0]
+})
+const activeRechargeCenterKey = computed(() => {
+  const items = rechargeCenterItems.value
+  const active = activeRechargeCenterItem.value
+  if (!active) return ''
+  const idx = items.indexOf(active)
+  return active.id || String(idx >= 0 ? idx : 0)
+})
 const rechargeCenterUrl = computed(() => {
   if (!rechargeCenterEnabled.value) return ''
-  const item = appStore.cachedPublicSettings?.custom_menu_items?.find(
-    candidate => candidate.id === RECHARGE_CENTER_MENU_ID,
-  )
-  const baseUrl = item?.url?.trim() || ''
-  if (!baseUrl) return ''
-  try {
-    if (!['https:', 'http:'].includes(new URL(baseUrl, window.location.href).protocol)) return ''
-  } catch {
-    return ''
-  }
+  const baseUrl = activeRechargeCenterItem.value?.url?.trim() || ''
+  if (!isEmbeddableRechargeCenterUrl(baseUrl)) return ''
   return buildEmbeddedUrl(
     baseUrl,
     authStore.user?.id,
@@ -1628,9 +1677,14 @@ onUnmounted(() => {
 
 .recharge-center-shell { overflow: hidden; }
 .recharge-center-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 16px; border-bottom: 1px solid var(--ui-border); }
+.recharge-center-channels { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--ui-border); background: var(--payment-muted-bg); }
+.recharge-center-channel-btn { display: inline-flex; min-height: 36px; max-width: 100%; align-items: center; padding: 6px 12px; border: 1px solid var(--ui-border-accented); border-radius: 10px; background: var(--ui-bg); color: var(--ui-text-muted); font-size: 13px; font-weight: 500; line-height: 1.3; text-align: left; cursor: pointer; transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
+.recharge-center-channel-btn:focus-visible { outline: 2px solid var(--ui-primary); outline-offset: 2px; }
+.recharge-center-channel-btn--active { border-color: var(--payment-accent); background: var(--payment-accent-soft); color: var(--payment-text); font-weight: 600; }
 .signal-tool-button { display: inline-flex; min-height: 34px; align-items: center; justify-content: center; gap: 6px; padding: 6px 10px; border-radius: 6px; color: var(--ui-text-highlighted); background: var(--ui-bg); box-shadow: inset 0 0 0 1px var(--ui-border-accented); font-size: 13px; font-weight: 500; transition: transform var(--cb-t-fast, 140ms) var(--cb-ease-press, cubic-bezier(0.3, 0, 0.2, 1)), background-color 150ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)); }
 @media (hover: hover) and (pointer: fine) {
   .signal-tool-button:hover { background: var(--ui-bg-elevated); }
+  .recharge-center-channel-btn:hover { color: var(--payment-text); background: var(--ui-bg-elevated); }
 }
 .recharge-center-frame { padding: 8px; background: var(--payment-muted-bg); border-top: 1px solid var(--ui-border); }
 .recharge-center-fallback { display: flex; min-height: 320px; flex-direction: column; align-items: center; justify-content: center; padding: 48px 24px; text-align: center; background: var(--payment-muted-bg); }
@@ -1663,16 +1717,21 @@ onUnmounted(() => {
 .recharge-center-shell:fullscreen iframe { height: 100%; min-height: 0; }
 
 @media (max-width: 767px) {
-  .signal-payment { gap: 14px; }
-  .pay-layout { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .pay-section { padding: 16px; }
+  .signal-payment { gap: 12px; }
+  .pay-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .pay-section { padding: 14px; }
+  .pay-section__title { margin-bottom: 10px; }
   .pay-summary { position: static; overflow: visible; }
-  .signal-payment:has(.pay-action) { padding-bottom: 98px; }
-  .pay-action { position: fixed; bottom: 0; left: 0; right: 0; z-index: 25; display: flex; align-items: center; gap: 16px; padding: 14px 16px max(14px, env(safe-area-inset-bottom)); border-top: 1px solid var(--ui-border); background: var(--ui-bg); box-shadow: 0 -6px 24px #0000000a; }
-  .pay-action > .pay-submit { flex: 1; min-width: 0; width: auto; font-size: 14px; }
-  .pay-action__mobile-total { display: grid; flex: 1; min-width: 0; font-variant-numeric: tabular-nums; }
+  .pay-summary__account { padding: 14px 16px; }
+  .pay-summary__total { padding: 14px 16px; gap: 6px; }
+  .pay-summary__total strong { font-size: 26px; }
+  .pay-summary__rows { gap: 8px; padding: 14px 16px; }
+  .signal-payment:has(.pay-action) { padding-bottom: calc(108px + env(safe-area-inset-bottom, 0px)); }
+  .pay-action { position: fixed; bottom: 0; left: 0; right: 0; z-index: 25; display: flex; align-items: center; gap: 14px; padding: 12px 16px max(12px, env(safe-area-inset-bottom)); border-top: 1px solid var(--ui-border); background: var(--ui-bg); box-shadow: 0 -8px 24px rgb(0 0 0 / 0.14); }
+  .pay-action > .pay-submit { flex: 1; min-width: 0; width: auto; min-height: 44px; font-size: 14px; }
+  .pay-action__mobile-total { display: grid; flex: 0 1 auto; min-width: 0; font-variant-numeric: tabular-nums; }
   .pay-action__mobile-total small { font-size: 11px; color: var(--ui-text-muted); }
-  .pay-action__mobile-total strong { font-size: 22px; overflow-wrap: anywhere; }
+  .pay-action__mobile-total strong { font-size: 21px; line-height: 1.15; overflow-wrap: anywhere; }
   .pay-submit__amount { display: none; }
   .recharge-center-toolbar { align-items: flex-start; flex-direction: column; }
 }
@@ -1686,11 +1745,12 @@ onUnmounted(() => {
 
 @media (max-width: 639px) {
   .signal-exchange-link,
-  .signal-tool-button { min-height: 44px; }
+  .signal-tool-button,
+  .recharge-center-channel-btn { min-height: 44px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .signal-exchange-link, .signal-tool-button { transition: none; }
+  .signal-exchange-link, .signal-tool-button, .recharge-center-channel-btn { transition: none; }
 }
 </style>
 

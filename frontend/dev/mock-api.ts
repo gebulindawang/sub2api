@@ -21,9 +21,10 @@ import type { IPRiskSnapshot } from '../src/features/ip-risk/api'
 import type { AuditPage } from '../src/features/ip-audit/api'
 import type { KeyRotationGateStatus } from '../src/api/keyRotationGate'
 import type { KeyQueueSnapshot } from '../src/api/keys'
-import type { DepositNetworkStatus } from '../src/api/crypto'
+import type { DepositNetworkStatus, SharedDepositOrder } from '../src/api/crypto'
 import type {
   AdminAddressSummary,
+  AdminSharedOrder,
   ChainStatusReport,
   CreditRateMode,
   CryptoConfig,
@@ -51,6 +52,7 @@ import { operationsPreviewRead } from './operations-fixtures'
 // wallet. One address serves every network because the channel derives one HD
 // address per user, exactly like production.
 const demoDepositAddress = '0x' + '12'.repeat(20)
+const demoSharedReceiveAddress = '0x' + 'ab'.repeat(20)
 
 // Local preview fixture: a real generated artwork so the hover player shows a
 // lifelike animation instead of a placeholder.
@@ -164,7 +166,67 @@ export function createMockApi(now = new Date()) {
   const teamsMock = createTeamsMock(now, data.user, data.groups, data.adminUsers)
   const customUsageConfigs = new Map<number, CustomUsageConfig>()
   const customUsageCache = new Map<number, CustomUsageResult>()
+  let demoModelWhitelistAutoSyncSettings = { enabled: true, default_interval_hours: 6 }
   const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+  const sharedContracts: Record<string, Record<string, string>> = {
+    bsc: { USDT: '0x55d398326f99059ff775485246999027b3197955', USDC: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d' },
+    ethereum: { USDT: '0xdac17f958d2ee523a2206206994597c13d831ec7', USDC: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48' },
+    polygon: { USDT: '0xc2132d05d31c914a87c6611c10748aeb04b58e8f', USDC: '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359' },
+    base: { USDC: '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913' },
+  }
+  const sharedMeta: Record<string, { conf: number; eta: number }> = {
+    bsc: { conf: 3, eta: 35 }, ethereum: { conf: 12, eta: 90 }, polygon: { conf: 30, eta: 120 },
+    plasma: { conf: 5, eta: 45 }, arbitrum: { conf: 5, eta: 40 }, base: { conf: 5, eta: 40 }, xlayer: { conf: 5, eta: 45 },
+  }
+  const demoCryptoConfig: CryptoConfig = {
+    enabled: true, chains: ['ethereum', 'bsc', 'polygon'], rpc: {}, rpc_configured: ['ethereum', 'bsc', 'polygon'],
+    sweep_global_threshold: 50, sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
+    gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 }, hot_wallet_evm: demoDepositAddress, hot_wallet_solana: '',
+    hot_index: 0, sweep_auto: false, auto_gas_on_deposit: true, sweep_concurrency: 4,
+    confirmations: { ethereum: 12, bsc: 3, polygon: 30 }, scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
+    scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 }, scan_interval_seconds: 5, scan_interval_by_chain: { ethereum: 12 },
+    observe_head_enabled: true, observe_head_interval_seconds: 5, recent_replay_interval_seconds: 20,
+    recent_replay_window: 2000, recent_replay_batch_blocks: 500, get_logs_address_batch_size: 200,
+    credited_recheck_interval_seconds: 60, provisional_recheck_interval_seconds: 10, credited_recheck_window_minutes: 60,
+    idle_guard_interval_seconds: 5, chain_proof_ttl_seconds: 300, node_status_tick_seconds: 15, node_status_cache_ttl_seconds: 5,
+    credit_min_amount: 0.001, credit_max_amount: 10000, credit_multiplier: 6.7, credit_bonus_percent: 1,
+    credit_rate_mode: 'okx_c2c', okx_c2c_price_url: '', native_price_url: '',
+    shared_address: {
+      enabled: true,
+      chains: Object.fromEntries(['bsc', 'ethereum', 'polygon'].map(c => [c, { enabled: true, receive_address: demoSharedReceiveAddress, tokens: ['USDT', 'USDC'] }])),
+      min_amount: 10, max_amount: 5000, order_ttl_minutes: 15, amount_step: '0.01',
+      max_active_orders_per_user: 1, user_cooldown_seconds: 60, slot_reuse_cooldown_minutes: 15,
+    },
+  }
+  const makeSharedOrder = (o: Partial<AdminSharedOrder> & Pick<AdminSharedOrder, 'id' | 'order_no' | 'user_id' | 'chain' | 'token_symbol' | 'base_amount' | 'payable_amount' | 'expected_credit' | 'status' | 'expires_at' | 'created_at'>): AdminSharedOrder => ({
+    receive_address: demoSharedReceiveAddress, token_contract: sharedContracts[o.chain]?.[o.token_symbol] ?? '0x' + '55'.repeat(20),
+    credit_rate: '6.68317', credit_base_rate: '6.617', credit_bonus_percent: '1', credit_rate_source: 'okx_c2c',
+    tx_hash: '', log_index: -1, confirmations: 0, required_confirmations: sharedMeta[o.chain]?.conf ?? 5, ...o,
+  })
+  let nextDemoSharedOrderId = 5003
+  const demoSharedOrders: AdminSharedOrder[] = [
+    makeSharedOrder({
+      id: 5002, order_no: 'CSU20261205A1B2C3D4E5F60002', user_id: data.user.id, user_email: data.user.email,
+      chain: 'bsc', token_symbol: 'USDT', base_amount: '50', payable_amount: '50.02', expected_credit: '334.292163',
+      status: 'paid', tx_hash: '0x' + 'd4'.repeat(32), log_index: 4, from_address: '0x' + '99'.repeat(20), block_number: 49_811_920,
+      confirmations: 3, expires_at: new Date(now.getTime() - 25 * 60_000).toISOString(),
+      paid_at: new Date(now.getTime() - 32 * 60_000).toISOString(), created_at: new Date(now.getTime() - 40 * 60_000).toISOString(),
+    }),
+    makeSharedOrder({
+      id: 5001, order_no: 'CSU20261205A1B2C3D4E5F60001', user_id: data.adminUsers[1]?.id ?? 102, user_email: data.adminUsers[1]?.email ?? 'member@example.test',
+      chain: 'ethereum', token_symbol: 'USDC', base_amount: '100', payable_amount: '100.03', expected_credit: '668.517495',
+      status: 'confirming', tx_hash: '0x' + 'e5'.repeat(32), log_index: 1, from_address: '0x' + '88'.repeat(20), block_number: 21_480_115,
+      confirmations: 6, expires_at: new Date(Date.now() + 8 * 60_000).toISOString(), created_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+    }),
+  ]
+  const expireDemoSharedOrders = () => {
+    const nowMs = Date.now()
+    for (const o of demoSharedOrders) if (o.status === 'pending' && Date.parse(o.expires_at) <= nowMs) o.status = 'expired'
+  }
+  const toUserSharedOrder = (order: AdminSharedOrder): SharedDepositOrder => {
+    const { user_email: _e, manual_confirm_note: _n, ...rest } = copy(order)
+    return { ...rest, server_time: new Date().toISOString() }
+  }
   const customUsageAccount = (id: number) => {
     const account = data.adminAccounts.find(item => item.id === id)
     if (!account) throw new PreviewError(404, '本地演示账号不存在')
@@ -316,20 +378,182 @@ export function createMockApi(now = new Date()) {
       ],
     },
   ]
-  const computeDemoInvoicePreview = (orderIds: number[], taxRate: string) => {
-    const matched = data.paymentOrders.filter(o => orderIds.includes(o.id) && o.user_id === data.user.id)
-    const invoiceAmountCNY = Number(matched.reduce((s, o) => s + o.pay_amount, 0).toFixed(2))
-    const creditedTotal = Number(matched.reduce((s, o) => s + o.amount, 0).toFixed(8))
+  const ALLOWED_REDEEM_HISTORY_TYPES = new Set([
+    'balance',
+    'payment_balance',
+    'admin_balance',
+    'concurrency',
+    'admin_concurrency',
+    'subscription',
+    'invitation',
+    'subsite_bonus',
+    'affiliate_balance',
+    'crypto_revoke',
+    'invoice_fee',
+    'invoice_fee_refund',
+  ])
+  const isCallerSubsite = () => Boolean(data.user.subsite_id && data.user.subsite_id > 0)
+  const isInvoiceActive = () => !isCallerSubsite() && demoInvoiceConfig.invoice_enabled === true
+  const resolveDemoRedeemBalanceRate = (): { balancePerCNY: number; cnyPerBalance: number } => {
+    if (Number.isFinite(demoInvoiceConfig.invoice_cny_to_balance_rate) && demoInvoiceConfig.invoice_cny_to_balance_rate > 0) {
+      return { balancePerCNY: demoInvoiceConfig.invoice_cny_to_balance_rate, cnyPerBalance: 0 }
+    }
+    if (Number.isFinite(data.paymentConfig.balance_recharge_multiplier) && data.paymentConfig.balance_recharge_multiplier > 0) {
+      return { balancePerCNY: data.paymentConfig.balance_recharge_multiplier, cnyPerBalance: 0 }
+    }
+    if (Number.isFinite(data.paymentConfig.subscription_usd_to_cny_rate) && data.paymentConfig.subscription_usd_to_cny_rate > 0) {
+      return { balancePerCNY: 0, cnyPerBalance: data.paymentConfig.subscription_usd_to_cny_rate }
+    }
+    return { balancePerCNY: 1, cnyPerBalance: 0 }
+  }
+  const parseRedeemSourceRefCNY = (sourceRef?: string): number | null => {
+    if (!sourceRef || !sourceRef.trim()) return null
+    for (const part of sourceRef.split(/[|;,]/)) {
+      const seg = part.trim()
+      if (seg.length <= 4 || !seg.slice(0, 4).toLowerCase().startsWith('cny:')) continue
+      const parsed = Number(seg.slice(4).trim())
+      if (!Number.isFinite(parsed)) continue
+      const rounded = Number(parsed.toFixed(2))
+      if (rounded >= 0.01 && rounded <= 9_999_999_999.99) return rounded
+    }
+    return null
+  }
+  const resolveDemoRedeemPayCNY = (item: { value: number; source_ref?: string }): number => {
+    const explicit = parseRedeemSourceRefCNY(item.source_ref)
+    if (explicit !== null) return explicit
+    const val = Number(item.value || 0)
+    const rate = resolveDemoRedeemBalanceRate()
+    if (rate.balancePerCNY > 0) {
+      return Number((val / rate.balancePerCNY).toFixed(2))
+    }
+    if (rate.cnyPerBalance > 0) {
+      return Number((val * rate.cnyPerBalance).toFixed(2))
+    }
+    return Number(val.toFixed(2))
+  }
+  const isLegacyShadowRedeemCode = (item: { code?: string; code_prefix?: string }) => {
+    const code = String(item.code || '').trim()
+    const prefix = String(item.code_prefix || '').trim()
+    return (
+      code.startsWith('PAY-') ||
+      code.toLowerCase().startsWith('crypto-') ||
+      prefix.startsWith('PAY-') ||
+      prefix.toLowerCase().startsWith('crypto-')
+    )
+  }
+  const enrichRedeemHistoryItem = (item: (typeof data.redeemHistory)[number]) => {
+    const cloned = copy(item) as (typeof data.redeemHistory)[number] & {
+      subsite_id?: number | null
+      source_ref?: string
+      code_prefix?: string
+    }
+    delete cloned.invoice
+    delete cloned.invoice_eligible
+    delete cloned.invoice_amount_cny
+    if (!isInvoiceActive()) return cloned
+    if (cloned.subsite_id != null && cloned.subsite_id > 0) return cloned
+    if (cloned.status !== 'used' || cloned.type !== 'balance') {
+      return cloned
+    }
+    if (isLegacyShadowRedeemCode(cloned)) {
+      return cloned
+    }
+    if (!(Number(cloned.value || 0) > 0)) return cloned
+    if (item.invoice) {
+      cloned.invoice = copy(item.invoice)
+      cloned.invoice_eligible = false
+      return cloned
+    }
+    const payCNY = resolveDemoRedeemPayCNY(cloned)
+    if (payCNY < 0.01) return cloned
+    cloned.invoice_eligible = true
+    cloned.invoice_amount_cny = payCNY
+    return cloned
+  }
+  const parseUniquePositiveIds = (raw: unknown): number[] => {
+    if (raw === undefined || raw === null) return []
+    if (!Array.isArray(raw)) throw new PreviewError(400, '无效的开票条目参数', 'INVALID_ORDER_SELECTION')
+    const seen = new Set<number>()
+    for (const entry of raw) {
+      const id = Number(entry)
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new PreviewError(400, '开票条目 ID 必须为正整数', 'INVALID_ORDER_SELECTION')
+      }
+      seen.add(id)
+    }
+    return [...seen]
+  }
+  const validateInvoiceSelections = (rawOrderIds: unknown, rawRedeemIds: unknown) => {
+    if (!isInvoiceActive()) {
+      throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+    }
+    const orderIds = parseUniquePositiveIds(rawOrderIds)
+    const redeemIds = parseUniquePositiveIds(rawRedeemIds)
+    const totalCount = orderIds.length + redeemIds.length
+    if (totalCount < 1 || totalCount > 100) {
+      throw new PreviewError(400, '请至少选择 1 笔（最多 100 笔）符合条件的记录', 'INVALID_ORDER_SELECTION')
+    }
+    const matchedOrders = orderIds.map((id) => {
+      const order = data.paymentOrders.find(o => o.id === id)
+      if (!order) throw new PreviewError(404, '本地演示订单不存在', 'ORDER_NOT_FOUND')
+      if (order.user_id !== data.user.id) throw new PreviewError(403, '订单不属于当前用户', 'ORDER_FORBIDDEN')
+      if (order.subsite_id) throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+      if (order.invoice) throw new PreviewError(409, '所选订单中存在已申请开票的订单', 'ORDER_ALREADY_INVOICED')
+      if (order.status !== 'COMPLETED') throw new PreviewError(400, '仅已完成订单支持开票', 'ORDER_NOT_COMPLETED')
+      if (Number(order.refund_amount || 0) > 0) throw new PreviewError(400, '已退款订单不支持开票', 'ORDER_REFUNDED')
+      if (order.currency && order.currency.toUpperCase() !== 'CNY') {
+        throw new PreviewError(400, '仅人民币支付订单支持开票', 'ORDER_CURRENCY_UNSUPPORTED')
+      }
+      if (Number(order.pay_amount || 0) < 0.01) {
+        throw new PreviewError(400, '订单金额低于最小开票金额', 'ORDER_AMOUNT_TOO_SMALL')
+      }
+      return order
+    })
+    const matchedRedeems = redeemIds.map((id) => {
+      const item = data.redeemHistory.find(r => r.id === id) as ((typeof data.redeemHistory)[number] & { subsite_id?: number | null; source_ref?: string }) | undefined
+      if (!item) throw new PreviewError(404, '本地演示充值记录不存在', 'REDEEM_NOT_FOUND')
+      if (item.subsite_id != null && item.subsite_id > 0) {
+        throw new PreviewError(403, '发票功能暂未开启', 'INVOICE_DISABLED')
+      }
+      if (item.invoice) throw new PreviewError(409, '所选充值记录已关联有效开票申请', 'ORDER_ALREADY_INVOICED')
+      if (item.status !== 'used') throw new PreviewError(400, '仅已使用的充值记录支持开票', 'REDEEM_NOT_USED')
+      if (item.type !== 'balance') {
+        throw new PreviewError(400, '仅支持正向余额兑换码充值记录开票', 'REDEEM_TYPE_UNSUPPORTED')
+      }
+      if (isLegacyShadowRedeemCode(item)) {
+        throw new PreviewError(400, '仅支持正向余额兑换码充值记录开票', 'REDEEM_TYPE_UNSUPPORTED')
+      }
+      if (!(Number(item.value || 0) > 0)) {
+        throw new PreviewError(400, '仅正向入账金额支持开票', 'REDEEM_AMOUNT_NON_POSITIVE')
+      }
+      const payCNY = resolveDemoRedeemPayCNY(item)
+      if (payCNY < 0.01) {
+        throw new PreviewError(400, '记录折合人民币面额低于最小开票金额', 'ORDER_AMOUNT_TOO_SMALL')
+      }
+      return { item, payCNY }
+    })
+    return { matchedOrders, matchedRedeems }
+  }
+  const computeDemoInvoicePreview = (orderIds: number[], redeemIds: number[], taxRate: string) => {
+    const { matchedOrders, matchedRedeems } = validateInvoiceSelections(orderIds, redeemIds)
+    const orderPaySum = matchedOrders.reduce((s, o) => s + Number(o.pay_amount || 0), 0)
+    const redeemPaySum = matchedRedeems.reduce((s, r) => s + r.payCNY, 0)
+    const invoiceAmountCNY = Number((orderPaySum + redeemPaySum).toFixed(2))
+    const orderCreditedSum = matchedOrders.reduce((s, o) => s + Number(o.amount || 0), 0)
+    const redeemCreditedSum = matchedRedeems.reduce((s, r) => s + Number(r.item.value || 0), 0)
+    const creditedTotal = Number((orderCreditedSum + redeemCreditedSum).toFixed(8))
     const upRate = demoInvoiceRates[taxRate] ?? 3
     const surRate = demoInvoiceConfig.invoice_fee_surcharge_percent
     const userRate = upRate + surRate
     const feeCNY = Number(((invoiceAmountCNY * userRate) / 100).toFixed(2))
     const usedOverride = demoInvoiceConfig.invoice_cny_to_balance_rate > 0
-    const convRate = usedOverride ? demoInvoiceConfig.invoice_cny_to_balance_rate : (invoiceAmountCNY > 0 ? creditedTotal / invoiceAmountCNY : 1)
+    const convRate = usedOverride
+      ? demoInvoiceConfig.invoice_cny_to_balance_rate
+      : (invoiceAmountCNY > 0 ? creditedTotal / invoiceAmountCNY : 1)
     const feeBal = Number((usedOverride ? feeCNY * convRate : (invoiceAmountCNY > 0 ? (feeCNY * creditedTotal) / invoiceAmountCNY : 0)).toFixed(4))
     const avail = Number(data.user.balance.toFixed(4))
     return {
-      order_count: matched.length,
+      order_count: matchedOrders.length + matchedRedeems.length,
       invoice_amount_cny: invoiceAmountCNY,
       credited_amount_total: creditedTotal,
       upstream_fee_rate: upRate,
@@ -344,6 +568,8 @@ export function createMockApi(now = new Date()) {
       available_balance: avail,
       remaining_balance: Number((avail - feeBal).toFixed(4)),
       sufficient_balance: avail >= feeBal,
+      matchedOrders,
+      matchedRedeems,
     }
   }
   const scheduledPlanOverrides = new Map<number, Record<string, unknown>>()
@@ -352,12 +578,12 @@ export function createMockApi(now = new Date()) {
   const demoKeySecrets = new Map<string, number>()
   const demoSecretSeals = new Map<number, Record<string, unknown>>()
   const platformDemoModels: Record<string, string[]> = {
-    anthropic: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5-20251001'],
-    openai: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5'],
-    gemini: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-    grok: ['grok-4', 'grok-4-fast'],
-    deepseek: ['deepseek-chat', 'deepseek-reasoner'],
-    kimi: ['kimi-k2'],
+    anthropic: ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-sonnet-4-6'],
+    openai: ['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-5.6-sol'],
+    gemini: ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'],
+    grok: ['grok-4.7', 'grok-4.6', 'grok-4.5'],
+    deepseek: ['deepseek-v4.1-flash', 'deepseek-v4-pro'],
+    kimi: ['kimi-k3.1-pro', 'kimi-k3'],
   }
   const modelsForBearer = (authorization?: string): string[] => {
     const token = (authorization || '').replace(/^Bearer\s+/i, '').trim()
@@ -1149,6 +1375,28 @@ export function createMockApi(now = new Date()) {
       if (path === '/api/v1/admin/request-captures/config' || path.startsWith('/api/v1/admin/request-captures/small') || path === '/api/v1/__preview/small-retention') {
         return copy(smallRetention(method, path, query, body))
       }
+      if (path === '/api/v1/admin/accounts/schedulable-timers/batch-summary' && method === 'POST') {
+        const rawIds = Array.isArray(body.account_ids) ? body.account_ids : []
+        if (rawIds.length > 200) throw new PreviewError(400, '批量查询账号数量超限')
+        const summaries: Record<string, unknown> = {}
+        for (const rawId of rawIds) {
+          const id = Number(rawId)
+          if (!Number.isInteger(id) || id <= 0) continue
+          const state = demoTimers(id)
+          const pending = state.tasks.filter(task => task.status === 'pending')
+          const recurring = state.recurring && state.recurring.enabled ? copy(state.recurring) : null
+          summaries[String(id)] = {
+            account_id: id,
+            has_schedule: pending.length > 0 || !!recurring,
+            pending: copy(pending),
+            recurring,
+          }
+        }
+        return {
+          summaries,
+          server_now: new Date(now.getTime()).toISOString(),
+        }
+      }
       const timerPath = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/schedulable-timers(?:\/(open|close|recurring))?$/)
       if (timerPath) {
         const id = Number(timerPath[1])
@@ -1224,6 +1472,69 @@ export function createMockApi(now = new Date()) {
           // A cache miss is metadata only; this path never performs a query.
           return [String(id), copy(customUsageCache.get(id) ?? { enabled: config.enabled, configured: !!config.configured, interval_minutes: config.interval_minutes, unit: '' })]
         })) }
+      }
+      if (path === '/api/v1/admin/accounts/model-whitelist-auto-sync/settings') {
+        if (method === 'GET') return copy(demoModelWhitelistAutoSyncSettings)
+        if (method === 'PUT') {
+          const enabled = typeof body.enabled === 'boolean' ? body.enabled : demoModelWhitelistAutoSyncSettings.enabled
+          const rawHours = Number(body.default_interval_hours)
+          if (!Number.isInteger(rawHours) || rawHours < 1 || rawHours > 720) {
+            throw new PreviewError(400, 'default_interval_hours must be between 1 and 720')
+          }
+          demoModelWhitelistAutoSyncSettings = { enabled, default_interval_hours: rawHours }
+          return copy(demoModelWhitelistAutoSyncSettings)
+        }
+      }
+      const autoSyncStatusMatch = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/model-whitelist-auto-sync$/)
+      if (autoSyncStatusMatch && method === 'GET') {
+        const id = Number(autoSyncStatusMatch[1])
+        const account = data.adminAccounts.find(item => item.id === id)
+        if (!account) throw new PreviewError(404, '本地演示账号不存在')
+        const supported = account.type === 'apikey'
+        const rawCfg = (account.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync as Record<string, unknown> | undefined
+        const hasConfig = Boolean(rawCfg && typeof rawCfg === 'object')
+        const config = hasConfig
+          ? {
+              enabled: rawCfg?.enabled !== false,
+              interval_hours: typeof rawCfg?.interval_hours === 'number' ? rawCfg.interval_hours : demoModelWhitelistAutoSyncSettings.default_interval_hours,
+              mode: 'whitelist' as const,
+            }
+          : {
+              enabled: supported,
+              interval_hours: demoModelWhitelistAutoSyncSettings.default_interval_hours,
+              mode: 'whitelist' as const,
+            }
+        const state = ((account.extra as Record<string, unknown> | undefined)?.model_whitelist_auto_sync_state as Record<string, unknown> | undefined) ?? null
+        return {
+          account_id: id,
+          supported,
+          reason: supported ? '' : 'not_apikey_account',
+          config,
+          has_config: hasConfig,
+          state: state ? copy(state) : null,
+          runner_available: true,
+          global_settings: copy(demoModelWhitelistAutoSyncSettings),
+        }
+      }
+      const autoSyncRunMatch = path.match(/^\/api\/v1\/admin\/accounts\/(\d+)\/model-whitelist-auto-sync\/run$/)
+      if (autoSyncRunMatch && method === 'POST') {
+        const id = Number(autoSyncRunMatch[1])
+        const account = data.adminAccounts.find(item => item.id === id)
+        if (!account) throw new PreviewError(404, '本地演示账号不存在')
+        const models = ['gpt-5', 'gpt-5-mini', 'claude-sonnet-4-5']
+        const nextRunAt = new Date(now.getTime() + demoModelWhitelistAutoSyncSettings.default_interval_hours * 3_600_000).toISOString()
+        const state = {
+          last_run_at: data.now,
+          last_success_at: data.now,
+          next_run_at: nextRunAt,
+          last_applied_models: models.length,
+        }
+        account.extra = { ...(account.extra ?? {}), model_whitelist_auto_sync_state: state }
+        return { account_id: id, applied: true, models, model_count: models.length, state }
+      }
+      if (method === 'POST' && path === '/api/v1/admin/accounts/model-whitelist-auto-sync/run') {
+        const ids = Array.isArray(body.account_ids) ? body.account_ids.map(Number).filter(id => Number.isInteger(id) && id > 0) : []
+        return { results: ids.map(id => ({ account_id: id, applied: true, models: ['gpt-5', 'claude-sonnet-4-5'], model_count: 2 })) }
       }
       if (method === 'GET' && path === '/api/v1/user/bonus-wallet') {
         const bonusSummary = subsiteMock.handle('GET', '/api/v1/user/subsite-bonus', query, body, headers)
@@ -1840,47 +2151,23 @@ export function createMockApi(now = new Date()) {
           return { data: report }
         }
         if (path === '/api/v1/admin/crypto/config') {
-          const cfg: CryptoConfig = {
-            enabled: true,
-            chains: ['ethereum', 'bsc', 'polygon'],
-            rpc: {},
-            rpc_configured: ['ethereum', 'bsc', 'polygon'],
-            sweep_global_threshold: 50,
-            sweep_min_per_address: { ethereum: 10, bsc: 5, polygon: 5 },
-            gas_topup: { ethereum: 0.008, bsc: 0.002, polygon: 0.5 },
-            hot_wallet_evm: demoDepositAddress,
-            hot_wallet_solana: '',
-            hot_index: 0,
-            sweep_auto: false,
-            auto_gas_on_deposit: true,
-            sweep_concurrency: 4,
-            confirmations: { ethereum: 12, bsc: 3, polygon: 30 },
-            scan_range: { ethereum: 500, bsc: 1000, polygon: 1000 },
-            scan_concurrency: { ethereum: 2, bsc: 2, polygon: 2 },
-            scan_interval_seconds: 5,
-            scan_interval_by_chain: { ethereum: 12 },
-            observe_head_enabled: true,
-            observe_head_interval_seconds: 5,
-            recent_replay_interval_seconds: 20,
-            recent_replay_window: 2000,
-            recent_replay_batch_blocks: 500,
-            get_logs_address_batch_size: 200,
-            credited_recheck_interval_seconds: 60,
-            provisional_recheck_interval_seconds: 10,
-            credited_recheck_window_minutes: 60,
-            idle_guard_interval_seconds: 5,
-            chain_proof_ttl_seconds: 300,
-            node_status_tick_seconds: 15,
-            node_status_cache_ttl_seconds: 5,
-            credit_min_amount: 0.001,
-            credit_max_amount: 10000,
-            credit_multiplier: 6.7,
-            credit_bonus_percent: 1,
-            credit_rate_mode: 'okx_c2c',
-            okx_c2c_price_url: '',
-            native_price_url: '',
+          return { data: copy(demoCryptoConfig) }
+        }
+        if (path === '/api/v1/admin/crypto/security/status') {
+          return { enabled: true, feature_enabled: true, can_setup: true, read_only: false }
+        }
+        if (path === '/api/v1/admin/crypto/shared-orders') {
+          expireDemoSharedOrders()
+          const st = (query.get('status') || '').trim(), ch = (query.get('chain') || '').trim(), q = (query.get('search') || '').trim().toLowerCase()
+          const currentPage = integer(query.get('page'), 1, 1_000_000), pageSize = integer(query.get('page_size'), 20, 100)
+          const filtered = demoSharedOrders.filter(o => (!st || o.status === st) && (!ch || o.chain === ch) && (!q || `${o.order_no} ${o.user_id} ${o.user_email ?? ''} ${o.tx_hash} ${o.payable_amount} ${o.base_amount}`.toLowerCase().includes(q)))
+          const count = (fn: (o: AdminSharedOrder) => boolean) => demoSharedOrders.filter(fn).length
+          const summary = {
+            pending_count: count(o => o.status === 'pending'), confirming_count: count(o => o.status === 'confirming'),
+            paid_count: count(o => o.status === 'paid'), closed_count: count(o => o.status === 'expired' || o.status === 'cancelled'),
+            total_paid_usdt: demoSharedOrders.filter(o => o.status === 'paid').reduce((s, o) => s + (Number(o.payable_amount) || 0), 0).toFixed(2),
           }
-          return { data: cfg }
+          return { data: { items: copy(filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)), total: filtered.length, page: currentPage, page_size: pageSize, summary } }
         }
         if (path === '/api/v1/admin/crypto/rate') {
           const requestedMode = (query.get('mode') === 'custom' || query.get('mode') === 'okx_c2c'
@@ -2818,34 +3105,48 @@ export function createMockApi(now = new Date()) {
         // asset, a native coin is market-priced (rate null, display-only quote)
         // and there is no response-wide rate any more.
         if (path === '/api/v1/crypto/deposit-info') {
-          const stable = { market_priced: false, rate: 6.68317 }
+          const base = demoCryptoConfig.credit_rate_mode === 'okx_c2c' ? 6.617 : demoCryptoConfig.credit_multiplier
+          const effectiveRate = Number((base * (1 + (demoCryptoConfig.credit_bonus_percent ?? 0) / 100)).toFixed(5))
+          const stable = { market_priced: false, rate: effectiveRate }
           const rateUpdatedAt = new Date(Math.max(now.getTime(), Date.now()) - 2 * 60_000).toISOString()
+          const sharedCfg = demoCryptoConfig.shared_address
+          const sharedChains = Object.entries(sharedCfg?.chains ?? {})
+            .filter(([, e]) => e.enabled && e.receive_address && e.tokens.length > 0)
+            .map(([chain, e]) => ({ chain, tokens: [...e.tokens], confirmations: sharedMeta[chain]?.conf ?? 5, eta_seconds: sharedMeta[chain]?.eta ?? 45 }))
+          const sharedActive = Boolean(sharedCfg?.enabled && sharedChains.length > 0), hdActive = Boolean(demoCryptoConfig.enabled)
           return { data: {
-            enabled: true,
-            chains: [
-              { chain: 'ethereum', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'ETH'],
-                assets: [
-                  { symbol: 'ETH', native: true, market_priced: true, rate: null, reference_price_usd: '3210.12' },
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] },
-              { chain: 'bsc', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'BNB'],
-                assets: [
-                  { symbol: 'BNB', native: true, market_priced: true, rate: null, reference_price_usd: '640.5' },
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] },
-              { chain: 'polygon', address: demoDepositAddress, tokens: ['USDT', 'USDC'],
-                assets: [
-                  { symbol: 'USDT', native: false, ...stable },
-                  { symbol: 'USDC', native: false, ...stable }
-                ] }
-            ],
-            min_amount: 0.001, max_amount: 10000,
-            rate_source: 'okx_c2c',
-            rate_updated_at: rateUpdatedAt,
-            bonus_percent: 1
+            enabled: hdActive || sharedActive, hd_enabled: hdActive,
+            chains: hdActive ? [
+              { chain: 'ethereum', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'ETH'], assets: [{ symbol: 'ETH', native: true, market_priced: true, rate: null, reference_price_usd: '3210.12' }, { symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] },
+              { chain: 'bsc', address: demoDepositAddress, tokens: ['USDT', 'USDC', 'BNB'], assets: [{ symbol: 'BNB', native: true, market_priced: true, rate: null, reference_price_usd: '640.5' }, { symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] },
+              { chain: 'polygon', address: demoDepositAddress, tokens: ['USDT', 'USDC'], assets: [{ symbol: 'USDT', native: false, ...stable }, { symbol: 'USDC', native: false, ...stable }] }
+            ] : [],
+            shared_address: {
+              enabled: sharedActive, min_amount: sharedCfg?.min_amount ?? 10, max_amount: sharedCfg?.max_amount ?? 5000,
+              order_ttl_minutes: sharedCfg?.order_ttl_minutes ?? 15, amount_step: sharedCfg?.amount_step ?? '0.01',
+              max_active_orders_per_user: sharedCfg?.max_active_orders_per_user ?? 1, rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c',
+              rate: effectiveRate, bonus_percent: demoCryptoConfig.credit_bonus_percent ?? 0, rate_updated_at: rateUpdatedAt, chains: sharedChains,
+            },
+            min_amount: demoCryptoConfig.credit_min_amount, max_amount: demoCryptoConfig.credit_max_amount,
+            rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c', rate_updated_at: rateUpdatedAt, bonus_percent: demoCryptoConfig.credit_bonus_percent ?? 0
           } }
+        }
+        if (path === '/api/v1/crypto/shared-orders/active') {
+          expireDemoSharedOrders()
+          return { data: { orders: demoSharedOrders.filter(o => o.user_id === data.user.id && (o.status === 'pending' || o.status === 'confirming')).map(toUserSharedOrder), server_time: new Date().toISOString() } }
+        }
+        if (path === '/api/v1/crypto/shared-orders') {
+          expireDemoSharedOrders()
+          const st = (query.get('status') || '').trim(), limit = integer(query.get('limit'), 20, 100), offset = Math.max(0, Number(query.get('offset') || 0) || 0)
+          const mine = demoSharedOrders.filter(o => o.user_id === data.user.id && (!st || o.status === st))
+          return { data: { items: mine.slice(offset, offset + limit).map(toUserSharedOrder), total: mine.length, server_time: new Date().toISOString() } }
+        }
+        const userSharedOrderMatch = path.match(/^\/api\/v1\/crypto\/shared-orders\/(\d+)$/)
+        if (userSharedOrderMatch) {
+          expireDemoSharedOrders()
+          const found = demoSharedOrders.find(o => o.id === Number(userSharedOrderMatch[1]) && o.user_id === data.user.id)
+          if (!found) throw new PreviewError(404, '本地演示共享订单不存在')
+          return { data: toUserSharedOrder(found) }
         }
         if (path === '/api/v1/crypto/deposit-history') {
           const hash = (seed: string) => '0x' + seed.repeat(64).slice(0, 64)
@@ -2957,7 +3258,14 @@ export function createMockApi(now = new Date()) {
           })) }
         }
         if (path === '/api/v1/redeem/history') {
-          return query.has('page') || query.has('page_size') ? page(data.redeemHistory, query) : data.redeemHistory
+          const rawType = query.get('type')?.trim() ?? ''
+          if (rawType && !ALLOWED_REDEEM_HISTORY_TYPES.has(rawType)) {
+            throw new PreviewError(400, 'Invalid type')
+          }
+          const filtered = data.redeemHistory
+            .filter(item => !rawType || item.type === rawType)
+            .map(enrichRedeemHistoryItem)
+          return query.has('page') || query.has('page_size') ? page(filtered, query) : filtered
         }
         if (path === '/api/v1/user/aff') {
           return {
@@ -3219,6 +3527,71 @@ export function createMockApi(now = new Date()) {
             today_actual_cost: summarize(rows.filter(row => dateLabel(row.created_at, 'UTC') === today)).total_actual_cost }]
         })) }
       }
+      if (method === 'POST' && path === '/api/v1/admin/crypto/security/operation-intent') return { accepted: true }
+      if (method === 'POST' && path === '/api/v1/admin/crypto/security/verify') {
+        return { data: { credential: 'local-demo-crypto-grant-credential-32bytes', expires_at: new Date(Date.now() + 5 * 60_000).toISOString(), expires_in: 300 } }
+      }
+      if (method === 'PUT' && path === '/api/v1/admin/crypto/config') {
+        Object.assign(demoCryptoConfig, copy(body))
+        return { data: { saved: true, applied: true } }
+      }
+      const adminSharedMatch = path.match(/^\/api\/v1\/admin\/crypto\/shared-orders\/(\d+)\/(confirm|cancel)$/)
+      if (method === 'POST' && adminSharedMatch) {
+        const order = demoSharedOrders.find(o => o.id === Number(adminSharedMatch[1]))
+        if (!order) throw new PreviewError(404, '本地演示共享订单不存在')
+        if (adminSharedMatch[2] === 'cancel') {
+          if (order.status !== 'pending') throw new PreviewError(409, '仅待支付订单可以取消')
+          order.status = 'cancelled'; order.cancelled_at = new Date().toISOString()
+          return { data: copy(order) }
+        }
+        if (order.status === 'paid') throw new PreviewError(409, '订单已完成入账')
+        const txHash = typeof body.tx_hash === 'string' ? body.tx_hash.trim() : ''
+        if (!/^0x[0-9a-fA-F]{64}$/.test(txHash)) throw new PreviewError(422, '请输入合法的 0x 交易哈希')
+        Object.assign(order, {
+          status: 'paid', tx_hash: txHash, log_index: typeof body.log_index === 'number' && Number.isInteger(body.log_index) ? body.log_index : 0,
+          manual_confirm_note: typeof body.note === 'string' ? body.note.trim() : '', confirmations: order.required_confirmations || 3, paid_at: new Date().toISOString(),
+        })
+        if (order.user_id === data.user.id) data.user.balance = Number((data.user.balance + (Number(order.expected_credit) || 0)).toFixed(4))
+        return { data: copy(order) }
+      }
+      if (method === 'POST' && path === '/api/v1/crypto/shared-orders') {
+        expireDemoSharedOrders()
+        const sharedCfg = demoCryptoConfig.shared_address
+        if (!sharedCfg?.enabled) throw new PreviewError(403, '共享地址模式未开启')
+        const chain = String(body.chain || '').trim().toLowerCase(), token = String(body.token || '').trim().toUpperCase()
+        const chainCfg = sharedCfg.chains?.[chain]
+        if (!chainCfg?.enabled || !chainCfg.receive_address || !chainCfg.tokens.includes(token)) throw new PreviewError(422, '所选链路或代币未启用')
+        const baseAmount = Number(body.amount)
+        if (!Number.isFinite(baseAmount) || baseAmount < sharedCfg.min_amount || baseAmount > sharedCfg.max_amount) throw new PreviewError(422, `充值金额必须在 ${sharedCfg.min_amount} – ${sharedCfg.max_amount} 之间`)
+        if (demoSharedOrders.filter(o => o.user_id === data.user.id && (o.status === 'pending' || o.status === 'confirming')).length >= sharedCfg.max_active_orders_per_user) {
+          throw new PreviewError(409, '您当前已有进行中的待支付订单，请先完成支付或取消')
+        }
+        const step = Number(sharedCfg.amount_step) || 0.01, decimals = sharedCfg.amount_step === '0.0001' ? 4 : sharedCfg.amount_step === '0.001' ? 3 : 2
+        const used = new Set(demoSharedOrders.filter(o => o.chain === chain && o.token_symbol === token && (o.status === 'pending' || o.status === 'confirming')).map(o => o.payable_amount))
+        let payable = (baseAmount + step).toFixed(decimals)
+        for (let k = 1; k <= 100; k++) { const c = (baseAmount + step * k).toFixed(decimals); if (!used.has(c)) { payable = c; break } }
+        const baseRate = demoCryptoConfig.credit_rate_mode === 'okx_c2c' ? 6.617 : demoCryptoConfig.credit_multiplier
+        const bonusPct = demoCryptoConfig.credit_bonus_percent ?? 0, effRate = Number((baseRate * (1 + bonusPct / 100)).toFixed(6))
+        const id = nextDemoSharedOrderId++
+        const created = makeSharedOrder({
+          id, order_no: `CSU${Date.now().toString(16).toUpperCase()}${String(id).padStart(6, '0')}`,
+          user_id: data.user.id, user_email: data.user.email, chain, token_symbol: token, receive_address: chainCfg.receive_address,
+          base_amount: String(body.amount).trim(), payable_amount: payable, credit_rate: String(effRate), credit_base_rate: String(baseRate),
+          credit_bonus_percent: String(bonusPct), credit_rate_source: demoCryptoConfig.credit_rate_mode ?? 'okx_c2c',
+          expected_credit: Number((Number(payable) * effRate).toFixed(6)).toString(), status: 'pending',
+          expires_at: new Date(Date.now() + sharedCfg.order_ttl_minutes * 60_000).toISOString(), created_at: new Date().toISOString(),
+        })
+        demoSharedOrders.unshift(created)
+        return { data: toUserSharedOrder(created) }
+      }
+      const userSharedCancel = path.match(/^\/api\/v1\/crypto\/shared-orders\/(\d+)\/cancel$/)
+      if (method === 'POST' && userSharedCancel) {
+        const order = demoSharedOrders.find(o => o.id === Number(userSharedCancel[1]) && o.user_id === data.user.id)
+        if (!order) throw new PreviewError(404, '本地演示共享订单不存在')
+        if (order.status !== 'pending') throw new PreviewError(409, '订单已在确认或已结束，无法取消')
+        order.status = 'cancelled'; order.cancelled_at = new Date().toISOString()
+        return { data: toUserSharedOrder(order) }
+      }
       if (method === 'POST' && path === '/api/v1/payment/orders') {
         const amount = body.amount
         const paymentType = body.payment_type
@@ -3277,16 +3650,22 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'POST' && path === '/api/v1/payment/orders/verify') return orderByTradeNo(body.out_trade_no)
       if (method === 'POST' && path === '/api/v1/payment/invoices/preview') {
-        const ids = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
-        return computeDemoInvoicePreview(ids, String(body.tax_rate || 'EXEMPT'))
+        const orderIds = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
+        const redeemIds = Array.isArray(body.redeem_code_ids) ? body.redeem_code_ids.map(Number) : []
+        const { matchedOrders: _o, matchedRedeems: _r, ...preview } = computeDemoInvoicePreview(orderIds, redeemIds, String(body.tax_rate || 'EXEMPT'))
+        return preview
       }
       if (method === 'POST' && path === '/api/v1/payment/invoices') {
-        const ids = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
+        const orderIds = Array.isArray(body.payment_order_ids) ? body.payment_order_ids.map(Number) : []
+        const redeemIds = Array.isArray(body.redeem_code_ids) ? body.redeem_code_ids.map(Number) : []
         const taxRate = String(body.tax_rate || 'EXEMPT')
-        const calc = computeDemoInvoicePreview(ids, taxRate)
+        const calc = computeDemoInvoicePreview(orderIds, redeemIds, taxRate)
+        if (!calc.sufficient_balance) {
+          throw new PreviewError(400, '账户可用余额不足，无法扣除开票服务费', 'INSUFFICIENT_BALANCE')
+        }
         const id = nextDemoInvoiceId++
         const invoiceNo = `INV20261204${String(id).padStart(4, '0')}DEMO`
-        const matched = data.paymentOrders.filter(o => ids.includes(o.id))
+        const createdAt = new Date().toISOString()
         const created: Record<string, unknown> = {
           id,
           invoice_no: invoiceNo,
@@ -3296,7 +3675,7 @@ export function createMockApi(now = new Date()) {
           red_flush_status: 'NONE',
           downloadable: false,
           upstream_refunded: false,
-          order_count: matched.length,
+          order_count: calc.order_count,
           invoice_amount_cny: calc.invoice_amount_cny,
           credited_amount_total: calc.credited_amount_total,
           upstream_fee_rate: calc.upstream_fee_rate,
@@ -3314,17 +3693,26 @@ export function createMockApi(now = new Date()) {
           seller: String(body.seller || 'default'),
           tax_rate: taxRate,
           item_name: String(body.item_name || '技术服务费'),
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          orders: matched.map((o, idx) => ({
+          created_at: createdAt,
+          updated_at: createdAt,
+          orders: calc.matchedOrders.map((o, idx) => ({
             id: idx + 1, invoice_request_id: id, payment_order_id: o.id, user_id: data.user.id,
             order_out_trade_no: o.out_trade_no, order_type: o.order_type, order_pay_amount_cny: o.pay_amount,
-            order_credited_amount: o.amount, active: true, created_at: new Date().toISOString(),
+            order_credited_amount: o.amount, active: true, created_at: createdAt,
+          })),
+          redeem_items: calc.matchedRedeems.map((entry, idx) => ({
+            id: idx + 1, invoice_request_id: id, redeem_code_id: entry.item.id, user_id: data.user.id,
+            code_display: entry.item.code, redeem_type: entry.item.type, item_pay_amount_cny: entry.payCNY,
+            item_credited_amount: entry.item.value, active: true, created_at: createdAt,
           })),
         }
         data.user.balance = Math.max(0, Number((data.user.balance - calc.fee_balance_amount).toFixed(4)))
-        for (const o of matched) {
-          o.invoice = { invoice_request_id: id, invoice_no: invoiceNo, status: 'PENDING_REVIEW', red_flush_status: 'NONE', downloadable: false }
+        const summary = { invoice_request_id: id, invoice_no: invoiceNo, status: 'PENDING_REVIEW' as const, red_flush_status: 'NONE', downloadable: false }
+        for (const o of calc.matchedOrders) {
+          o.invoice = { ...summary }
+        }
+        for (const entry of calc.matchedRedeems) {
+          entry.item.invoice = { ...summary }
         }
         demoInvoices.unshift(created)
         return { invoice: copy(created), idempotent_replay: false }
@@ -3344,6 +3732,11 @@ export function createMockApi(now = new Date()) {
               o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
             }
           }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === Number(found.id)) {
+              r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
+            }
+          }
         }
         return copy(found)
       }
@@ -3353,11 +3746,22 @@ export function createMockApi(now = new Date()) {
         if (!found) throw new PreviewError(404, '本地演示发票记录不存在')
         const action = adminInvAction[2]
         const invoiceId = Number(found.id)
-        const releaseOrders = () => {
+        const releaseItems = () => {
           for (const o of data.paymentOrders) {
             if (o.invoice?.invoice_request_id === invoiceId) {
               o.invoice = undefined
             }
+          }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === invoiceId) {
+              r.invoice = undefined
+            }
+          }
+          if (Array.isArray(found.orders)) {
+            for (const o of found.orders as Array<{ active?: boolean }>) o.active = false
+          }
+          if (Array.isArray(found.redeem_items)) {
+            for (const r of found.redeem_items as Array<{ active?: boolean }>) r.active = false
           }
         }
         if (action === 'approve') {
@@ -3367,6 +3771,11 @@ export function createMockApi(now = new Date()) {
           for (const o of data.paymentOrders) {
             if (o.invoice?.invoice_request_id === invoiceId) {
               o.invoice = { ...o.invoice, status: 'QUEUED' }
+            }
+          }
+          for (const r of data.redeemHistory) {
+            if (r.invoice?.invoice_request_id === invoiceId) {
+              r.invoice = { ...r.invoice, status: 'QUEUED' }
             }
           }
         } else if (action === 'sync') {
@@ -3380,6 +3789,11 @@ export function createMockApi(now = new Date()) {
                 o.invoice = { ...o.invoice, status: 'COMPLETED', downloadable: true }
               }
             }
+            for (const r of data.redeemHistory) {
+              if (r.invoice?.invoice_request_id === invoiceId) {
+                r.invoice = { ...r.invoice, status: 'COMPLETED', downloadable: true }
+              }
+            }
           }
         } else if (action === 'reject') {
           found.status = 'REJECTED'
@@ -3389,7 +3803,7 @@ export function createMockApi(now = new Date()) {
             data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
             found.fee_refunded = true
           }
-          releaseOrders()
+          releaseItems()
         } else if (action === 'cancel') {
           const cancellableStatuses = ['PENDING_REVIEW', 'QUEUED', 'PENDING', 'SUBMITTING', 'UNKNOWN']
           if (!cancellableStatuses.includes(String(found.status))) {
@@ -3401,7 +3815,7 @@ export function createMockApi(now = new Date()) {
             data.user.balance = Number((data.user.balance + refundAmt).toFixed(4))
             found.fee_refunded = true
           }
-          releaseOrders()
+          releaseItems()
         }
         found.updated_at = new Date().toISOString()
         return copy(found)
@@ -3730,10 +4144,15 @@ export function createMockApi(now = new Date()) {
       }
       if (method === 'PUT' && path === '/api/v1/admin/settings') {
         const hasInvoicePatch = Object.keys(body).some(k => k.startsWith('invoice_'))
-        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
+        const hasSubsiteEnabledPatch = 'subsite_enabled' in body
+        if (!('payment_recharge_center_enabled' in body) && !hasInvoicePatch && !hasSubsiteEnabledPatch) throw new PreviewError(405, '演示不支持修改其他系统设置')
         if ('payment_recharge_center_enabled' in body) {
           if (typeof body.payment_recharge_center_enabled !== 'boolean') throw new PreviewError(422, '页面开关必须是布尔值')
           data.checkoutInfo.recharge_center_enabled = body.payment_recharge_center_enabled
+        }
+        if (hasSubsiteEnabledPatch) {
+          if (typeof body.subsite_enabled !== 'boolean') throw new PreviewError(422, '分站开关必须是布尔值')
+          settings.subsite_enabled = body.subsite_enabled
         }
         if (typeof body.invoice_enabled === 'boolean') {
           demoInvoiceConfig.invoice_enabled = body.invoice_enabled

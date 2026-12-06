@@ -114,6 +114,13 @@ export default {
           enabled: 'Enable Teams',
           enabledHint: 'When off, team workspaces and team sidebar/search entries are hidden.',
         },
+        subsite: {
+          title: 'Subsite System',
+          description: 'Allow main-site users to apply for subsites, manage owned subsites, and show subsite entries in the console. Enabled by default.',
+          configureLink: 'Manage subsites and applications in Subsite Management',
+          enabled: 'Enable Subsite Feature',
+          enabledHint: 'When off, subsite application/console entries and the admin subsite sidebar menu are hidden, and self-service application/console endpoints are disabled (existing active custom-domain subsites keep serving normally).',
+        },
         modelPlaza: {
           title: 'Model Plaza',
           description: 'A public page showcasing available models and pricing by group. Disabled by default.',
@@ -608,6 +615,16 @@ export default {
         saved: 'Upstream rate auto detection settings saved',
         saveFailed: 'Failed to save upstream rate auto detection settings'
       },
+      modelWhitelistAutoSync: {
+        title: 'Upstream Model Auto-Sync',
+        description: 'Periodically fetch upstream /models catalogs for API-key accounts and update model whitelists. Custom mappings and upstream outages are safely skipped.',
+        enabled: 'Enable global auto-sync',
+        enabledHint: 'Disabling stops all scheduled background sync cycles; manual per-account Sync now remains available.',
+        defaultIntervalHours: 'Default sync interval (hours)',
+        defaultIntervalHint: 'Range: 1–720 hours. Applies to accounts without an explicit interval; per-account intervals take precedence.',
+        saved: 'Upstream model auto-sync settings saved',
+        saveFailed: 'Failed to save upstream model auto-sync settings'
+      },
       ollamaCloudUsage: {
         title: 'Ollama Cloud Usage Refresh',
         description: 'Refresh official Ollama settings-page usage driven by model requests for individually opted-in accounts. Disabled by default. Idle accounts are not polled.',
@@ -924,7 +941,7 @@ export default {
         enabled: 'Enable Payment',
         enabledHint: 'Enable or disable the payment system',
         rechargeCenterEnabled: 'Show Alipay / WeChat entry',
-        rechargeCenterEnabledHint: 'Off by default. Show the configured Alipay / WeChat page in checkout. USDT remains available.',
+        rechargeCenterEnabledHint: 'Off by default. Automatically embeds user-visible recharge/checkout custom menu links in checkout. USDT remains available.',
         enabledPaymentTypes: 'Enabled Providers',
         enabledPaymentTypesHint: 'Disabling a provider will also disable its instances.',
         minAmount: 'Minimum Amount',

@@ -19,6 +19,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 )
 
 // Account management implementations
@@ -100,6 +101,10 @@ func cloneAccountJSONMap(value map[string]any) (map[string]any, error) {
 
 var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	LocalQualityModelPausesKey: {}, OAuthAdmissionPauseKey: {}, "local_reasoning_quality_pauses": {}, "ops_automation_ramp": {},
+	// The operator-owned pause marker describes the source's switch history only.
+	accounttimer.ManualOffExtraKey: {},
+	// Rate-guard pause state belongs to live rate observations on the source account.
+	accounttimer.RateGuardPauseExtraKey: {},
 	// A retry identity belongs to the operation that created one copy, not to later copies.
 	duplicateAccountOperationIDExtraKey: {},
 	// External sync identity belongs to one local account only.
@@ -440,6 +445,7 @@ func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	delete(accountExtra, OllamaCloudUsageSessionExtraKey)
 	delete(accountExtra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(accountExtra, OllamaCloudUsageSnapshotExtraKey)
+	delete(accountExtra, UpstreamRateGuardPauseExtraKey)
 	accountExtra = prepareCodexFingerprintExtraForCreate(input.Platform, input.Type, accountExtra)
 	account := &Account{
 		Name:        input.Name,
@@ -522,6 +528,13 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := ValidateUpstreamRequestIDHeaderExtra(accountExtra); err != nil {
 		return nil, err
 	}
+	if err := ValidateModelWhitelistAutoSyncExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	if err := ValidateUpstreamRateGuardExtra(accountExtra); err != nil {
+		return nil, err
+	}
+	accountExtra = applyDefaultModelWhitelistAutoSyncOnCreate(input.Type, input.Credentials, accountExtra)
 
 	// 绑定分组
 	groupIDs := input.GroupIDs
@@ -582,6 +595,12 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			return nil, err
 		}
 	}
+	if cfg, ok := UpstreamRateGuardConfigFromExtra(account.Extra); ok && cfg.Enabled {
+		evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, account.ID, timezone.Now())
+		if refreshed, getErr := s.accountRepo.GetByID(ctx, account.ID); getErr == nil && refreshed != nil {
+			account = refreshed
+		}
+	}
 
 	AfterAccountCommit(ctx, func(_ context.Context) {
 		// OAuth 账号：创建后异步设置隐私。
@@ -632,7 +651,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
 	var normalizedExtra map[string]any
+	explicitClearModelWhitelistAutoSync := false
 	if input.Extra != nil {
+		if raw, exists := input.Extra[ModelWhitelistAutoSyncExtraKey]; exists && raw == nil {
+			explicitClearModelWhitelistAutoSync = true
+		}
 		normalizedExtra, err = normalizeOpenAILongContextBillingUpdateExtra(account, input)
 		if err != nil {
 			return nil, err
@@ -653,6 +676,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			return nil, err
 		}
 		if err := ValidateModelWhitelistAutoSyncExtra(normalizedExtra); err != nil {
+			return nil, err
+		}
+		if err := ValidateUpstreamRateGuardExtra(normalizedExtra); err != nil {
 			return nil, err
 		}
 	}
@@ -739,8 +765,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		delete(normalizedExtra, OllamaCloudUsageSessionExtraKey)
 		delete(normalizedExtra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(normalizedExtra, OllamaCloudUsageSnapshotExtraKey)
+		delete(normalizedExtra, UpstreamRateGuardPauseExtraKey)
 		// 保留配额用量和专用服务受管字段，防止普通账号编辑意外覆盖。
 		preserveManagedAccountExtra(account, normalizedExtra)
+		if explicitClearModelWhitelistAutoSync {
+			delete(normalizedExtra, ModelWhitelistAutoSyncExtraKey)
+		}
 		normalizedExtra = MergeOpenAICodexTicketExtra(normalizedExtra, account.Extra)
 		normalizedExtra = prepareCodexFingerprintExtraForUpdate(account, normalizedExtra)
 		account.Extra = normalizedExtra
@@ -939,7 +969,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 
-	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象）
+	evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, id, timezone.Now())
+
+	// 重新查询以确保返回完整数据（包括正确的 Proxy 关联对象与最新调度状态）
 	updated, err := s.accountRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -963,6 +995,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, OllamaCloudUsageSessionExtraKey)
 	delete(updates, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(updates, OllamaCloudUsageSnapshotExtraKey)
+	delete(updates, UpstreamRateGuardPauseExtraKey)
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := s.accountRepo.GetByID(ctx, id)
 		if err != nil {
@@ -975,10 +1008,19 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	if err := ValidateModelWhitelistAutoSyncExtra(updates); err != nil {
 		return err
 	}
+	if err := ValidateUpstreamRateGuardExtra(updates); err != nil {
+		return err
+	}
 	if len(updates) == 0 {
 		return nil
 	}
-	return s.accountRepo.UpdateExtra(ctx, id, updates)
+	if err := s.accountRepo.UpdateExtra(ctx, id, updates); err != nil {
+		return err
+	}
+	if _, touchedRateGuard := updates[UpstreamRateGuardExtraKey]; touchedRateGuard {
+		evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, id, timezone.Now())
+	}
+	return nil
 }
 
 // BulkUpdateAccounts updates multiple accounts in one request.
@@ -999,7 +1041,11 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	delete(input.Extra, OllamaCloudUsageSessionExtraKey)
 	delete(input.Extra, OllamaCloudUsageAutoRefreshExtraKey)
 	delete(input.Extra, OllamaCloudUsageSnapshotExtraKey)
+	delete(input.Extra, UpstreamRateGuardPauseExtraKey)
 	if err := ValidateModelWhitelistAutoSyncExtra(input.Extra); err != nil {
+		return nil, err
+	}
+	if err := ValidateUpstreamRateGuardExtra(input.Extra); err != nil {
 		return nil, err
 	}
 
@@ -1258,6 +1304,14 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 		result.Success++
 		result.SuccessIDs = append(result.SuccessIDs, accountID)
 		result.Results = append(result.Results, entry)
+	}
+
+	_, touchedRateGuard := input.Extra[UpstreamRateGuardExtraKey]
+	if input.RateMultiplier != nil || input.GroupIDs != nil || touchedRateGuard {
+		now := timezone.Now()
+		for _, accountID := range result.SuccessIDs {
+			evaluateAndApplyAccountUpstreamRateGuard(ctx, s.accountRepo, s.groupRepo, accountID, now)
+		}
 	}
 
 	return result, nil

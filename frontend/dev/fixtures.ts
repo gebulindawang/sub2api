@@ -598,12 +598,34 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
     }
   }
   const plazaCatalog: Record<string, Array<{ name: string; input: number; output: number }>> = {
-    anthropic: [{ name: 'claude-sonnet-4-5', input: 3, output: 15 }],
-    openai: [{ name: 'gpt-5', input: 1.25, output: 10 }, { name: 'gpt-5-mini', input: 0.25, output: 2 }],
-    gemini: [{ name: 'gemini-2.5-pro', input: 1.25, output: 10 }],
-    grok: [{ name: 'grok-4', input: 3, output: 15 }],
-    deepseek: [{ name: 'deepseek-chat', input: 0.27, output: 1.1 }],
-    kimi: [{ name: 'kimi-k2', input: 0.6, output: 2.5 }],
+    anthropic: [
+      { name: 'claude-sonnet-5-5', input: 3, output: 15 },
+      { name: 'claude-opus-5-5', input: 15, output: 75 },
+      { name: 'claude-sonnet-4-6', input: 3, output: 15 },
+    ],
+    openai: [
+      { name: 'gpt-6.2-sol', input: 1.5, output: 12 },
+      { name: 'gpt-6.1-sol', input: 1.25, output: 10 },
+      { name: 'gpt-5.6-sol', input: 1, output: 8 },
+    ],
+    gemini: [
+      { name: 'gemini-4-neon', input: 1.25, output: 10 },
+      { name: 'gemini-4-neon-high', input: 1.25, output: 10 },
+      { name: 'gemini-4-hydrogen', input: 1.25, output: 10 },
+      { name: 'gemini-4-carbon', input: 1, output: 8 },
+      { name: 'gemini-3.8-flash', input: 0.3, output: 2.5 },
+    ],
+    grok: [
+      { name: 'grok-4.7', input: 3, output: 15 },
+      { name: 'grok-4.6', input: 3, output: 15 },
+    ],
+    deepseek: [
+      { name: 'deepseek-v4.1-flash', input: 0.27, output: 1.1 },
+      { name: 'deepseek-v4-pro', input: 0.55, output: 2.2 },
+    ],
+    kimi: [
+      { name: 'kimi-k3.1-pro', input: 0.6, output: 2.5 },
+    ],
   }
   const plazaRates = [1, 0.07, 1, 1, 0.5, 1]
   const modelPlaza = {
@@ -784,6 +806,12 @@ function createPageFixtures(now: Date, user: User, groups: Group[]) {
     monthly: usageWindow(item.monthly_usage_usd, item.group?.monthly_limit_usd, item.monthly_window_start, 1_555_200),
   }))
   const redeemHistory: RedeemHistoryItem[] = [
+    { id: 9106, code: 'DEMO-ADMIN-CREDIT-60', type: 'admin_balance', value: 60, status: 'used', used_at: at(-1 * DAY), created_at: at(-1 * DAY), notes: '管理员余额充值（本地演示）' },
+    { id: 9104, code: 'DEMO-PAY-SHADOW', type: 'payment_balance', value: 100, status: 'used', used_at: at(-2 * DAY), created_at: at(-2 * DAY), notes: '订单支付入账影子记录' },
+    { id: 9105, code: 'DEMO-BALANCE-40', type: 'balance', value: 40, status: 'used', used_at: at(-3 * DAY), created_at: at(-3 * DAY) },
+    { id: 9108, code: 'PAY-900001-LEGACY', type: 'balance', value: 50, status: 'used', used_at: at(-4 * DAY), created_at: at(-4 * DAY), notes: '历史支付入账影子记录' },
+    { id: 9109, code: 'crypto-deadbeef01', type: 'balance', value: 30, status: 'used', used_at: at(-5 * DAY), created_at: at(-5 * DAY), notes: '历史链上入账影子记录' },
+    { id: 9107, code: 'DEMO-CONCURRENCY-2', type: 'admin_concurrency', value: 2, status: 'used', used_at: at(-6 * DAY), created_at: at(-6 * DAY), notes: '管理员并发调整（非金额）' },
     { id: 9103, code: 'DEMO-SUB-USED', type: 'subscription', value: 30, status: 'used', used_at: at(-12 * DAY), created_at: at(-15 * DAY), group_id: groups[0].id, validity_days: 30, group: { id: groups[0].id, name: groups[0].name } },
     { id: 9102, code: 'DEMO-BALANCE-USED', type: 'balance', value: 25, status: 'used', used_at: at(-28 * DAY), created_at: at(-29 * DAY) },
     { id: 9101, code: 'DEMO-ADJUSTMENT', type: 'admin_balance', value: -3.5, status: 'used', used_at: at(-40 * DAY), created_at: at(-40 * DAY), notes: '本地演示调整记录' },
@@ -842,6 +870,7 @@ export const settings: PublicSettings = {
   available_channels_enabled: true,
   model_plaza_enabled: true, model_plaza_require_auth: false, plugin_management_enabled: false,
   service_quota_enabled: false, affiliate_enabled: true, allow_user_view_error_requests: true,
+  subsite_enabled: true,
   subsite_self_apply_enabled: true,
   teams_enabled: true,
 }

@@ -1,3 +1,5 @@
+import { authBindingsCoreMessages, authTotpMessages, errorMessages } from './authProfile'
+
 export default {
   dashboard: {
     title: '仪表盘',
@@ -94,7 +96,25 @@ export default {
     viewUsage: '查看使用记录',
     checkDetailedLogs: '查看详细的使用日志',
     redeemCode: '兑换码',
-    addBalanceWithCode: '使用兑换码充值'
+    addBalanceWithCode: '使用兑换码充值',
+    adminWorkbench: {
+      quickHint: '高频管理与运维入口',
+      accountPoolHealthy: '全部正常',
+      accountPoolHealthRate: '可用率 {rate}%',
+      usersTitle: '用户管理',
+      accountsTitle: '账号池',
+      accountsErrorsBadge: '{count} 异常',
+      groupsTitle: '分组与定价',
+      opsCenterTitle: '运营中心',
+      opsCenterDesc: '巡检待处理告警与运维工作区',
+      ordersTitle: '订单管理',
+      ordersDesc: '查看充值订单与退款审核',
+      ticketsTitle: '待处理工单',
+      ticketsDesc: '处理用户咨询与售后工单',
+      settingsTitle: '系统设置',
+      usageTitle: '使用统计',
+      usageDesc: '查看全局请求与用量明细'
+    }
   },
 
   // Groups (shared)
@@ -461,7 +481,8 @@ export default {
       gemini: {
         description:
           '将以下环境变量添加到您的终端配置文件或直接在终端中运行，以配置 Gemini CLI 访问。',
-        modelComment: '如果你有 Gemini 3 权限可以填：gemini-3-pro-preview',
+        modelLabel: 'Gemini 模型',
+        modelComment: '可替换为当前密钥可用模型（上方下拉选择或查看模型广场）',
         note: '这些环境变量将在当前终端会话中生效。如需永久配置，请将其添加到 ~/.bashrc、~/.zshrc 或相应的配置文件中。'
       },
       grok: {
@@ -1360,7 +1381,7 @@ export default {
       setupStep1: '使用认证器应用扫描下方二维码',
       setupStep2: '输入应用显示的 6 位验证码',
       manualEntry: '无法扫码？手动输入密钥：',
-      enterCode: '输入 6 位验证码',
+      ...authTotpMessages,
       verify: '验证',
       setupFailed: '获取设置信息失败',
       verifyFailed: '验证码错误，请重试',
@@ -1377,11 +1398,6 @@ export default {
       serverAuthorizationCode: '服务器一次性授权码',
       useServerAuthorization: '无法使用认证器？使用服务器授权码',
       disableServerAuthorizationHint: '仅在忘记或无法使用 2FA 时使用。请在服务器生成本账号的一次性授权码，10 分钟内有效且只能使用一次；管理员密码、邮箱验证码或之前的授权不能代替本次验证。',
-      loginTitle: '双因素认证',
-      loginHint: '请输入您认证器应用显示的 6 位验证码',
-      loginFailed: '验证失败，请重试',
-      loginInvalidCredentials: '邮箱、密码或动态码不正确，请重试；没有开启二次验证的账号，请点「上一步」重新输入密码。',
-      loginRateLimited: '尝试次数过多，请 {seconds} 秒后再试',
       // New translations for email verification
       verifyEmailFirst: '请先验证您的邮箱',
       verifyPasswordFirst: '请先验证您的身份',
@@ -1605,9 +1621,8 @@ export default {
       title: '登录方式绑定',
       description: '查看当前绑定状态，并将更多第三方登录方式关联到这个账号。',
       bindAction: '绑定 {providerName}',
-      bindSuccess: '账号绑定成功',
+      ...authBindingsCoreMessages,
       bindFailed: '发起第三方账号绑定失败，请稍后重试',
-      subsiteBindUnsupported: '当前站点暂不支持直接发起该第三方账号绑定，请使用邮箱绑定或联系站点管理员。',
       emailPlaceholder: '输入邮箱地址',
       codePlaceholder: '输入验证码',
       passwordPlaceholder: '设置登录密码',
@@ -1676,16 +1691,7 @@ export default {
   },
 
   // Errors
-  errors: {
-    somethingWentWrong: '出错了',
-    pageNotFound: '页面未找到',
-    unauthorized: '未授权',
-    forbidden: '禁止访问',
-    serverError: '服务器错误',
-    networkError: '网络错误',
-    timeout: '请求超时',
-    tryAgain: '请重试'
-  },
+  errors: errorMessages,
 
   // Dates
   dates: {

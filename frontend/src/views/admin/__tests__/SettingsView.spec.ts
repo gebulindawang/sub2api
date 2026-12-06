@@ -33,6 +33,8 @@ const {
   getBetaPolicySettings,
   getUpstreamBillingProbeSettings,
   updateUpstreamBillingProbeSettings,
+  getModelWhitelistAutoSyncSettings,
+  updateModelWhitelistAutoSyncSettings,
   getOllamaCloudUsageSettings,
   updateOllamaCloudUsageSettings,
   getGroups,
@@ -75,6 +77,11 @@ const {
     interval_minutes: 30,
   }),
   updateUpstreamBillingProbeSettings: vi.fn().mockImplementation(async (payload) => payload),
+  getModelWhitelistAutoSyncSettings: vi.fn().mockResolvedValue({
+    enabled: true,
+    default_interval_hours: 1,
+  }),
+  updateModelWhitelistAutoSyncSettings: vi.fn().mockImplementation(async (payload) => payload),
   getOllamaCloudUsageSettings: vi.fn().mockResolvedValue({
     enabled: false,
     interval_minutes: 60,
@@ -130,6 +137,8 @@ vi.mock("@/api", () => ({
     accounts: {
       getUpstreamBillingProbeSettings,
       updateUpstreamBillingProbeSettings,
+      getModelWhitelistAutoSyncSettings,
+      updateModelWhitelistAutoSyncSettings,
       getOllamaCloudUsageSettings,
       updateOllamaCloudUsageSettings,
     },
@@ -271,6 +280,14 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.upstreamBillingProbe.intervalHint": "范围 5–1440 分钟。",
     "admin.settings.upstreamBillingProbe.saved": "上游倍率自动探测设置已保存",
     "admin.settings.upstreamBillingProbe.saveFailed": "保存上游倍率自动探测设置失败",
+    "admin.settings.modelWhitelistAutoSync.title": "上游模型自动同步",
+    "admin.settings.modelWhitelistAutoSync.description": "按全局开关与默认周期定时拉取并更新已开启账号的上游模型白名单。",
+    "admin.settings.modelWhitelistAutoSync.enabled": "启用全局自动同步",
+    "admin.settings.modelWhitelistAutoSync.enabledHint": "关闭后后台定时任务将暂停自动同步；单账号仍可手动点击“立即同步”。",
+    "admin.settings.modelWhitelistAutoSync.defaultIntervalHours": "默认同步周期（小时）",
+    "admin.settings.modelWhitelistAutoSync.defaultIntervalHint": "范围 1–720 小时，作用于未单独指定周期的账号。",
+    "admin.settings.modelWhitelistAutoSync.saved": "上游模型自动同步设置已保存",
+    "admin.settings.modelWhitelistAutoSync.saveFailed": "保存上游模型自动同步设置失败",
     "admin.settings.openaiFastPolicy.summaryTargetModels": "目标模型",
     "admin.settings.openaiFastPolicy.summaryAllModels": "全部模型",
     "admin.settings.openaiFastPolicy.summaryOtherModels": "其他模型",
@@ -576,6 +593,8 @@ const baseSettingsResponse = {
   subscription_expiry_notify_enabled: true,
   account_quota_notify_enabled: false,
   account_quota_notify_emails: [],
+  teams_enabled: true,
+  subsite_enabled: true,
   // 平台限额嵌套字段（新后端契约）
   default_platform_quotas: {
     anthropic:   { daily: null, weekly: null, monthly: null },
@@ -783,6 +802,8 @@ describe("admin SettingsView payment visible method controls", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -848,6 +869,11 @@ describe("admin SettingsView payment visible method controls", () => {
       interval_minutes: 30,
     });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({
+      enabled: true,
+      default_interval_hours: 1,
+    });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({
       enabled: false,
       interval_minutes: 60,
@@ -948,6 +974,7 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
     const toggle = wrapper.get("#codex-ticket-enabled");
     await toggle.setValue(true);
     await wrapper.find("form").trigger("submit.prevent");
@@ -964,6 +991,7 @@ describe("admin SettingsView payment visible method controls", () => {
     });
     const wrapper = mountView();
     await flushPromises();
+    await openGatewayTab(wrapper);
     const input = wrapper.get<HTMLInputElement>("#codex-ticket-harvest-proxy");
     expect(input.element.value).toBe("http://user:***@old.example.com:8080");
     await input.setValue("socks5h://user:new-secret@new.example.com:1080");
@@ -1050,6 +1078,7 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const wrapper = mountView();
     await flushPromises();
+    await openSecurityTab(wrapper);
 
     expect(getPanelRateLimitSettings).toHaveBeenCalled();
     expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
@@ -1368,6 +1397,12 @@ describe("admin SettingsView payment visible method controls", () => {
 
     const wrapper = mountView();
     try {
+      await flushPromises();
+      const featuresTab = wrapper.findAll("button").find((button) =>
+        button.text().includes("admin.settings.tabs.features"),
+      );
+      expect(featuresTab).toBeDefined();
+      await featuresTab!.trigger("mousedown");
       await flushPromises();
       const addButton = wrapper.findAll("button").find((button) =>
         button.text().includes("admin.settings.features.affiliate.customUsers.addButton"),
@@ -1765,6 +1800,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
+    await openGatewayTab(wrapper);
 
     expect(wrapper.text()).toContain("OpenAI 实验调度策略");
     expect(wrapper.text()).toContain(
@@ -1840,6 +1876,38 @@ describe("admin SettingsView payment visible method controls", () => {
       interval_minutes: 60,
     });
     expect(showSuccess).toHaveBeenCalledWith("上游倍率自动探测设置已保存");
+  });
+
+  it("loads and saves model whitelist auto-sync settings from the gateway tab", async () => {
+    getModelWhitelistAutoSyncSettings.mockResolvedValueOnce({
+      enabled: false,
+      default_interval_hours: 6,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const card = wrapper.get('[data-testid="model-whitelist-auto-sync-settings"]');
+    expect(card.isVisible()).toBe(true);
+    expect(card.text()).toContain("上游模型自动同步");
+    expect(
+      (card.get('[data-testid="model-whitelist-auto-sync-enabled"]').element as HTMLInputElement)
+        .checked,
+    ).toBe(false);
+    expect(card.find('[data-testid="model-whitelist-auto-sync-interval"]').exists()).toBe(false);
+
+    await card.get('[data-testid="model-whitelist-auto-sync-enabled"]').setValue(true);
+    await card.get('[data-testid="model-whitelist-auto-sync-interval"]').setValue(12);
+    await card.get('[data-testid="model-whitelist-auto-sync-save"]').trigger("click");
+    await flushPromises();
+
+    expect(updateModelWhitelistAutoSyncSettings).toHaveBeenCalledWith({
+      enabled: true,
+      default_interval_hours: 12,
+    });
+    expect(showSuccess).toHaveBeenCalledWith("上游模型自动同步设置已保存");
   });
 
   it("loads and saves configurable Grok cross-client model mapping", async () => {
@@ -1922,6 +1990,7 @@ describe("admin SettingsView payment visible method controls", () => {
     const wrapper = mountView();
 
     await flushPromises();
+    await openGatewayTab(wrapper);
     expect(
       wrapper.find('[data-testid="openai-oauth-scheduling-rate-multiplier"]').exists(),
     ).toBe(false);
@@ -2401,6 +2470,55 @@ describe("admin SettingsView command-palette deep links", () => {
 
     expect(warnings).not.toContain('injection "Symbol(route location)" not found');
   });
+
+  it("mounts tabs lazily on first visit, merges security/gateway containers, and preserves visited tab instances and unsaved form edits across tab switches", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    // Default tab is general: unvisited security/gateway tabs must not be mounted yet.
+    expect(wrapper.find("#settings-site").exists()).toBe(true);
+    expect(wrapper.get("#settings-site").isVisible()).toBe(true);
+    expect(wrapper.find("#settings-admin-api-key").exists()).toBe(false);
+    expect(wrapper.find("#settings-registration").exists()).toBe(false);
+    expect(wrapper.find("#codex-ticket-enabled").exists()).toBe(false);
+
+    // Edit an unsaved field on general tab.
+    const compactToggle = wrapper.get<HTMLInputElement>('[data-testid="compact-home-toggle"]');
+    await compactToggle.setValue(true);
+
+    // Switch to security: both previously-split sections mount inside one shared container;
+    // previously visited general tab stays mounted (hidden via v-show) to preserve child state.
+    await openSecurityTab(wrapper);
+    expect(wrapper.find("#settings-site").exists()).toBe(true);
+    expect(wrapper.get("#settings-site").isVisible()).toBe(false);
+    const apiKeySection = wrapper.get("#settings-admin-api-key");
+    const regSection = wrapper.get("#settings-registration");
+    expect(apiKeySection.isVisible()).toBe(true);
+    expect(regSection.isVisible()).toBe(true);
+    expect(apiKeySection.element.parentElement).toBe(regSection.element.parentElement);
+    // Unvisited gateway tab is still not mounted.
+    expect(wrapper.find("#codex-ticket-enabled").exists()).toBe(false);
+
+    // Switch to gateway: both previously-split halves mount inside one shared container,
+    // while visited security tab stays mounted (hidden) to keep child drafts intact.
+    await openGatewayTab(wrapper);
+    expect(wrapper.find("#settings-admin-api-key").exists()).toBe(true);
+    expect(wrapper.get("#settings-admin-api-key").isVisible()).toBe(false);
+    expect(wrapper.get("#codex-ticket-enabled").isVisible()).toBe(true);
+    expect(wrapper.get('[data-testid="openai-low-rate-priority-toggle"]').isVisible()).toBe(true);
+
+    // Switch back to general: general is visible again and unsaved reactive form state is preserved.
+    const generalTabButton = wrapper
+      .findAll("button")
+      .find((node) => node.text().includes("admin.settings.tabs.general"));
+    expect(generalTabButton).toBeDefined();
+    await generalTabButton!.trigger("mousedown");
+    await flushPromises();
+    expect(wrapper.get("#settings-site").isVisible()).toBe(true);
+    expect(wrapper.get<HTMLInputElement>('[data-testid="compact-home-toggle"]').element.checked).toBe(true);
+
+    wrapper.unmount();
+  });
 });
 
 describe("admin SettingsView platform quota matrix", () => {
@@ -2588,6 +2706,8 @@ describe("admin SettingsView incremental settings save", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -2623,6 +2743,8 @@ describe("admin SettingsView incremental settings save", () => {
     getBetaPolicySettings.mockResolvedValue({ rules: [] });
     getUpstreamBillingProbeSettings.mockResolvedValue({ enabled: true, interval_minutes: 30 });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({ enabled: true, default_interval_hours: 1 });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({ enabled: false, interval_minutes: 60, debounce_minutes: 1 });
     updateOllamaCloudUsageSettings.mockImplementation(async (payload) => payload);
     getGroups.mockResolvedValue([]);
@@ -2764,6 +2886,8 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     getBetaPolicySettings.mockReset();
     getUpstreamBillingProbeSettings.mockReset();
     updateUpstreamBillingProbeSettings.mockReset();
+    getModelWhitelistAutoSyncSettings.mockReset();
+    updateModelWhitelistAutoSyncSettings.mockReset();
     getOllamaCloudUsageSettings.mockReset();
     updateOllamaCloudUsageSettings.mockReset();
     getGroups.mockReset();
@@ -2836,6 +2960,11 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
       interval_minutes: 30,
     });
     updateUpstreamBillingProbeSettings.mockImplementation(async (payload) => payload);
+    getModelWhitelistAutoSyncSettings.mockResolvedValue({
+      enabled: true,
+      default_interval_hours: 1,
+    });
+    updateModelWhitelistAutoSyncSettings.mockImplementation(async (payload) => payload);
     getOllamaCloudUsageSettings.mockResolvedValue({
       enabled: false,
       interval_minutes: 60,
@@ -3101,6 +3230,35 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(updateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         smtp_dispatch_strategy: "weighted_round_robin",
+      }),
+    );
+    wrapper.unmount();
+  });
+
+  it("renders the Subsite System feature toggle and submits subsite_enabled changes", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+
+    const featuresTabButton = wrapper
+      .findAll("button")
+      .find((node) => node.text().includes("admin.settings.tabs.features"));
+    expect(featuresTabButton).toBeDefined();
+    await featuresTabButton!.trigger("mousedown");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="subsite-enabled-toggle"]').exists()).toBe(true);
+    expect(wrapper.text()).toContain("admin.settings.features.subsite.title");
+    expect(wrapper.find('a[href="/admin/subsites"]').exists()).toBe(true);
+    expect(formOf(wrapper).subsite_enabled).toBe(true);
+
+    formOf(wrapper).subsite_enabled = false;
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subsite_enabled: false,
       }),
     );
     wrapper.unmount();

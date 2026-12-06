@@ -148,6 +148,13 @@ type renamedMigration struct {
 }
 
 var renamedMigrations = map[string]renamedMigration{
+	// Keep existing observer-role conversions in the migration journal. The new
+	// file adds a transaction lock timeout for databases applying it for the first time.
+	"418_explicit_observer_role.sql": {
+		previousName: "408_explicit_observer_role.sql",
+		checksum:     "9426e84a96e2477e4932bfc55cf01580c345b62112ac1fd5ac984bf8eb5aeea4",
+		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
+	},
 	"324_user_debt.sql": {
 		previousName: "323_user_debt.sql",
 		checksum:     "bb2d856401ce96be65bd7e98051e5d5d50e7b09cca2058b2d236a32afb311235",

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -861,4 +862,187 @@ func TestSubsiteHandlerM2_UpdateAccountRateSyncAndBillingProbeAnomalyOverride(t 
 	require.NotContains(t, w.Body.String(), `"rate_sync_rejected_reason"`)
 	require.Contains(t, w.Body.String(), `"synced_rate_multiplier":1.5`)
 	require.Equal(t, 1.5, *accRepo.accounts[11].RateMultiplier)
+}
+
+func TestSubsiteHandlerM2_SelfOperatedUpstreamBalanceProbeAndIsolation(t *testing.T) {
+	h, subsite, accRepo, _, _, _, testUpstream := newM2TestHandlerEnv(t)
+	subID := subsite.ID
+
+	// Owned New API style account (/v1/sub2api/billing 404, /api/usage/token/ returns balance).
+	accRepo.accounts[12] = &service.Account{
+		ID:          12,
+		SubsiteID:   &subID,
+		Name:        "OwnedNewAPI",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		Credentials: map[string]any{"api_key": "test-key-must-not-leak", "base_url": "https://93.184.216.34"},
+		Extra:       map[string]any{service.UpstreamBillingProbeEnabledExtraKey: true},
+	}
+	// Owned account with private/loopback target to verify SSRF rejection.
+	accRepo.accounts[13] = &service.Account{
+		ID:          13,
+		SubsiteID:   &subID,
+		Name:        "LoopbackTarget",
+		Platform:    service.PlatformOpenAI,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 1,
+		Credentials: map[string]any{"api_key": "test-key-must-not-leak", "base_url": "https://127.0.0.1/v1"},
+		Extra:       map[string]any{service.UpstreamBillingProbeEnabledExtraKey: true},
+	}
+
+	testUpstream.do = func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/api/usage/token/":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"code":true,"data":{"object":"token_usage","name":"k","total_granted":5000000,"total_used":1000000,"total_available":4000000,"unlimited_quota":false}}`)),
+			}, nil
+		case "/api/status":
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"success":true,"data":{"quota_per_unit":500000,"system_name":"New API"}}`)),
+			}, nil
+		default:
+			return &http.Response{
+				StatusCode: http.StatusNotFound,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+			}, nil
+		}
+	}
+
+	// 1. Owned single probe fetches upstream balance and persists it into list & rates endpoints.
+	c, w := makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/12/upstream-billing-probe", map[string]any{}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "12"}}
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"upstream_kind":"newapi"`)
+	require.Contains(t, w.Body.String(), `"balance":{"status":"ok"`)
+	require.Contains(t, w.Body.String(), `"remaining":8`)
+
+	c, w = makeSubsiteGinCtx(http.MethodGet, "/subsite-admin/self-operated/accounts/upstream-billing-rates", nil, subsite, 101)
+	h.GetSelfOperatedAccountUpstreamBillingRates(c)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"account_id":12`)
+	require.Contains(t, w.Body.String(), `"remaining":8`)
+	require.NotContains(t, w.Body.String(), `"account_id":20`)
+	require.NotContains(t, w.Body.String(), `"account_id":30`)
+
+	// 2. Cross-tenant single probe (other subsite 20 & main site 30) rejected with zero outbound HTTP.
+	callsBefore := testUpstream.calls.Load()
+	for _, foreignID := range []string{"20", "30"} {
+		c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/"+foreignID+"/upstream-billing-probe", map[string]any{}, subsite, 101)
+		c.Params = gin.Params{{Key: "id", Value: foreignID}}
+		h.ProbeSelfOperatedAccountUpstreamBilling(c)
+		require.NotEqual(t, http.StatusOK, w.Code)
+	}
+	require.Equal(t, callsBefore, testUpstream.calls.Load(), "cross-tenant balance probes must never dial upstream")
+
+	// 3. Batch probe rejects foreign IDs while probing owned ones.
+	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/upstream-billing-probe/batch", map[string]any{
+		"account_ids": []int64{12, 20, 30},
+	}, subsite, 101)
+	h.ProbeSelfOperatedAccountsUpstreamBillingBatch(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"account_id":20,"error":"account not found"`)
+	require.Contains(t, w.Body.String(), `"account_id":30,"error":"account not found"`)
+
+	// 4. SSRF-unsafe loopback target records invalid_base_url with zero outbound HTTP calls.
+	callsBefore = testUpstream.calls.Load()
+	c, w = makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/accounts/13/upstream-billing-probe", map[string]any{}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "13"}}
+	h.ProbeSelfOperatedAccountUpstreamBilling(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), `"last_error":"invalid_base_url"`)
+	require.Equal(t, callsBefore, testUpstream.calls.Load(), "SSRF loopback balance probe must not dial upstream")
+}
+
+func TestSubsiteHandlerM2_SelfOperatedGroupImageAndVideoPricing(t *testing.T) {
+	h, subsite, _, grpRepo, _, _, _ := newM2TestHandlerEnv(t)
+
+	// 1. Create self-operated group with image & domestic video pricing fields.
+	c, w := makeSubsiteGinCtx(http.MethodPost, "/subsite-admin/self-operated/groups", map[string]any{
+		"name":              "DomesticMediaGroup",
+		"platform":          service.PlatformOpenAI,
+		"rate_multiplier":   1.2,
+		"image_price_1k":    0.03,
+		"image_price_2k":    0.05,
+		"image_price_4k":    0.09,
+		"video_price_480p":  0.04,
+		"video_price_720p":  0.07,
+		"video_price_1080p": 0.12,
+		"video_model_prices": map[string]map[string]float64{
+			"kling-v2":                {"720p": 0.06, "1080p": 0.10},
+			"doubao-seedance-1-0-pro": {"720p": 0.07, "1080p": 0.13},
+		},
+	}, subsite, 101)
+	h.CreateSelfOperatedGroup(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	var created struct {
+		Data struct {
+			ID               int64                         `json:"id"`
+			ImagePrice1K     *float64                      `json:"image_price_1k"`
+			ImagePrice2K     *float64                      `json:"image_price_2k"`
+			ImagePrice4K     *float64                      `json:"image_price_4k"`
+			VideoPrice480P   *float64                      `json:"video_price_480p"`
+			VideoPrice720P   *float64                      `json:"video_price_720p"`
+			VideoPrice1080P  *float64                      `json:"video_price_1080p"`
+			VideoModelPrices map[string]map[string]float64 `json:"video_model_prices"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &created))
+	require.NotZero(t, created.Data.ID)
+	require.NotNil(t, created.Data.ImagePrice1K)
+	require.Equal(t, 0.03, *created.Data.ImagePrice1K)
+	require.Equal(t, 0.05, *created.Data.ImagePrice2K)
+	require.Equal(t, 0.09, *created.Data.ImagePrice4K)
+	require.Equal(t, 0.04, *created.Data.VideoPrice480P)
+	require.Equal(t, 0.07, *created.Data.VideoPrice720P)
+	require.Equal(t, 0.12, *created.Data.VideoPrice1080P)
+	require.Equal(t, 0.06, created.Data.VideoModelPrices["kling-v2"]["720p"])
+	require.Equal(t, 0.13, created.Data.VideoModelPrices["doubao-seedance-1-0-pro"]["1080p"])
+
+	// 2. Partial update omitting media prices leaves existing values intact; explicit null clears image_price_4k; 0 is preserved as free.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/groups/"+strconv.FormatInt(created.Data.ID, 10), map[string]any{
+		"image_price_1k": 0.0,
+		"image_price_4k": nil,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(created.Data.ID, 10)}}
+	h.UpdateSelfOperatedGroup(c)
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+
+	saved := grpRepo.groups[created.Data.ID]
+	require.NotNil(t, saved)
+	require.NotNil(t, saved.ImagePrice1K)
+	require.Equal(t, 0.0, *saved.ImagePrice1K, "explicit 0 must be preserved as free")
+	require.NotNil(t, saved.ImagePrice2K)
+	require.Equal(t, 0.05, *saved.ImagePrice2K, "omitted field must remain unchanged")
+	require.Nil(t, saved.ImagePrice4K, "explicit null must clear back to default")
+	require.Equal(t, 0.07, *saved.VideoPrice720P, "omitted video price must remain unchanged")
+
+	// 3. Reject negative video_model_prices value.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/groups/"+strconv.FormatInt(created.Data.ID, 10), map[string]any{
+		"video_model_prices": map[string]map[string]float64{
+			"kling-v2": {"720p": -0.5},
+		},
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: strconv.FormatInt(created.Data.ID, 10)}}
+	h.UpdateSelfOperatedGroup(c)
+	require.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+
+	// 4. Cross-tenant update on main-site group (ID 301) is rejected.
+	c, w = makeSubsiteGinCtx(http.MethodPut, "/subsite-admin/self-operated/groups/301", map[string]any{
+		"image_price_1k": 0.01,
+	}, subsite, 101)
+	c.Params = gin.Params{{Key: "id", Value: "301"}}
+	h.UpdateSelfOperatedGroup(c)
+	require.NotEqual(t, http.StatusOK, w.Code)
 }

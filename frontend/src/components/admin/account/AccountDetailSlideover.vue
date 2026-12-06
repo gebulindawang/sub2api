@@ -5,7 +5,7 @@
     :open="open && !!account"
     :title="account?.name ?? ''"
     :description="account ? `${account.platform} · ${account.type} · #${account.id}` : ''"
-    :ui="{ content: 'max-w-xl' }"
+    :ui="{ content: 'max-w-xl', header: 'pe-14 sm:pe-14', wrapper: 'min-w-0 flex-1' }"
     @update:open="onOpenChange"
   >
     <template #body>
@@ -90,6 +90,32 @@
                 </div>
                 <UpstreamBalanceCell :account="account" :now="now" align="start" @probe="emit('probe-upstream-billing', account)" />
               </section>
+              <USeparator />
+              <section class="space-y-1.5" data-testid="account-detail-model-auto-sync">
+                <h4 class="text-xs font-medium text-muted">{{ t('admin.accounts.modelAutoSync.statusTitle') }}</h4>
+                <div class="flex flex-wrap items-center gap-2 text-xs">
+                  <UBadge :color="modelAutoSyncInfo.enabled ? 'success' : 'neutral'" variant="subtle" size="sm">
+                    {{
+                      modelAutoSyncInfo.enabled
+                        ? modelAutoSyncInfo.intervalHours !== null
+                          ? t('admin.accounts.modelAutoSync.statusEnabled', { hours: modelAutoSyncInfo.intervalHours })
+                          : t('admin.accounts.modelAutoSync.statusEnabledDefault')
+                        : t('admin.accounts.modelAutoSync.statusDisabled')
+                    }}
+                  </UBadge>
+                  <span v-if="modelAutoSyncInfo.state?.last_success_at" class="text-muted">
+                    {{
+                      t('admin.accounts.modelAutoSync.lastSuccess', {
+                        time: formatDateTime(modelAutoSyncInfo.state.last_success_at),
+                        count: modelAutoSyncInfo.state.last_applied_models ?? 0
+                      })
+                    }}
+                  </span>
+                  <UBadge v-if="modelAutoSyncInfo.state?.last_error" color="error" variant="subtle" size="sm" :title="modelAutoSyncInfo.state.last_error">
+                    {{ t('admin.accounts.modelAutoSync.lastErrorBadge', { count: modelAutoSyncInfo.state.consecutive_failures ?? 1 }) }}
+                  </UBadge>
+                </div>
+              </section>
             </template>
           </div>
         </template>
@@ -102,7 +128,25 @@
                 <UBadge :color="account.schedulable ? 'success' : 'neutral'" variant="subtle">
                   {{ account.schedulable ? t('admin.accounts.schedulableEnabled') : t('admin.accounts.schedulableDisabled') }}
                 </UBadge>
-                <SchedulableTimerControl v-if="showTimer" :account-id="account.id" :refresh-key="timerRefreshKey" @executed="emit('timer-executed')" />
+                <UBadge
+                  v-if="rateGuardPause"
+                  color="error"
+                  variant="subtle"
+                  icon="i-lucide-shield-alert"
+                  data-testid="account-detail-rate-guard-pause"
+                  :title="rateGuardPauseHint"
+                >
+                  {{ t('admin.accounts.schedulableRateGuardPause') }}
+                </UBadge>
+                <SchedulableTimerControl
+                  v-if="showTimer"
+                  :account-id="account.id"
+                  :refresh-key="timerRefreshKey"
+                  :batch-mode="timerSummary !== undefined"
+                  :summary="timerSummary ?? null"
+                  @executed="emit('timer-executed')"
+                  @summary-updated="emit('timer-summary-updated', account.id, $event)"
+                />
               </div>
             </section>
             <USeparator />
@@ -138,17 +182,19 @@ import UpstreamBalanceCell from '@/components/account/UpstreamBalanceCell.vue'
 import UpstreamKindBadge from '@/components/account/UpstreamKindBadge.vue'
 import { upstreamKindOf } from '@/components/account/upstreamBalance'
 import SchedulableTimerControl from '@/components/account/SchedulableTimerControl.vue'
+import type { TimerSummary } from '@/api/admin/schedulableTimers'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import { formatDateTime, formatRelativeTime } from '@/utils/format'
 import { formatMultiplier } from '@/utils/formatters'
 
-withDefaults(defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
   account: Account | null
   groups?: AdminGroup[]
   todayStats?: WindowStats | null
   showTimer?: boolean
   timerRefreshKey?: number
+  timerSummary?: TimerSummary | null
   usageRefreshKey?: number
   globalProbeEnabled?: boolean
   now?: number
@@ -162,6 +208,37 @@ withDefaults(defineProps<{
   now: () => Date.now()
 })
 
+const rateGuardPause = computed(() => {
+  if (!props.account || props.account.schedulable) return null
+  const raw = props.account.extra?.upstream_rate_guard_pause
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null
+})
+
+const rateGuardPauseHint = computed(() => {
+  const pause = rateGuardPause.value
+  if (!pause) return ''
+  const rate = formatMultiplier(pause.upstream_rate ?? 0)
+  const threshold = formatMultiplier(pause.threshold ?? 0)
+  if (pause.reason === 'exceeded_selling_price') {
+    return t('admin.accounts.schedulableRateGuardPauseHintSelling', {
+      rate,
+      threshold,
+      group: pause.group_name || `#${pause.group_id ?? ''}`
+    })
+  }
+  return t('admin.accounts.schedulableRateGuardPauseHintCustom', { rate, threshold })
+})
+
+const modelAutoSyncInfo = computed(() => {
+  const cfg = props.account?.extra?.model_whitelist_auto_sync
+  const state = props.account?.extra?.model_whitelist_auto_sync_state ?? null
+  return {
+    enabled: cfg ? cfg.enabled !== false : true,
+    intervalHours: typeof cfg?.interval_hours === 'number' && cfg.interval_hours > 0 ? cfg.interval_hours : null,
+    state
+  }
+})
+
 const emit = defineEmits<{
   close: []
   edit: [account: Account]
@@ -169,6 +246,7 @@ const emit = defineEmits<{
   stats: [account: Account]
   schedule: [account: Account]
   'timer-executed': []
+  'timer-summary-updated': [accountId: number, summary: TimerSummary]
   'show-temp-unsched': [account: Account]
   'account-updated': [account: Account]
   'probe-upstream-billing': [account: Account]

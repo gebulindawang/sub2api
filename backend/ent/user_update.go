@@ -508,6 +508,20 @@ func (_u *UserUpdate) ClearSubsiteID() *UserUpdate {
 	return _u
 }
 
+// SetBalanceDisabled sets the "balance_disabled" field.
+func (_u *UserUpdate) SetBalanceDisabled(v bool) *UserUpdate {
+	_u.mutation.SetBalanceDisabled(v)
+	return _u
+}
+
+// SetNillableBalanceDisabled sets the "balance_disabled" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableBalanceDisabled(v *bool) *UserUpdate {
+	if v != nil {
+		_u.SetBalanceDisabled(*v)
+	}
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *UserUpdate) AddAPIKeyIDs(ids ...int64) *UserUpdate {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -1200,6 +1214,9 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SubsiteIDCleared() {
 		_spec.ClearField(user.FieldSubsiteID, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.BalanceDisabled(); ok {
+		_spec.SetField(user.FieldBalanceDisabled, field.TypeBool, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -2286,6 +2303,20 @@ func (_u *UserUpdateOne) ClearSubsiteID() *UserUpdateOne {
 	return _u
 }
 
+// SetBalanceDisabled sets the "balance_disabled" field.
+func (_u *UserUpdateOne) SetBalanceDisabled(v bool) *UserUpdateOne {
+	_u.mutation.SetBalanceDisabled(v)
+	return _u
+}
+
+// SetNillableBalanceDisabled sets the "balance_disabled" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableBalanceDisabled(v *bool) *UserUpdateOne {
+	if v != nil {
+		_u.SetBalanceDisabled(*v)
+	}
+	return _u
+}
+
 // AddAPIKeyIDs adds the "api_keys" edge to the APIKey entity by IDs.
 func (_u *UserUpdateOne) AddAPIKeyIDs(ids ...int64) *UserUpdateOne {
 	_u.mutation.AddAPIKeyIDs(ids...)
@@ -3008,6 +3039,9 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	}
 	if _u.mutation.SubsiteIDCleared() {
 		_spec.ClearField(user.FieldSubsiteID, field.TypeInt64)
+	}
+	if value, ok := _u.mutation.BalanceDisabled(); ok {
+		_spec.SetField(user.FieldBalanceDisabled, field.TypeBool, value)
 	}
 	if _u.mutation.APIKeysCleared() {
 		edge := &sqlgraph.EdgeSpec{

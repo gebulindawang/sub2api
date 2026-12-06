@@ -94,6 +94,7 @@ export interface User {
   concurrency: number // Allowed concurrent requests
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
+  balance_disabled?: boolean // True when balance spending is independently frozen
   allowed_groups: number[] | null // Allowed group IDs (null = all non-exclusive groups)
   balance_notify_enabled: boolean
   balance_notify_threshold: number | null
@@ -346,6 +347,7 @@ export interface PublicSettings {
   oauth_custom_providers?: string[]
   subsite_footer_text?: string
   subsite_contact_url?: string
+  subsite_enabled?: boolean
   subsite_self_apply_enabled?: boolean
   teams_enabled?: boolean
 }
@@ -1548,6 +1550,68 @@ export interface OllamaCloudUsageSettings {
   debounce_minutes: number
 }
 
+export type UpstreamRateGuardMode = 'selling_price' | 'custom' | 'both'
+
+export interface UpstreamRateGuardConfig {
+  enabled: boolean
+  mode: UpstreamRateGuardMode
+  max_rate_multiplier?: number | null
+  auto_resume?: boolean
+}
+
+export interface UpstreamRateGuardPause {
+  at?: string
+  reason: 'exceeded_selling_price' | 'exceeded_custom_threshold' | string
+  upstream_rate: number
+  rate_source?: 'upstream_probe' | 'account_rate_multiplier' | string
+  threshold: number
+  group_id?: number | null
+  group_name?: string
+}
+
+export interface ModelWhitelistAutoSyncSettings {
+  enabled: boolean
+  default_interval_hours: number
+}
+
+export interface ModelWhitelistAutoSyncConfig {
+  enabled: boolean
+  interval_hours: number
+  mode: 'whitelist'
+}
+
+export interface ModelWhitelistAutoSyncState {
+  last_run_at?: string
+  last_success_at?: string
+  next_run_at?: string
+  last_error?: string
+  last_error_at?: string
+  last_skipped_reason?: string
+  consecutive_failures?: number
+  last_applied_models?: number
+}
+
+export interface ModelWhitelistAutoSyncStatusResponse {
+  account_id: number
+  supported: boolean
+  reason?: string
+  config: ModelWhitelistAutoSyncConfig
+  has_config: boolean
+  state?: ModelWhitelistAutoSyncState | null
+  runner_available: boolean
+  global_settings?: ModelWhitelistAutoSyncSettings | null
+}
+
+export interface ModelWhitelistAutoSyncRunResult {
+  account_id: number
+  applied: boolean
+  skipped_reason?: string
+  models?: string[]
+  model_count: number
+  error?: string
+  state?: ModelWhitelistAutoSyncState | null
+}
+
 export interface Account {
   id: number
   name: string
@@ -1576,6 +1640,11 @@ export interface Account {
     upstream_billing_probe_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    upstream_rate_guard?: UpstreamRateGuardConfig
+    upstream_rate_guard_pause?: UpstreamRateGuardPause
+    model_whitelist_auto_sync?: ModelWhitelistAutoSyncConfig
+    model_whitelist_auto_sync_state?: ModelWhitelistAutoSyncState
+    schedulable_manual_off?: { at?: string; by?: number | null; source?: string }
     codex_reset_credit_snapshot?: {
       available_count?: number
       credits?: { expires_at?: string }[]
@@ -2211,6 +2280,9 @@ export interface AdminUsageLog extends UsageLog {
   // 最小账号信息（仅管理员接口返回）
   account?: UsageLogAccountSummary
   account_summary?: UsageLogAccountSummary
+
+  // 分站后台：分站自身成本（自营=自有上游成本，分销=批发价）；仅分站用量接口返回
+  owner_cost?: number | null
 }
 
 export interface UsageCleanupFilters {

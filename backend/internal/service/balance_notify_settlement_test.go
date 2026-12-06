@@ -110,7 +110,7 @@ func newSettlementNotifyFixture(t *testing.T, userIDs ...int64) *settlementNotif
 	for _, id := range userIDs {
 		// No e-mail address on purpose: the alert then has no e-mail recipient, so
 		// the test never touches SMTP and a delivered alert is exactly one push.
-		f.users.users[id] = &User{ID: id, Username: "u", BalanceNotifyEnabled: true}
+		f.users.users[id] = &User{ID: id, Username: "u", Status: StatusActive, BalanceNotifyEnabled: true}
 	}
 	svc.SetPushNotifier(f.push)
 	svc.SetUserReader(f.users)
@@ -176,26 +176,31 @@ func TestSettlementLowBalance_CrossingBoundaries(t *testing.T) {
 	tests := []struct {
 		name          string
 		before, after float64
-		wantAlert     bool
+		wantPush      bool
+		wantUserLoad  bool
 	}{
-		{"above to below", 12, 9.5, true},
-		{"exactly at the threshold before, below after", 10, 9.5, true},
-		{"still exactly at the threshold after", 11, 10, false},
-		{"stays well above", 100, 95, false},
-		{"already below before the flush", 9, 7, false},
-		{"crosses by a small step", 10.0625, 9.9375, true},
-		{"jumps from far above to negative", 50, -2, true},
-		{"already negative", -1, -3, false},
+		{"above to below", 12, 9.5, true, true},
+		{"exactly at the threshold before, below after", 10, 9.5, true, true},
+		{"lands exactly at the threshold after", 11, 10, true, true},
+		{"stays well above", 100, 95, false, false},
+		{"already below before the flush", 9, 7, false, true},
+		{"crosses by a small step", 10.0625, 9.9375, true, true},
+		{"jumps from far above to negative", 50, -2, true, true},
+		{"already negative", -1, -3, false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newSettlementNotifyFixture(t, 1)
 			f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, tt.before, tt.after)})
-			if tt.wantAlert {
+			if tt.wantPush {
 				f.pushed(t, 1, 1)
 			} else {
 				f.neverPushed(t, 1)
-				require.Zero(t, f.users.loadCalls(), "no crossing, no user read")
+			}
+			if tt.wantUserLoad {
+				require.Equal(t, 1, f.users.loadCalls())
+			} else {
+				require.Zero(t, f.users.loadCalls(), "above threshold must not read user")
 			}
 		})
 	}
@@ -237,7 +242,7 @@ func TestSettlementLowBalance_PreferencesDecideTheThreshold(t *testing.T) {
 		settings.data[SettingKeyBalanceLowNotifyEnabled] = "false"
 		push := &settlementPushSpy{}
 		svc.SetPushNotifier(push)
-		svc.SetUserReader(&settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, BalanceNotifyEnabled: true}}})
+		svc.SetUserReader(&settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, Status: StatusActive, BalanceNotifyEnabled: true}}})
 		svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, 11, 9)})
 		require.Never(t, func() bool { return len(push.snapshot()) > 0 }, 150*time.Millisecond, 10*time.Millisecond)
 	})
@@ -247,7 +252,7 @@ func TestSettlementLowBalance_PreferencesDecideTheThreshold(t *testing.T) {
 		settings.data[SettingKeyBalanceLowNotifyThreshold] = "0"
 		push := &settlementPushSpy{}
 		svc.SetPushNotifier(push)
-		svc.SetUserReader(&settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, BalanceNotifyEnabled: true}}})
+		svc.SetUserReader(&settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, Status: StatusActive, BalanceNotifyEnabled: true}}})
 		svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, 1, -1)})
 		require.Never(t, func() bool { return len(push.snapshot()) > 0 }, 150*time.Millisecond, 10*time.Millisecond)
 	})
@@ -259,9 +264,8 @@ func TestSettlementLowBalance_CooldownStopsRepeatAlertsPerUser(t *testing.T) {
 	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, 11, 9)})
 	f.pushed(t, 1, 1)
 
-	// The balance comes back above the threshold (a small top-up) and is spent
-	// again 5 minutes later: a genuine new crossing, but inside the cooldown.
-	f.advance(5 * time.Minute)
+	// Another crossing 30s later is inside the 1-minute cooldown: suppressed.
+	f.advance(30 * time.Second)
 	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, 10.5, 9.5)})
 	f.neverPushedMore(t, 1, 1)
 
@@ -269,8 +273,8 @@ func TestSettlementLowBalance_CooldownStopsRepeatAlertsPerUser(t *testing.T) {
 	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(2, 11, 9)})
 	f.pushed(t, 2, 1)
 
-	// Past the cooldown the next crossing alerts again.
-	f.advance(settlementLowBalanceCooldown)
+	// Past the 1-minute cooldown the next deduction alerts again.
+	f.advance(balanceLowRepeatEmailInterval)
 	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(1, 10.5, 9.5)})
 	f.pushed(t, 1, 2)
 }
@@ -347,19 +351,27 @@ func TestSettlementLowBalance_UserWhoJustDisabledAlertsIsNotAlerted(t *testing.T
 	f.pushed(t, 1, 1)
 }
 
-func TestSettlementLowBalance_OnlyCrossingUsersInABatchAreAlerted(t *testing.T) {
+func TestSettlementLowBalance_OnlyThresholdEligibleUsersInABatchAreAlerted(t *testing.T) {
 	f := newSettlementNotifyFixture(t, 1, 2, 3, 4)
 	f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{
-		settled(1, 11, 9),    // crosses
-		settled(2, 100, 90),  // far above
-		settled(3, 9, 8),     // already below
-		settled(4, 10.5, 10), // lands exactly on the threshold: not below it
+		settled(1, 11, 9),    // crosses below threshold
+		settled(2, 100, 90),  // far above threshold: never read or alerted
+		settled(3, 9, 8),     // already below (non-Bark): checked for email, no Bark push
+		settled(4, 10.5, 10), // lands exactly at the threshold: alerted
 	})
 	f.pushed(t, 1, 1)
 	f.neverPushed(t, 2)
 	f.neverPushed(t, 3)
-	f.neverPushed(t, 4)
-	require.Equal(t, 1, f.users.loadCalls(), "only the crossing user is read")
+	f.pushed(t, 4, 1)
+	var foundUser4 bool
+	for _, call := range f.push.snapshot() {
+		if call.userID == 4 {
+			require.Contains(t, call.body, "当前余额 10.00，已达到提醒阈值 10.00")
+			foundUser4 = true
+		}
+	}
+	require.True(t, foundUser4, "expected push for user 4")
+	require.Equal(t, 3, f.users.loadCalls(), "only at-or-below-threshold users are read; above-threshold user 2 is skipped")
 }
 
 func TestSettlementLowBalance_IgnoresEmptyBatchesAndUnchangedBalances(t *testing.T) {
@@ -442,7 +454,7 @@ func TestSettlementLowBalance_LoadsGlobalConfigOncePerBatch(t *testing.T) {
 	users := &settlementUserReaderStub{users: map[int64]*User{}}
 	batch := make([]UsageBalanceSettlementResult, 0, 50)
 	for id := int64(1); id <= 50; id++ {
-		users.users[id] = &User{ID: id, Username: "u", BalanceNotifyEnabled: true}
+		users.users[id] = &User{ID: id, Username: "u", Status: StatusActive, BalanceNotifyEnabled: true}
 		if id == 25 {
 			batch = append(batch, settled(id, 11, 9))
 		} else {
@@ -482,7 +494,7 @@ func TestSettlementLowBalance_CancelStopsSlowSettingsAndUserLookupsPromptly(t *t
 			blockGetMultiple: make(chan struct{}),
 			onGetMultiple:    func() { close(entered) },
 		}
-		users := &settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, BalanceNotifyEnabled: true}}}
+		users := &settlementUserReaderStub{users: map[int64]*User{1: {ID: 1, Status: StatusActive, BalanceNotifyEnabled: true}}}
 		svc := NewBalanceNotifyService(NewEmailService(settings, nil), settings, nil)
 		svc.SetUserReader(users)
 
@@ -533,7 +545,8 @@ func TestSettlementLowBalance_CancelStopsSlowSettingsAndUserLookupsPromptly(t *t
 			t.Fatal("ObserveBalanceSettlements did not exit promptly after ctx cancel during user load")
 		}
 		require.Less(t, time.Since(start), 500*time.Millisecond)
-		require.Equal(t, int64(1), reader.calls.Load(), "must not retry or proceed to subsequent users after cancellation")
+		require.LessOrEqual(t, reader.calls.Load(), int64(settlementLowBalanceObserveConcurrency), "at most bounded concurrent workers may start before cancellation")
+		require.Less(t, reader.calls.Load(), int64(len(batch)), "must skip remaining users after cancellation")
 	})
 }
 
@@ -562,6 +575,7 @@ func TestBalanceNotifyService_SetPushNotifierConcurrentWithAlerts(t *testing.T) 
 			f.svc.CheckBalanceAfterDeduction(context.Background(), &User{
 				ID:                   1,
 				Username:             "u1",
+				Status:               StatusActive,
 				BalanceNotifyEnabled: true,
 			}, 11, 2)
 		}
@@ -570,7 +584,7 @@ func TestBalanceNotifyService_SetPushNotifierConcurrentWithAlerts(t *testing.T) 
 		defer wg.Done()
 		<-start
 		for i := 0; i < 100; i++ {
-			f.advance(settlementLowBalanceCooldown + time.Second)
+			f.advance(balanceLowRepeatEmailInterval + time.Second)
 			f.svc.ObserveBalanceSettlements(context.Background(), []UsageBalanceSettlementResult{settled(2, 11, 9)})
 		}
 	}()
@@ -585,6 +599,7 @@ func TestBalanceNotifyService_SetPushNotifierConcurrentWithAlerts(t *testing.T) 
 	f.svc.CheckBalanceAfterDeduction(context.Background(), &User{
 		ID:                   1,
 		Username:             "u1",
+		Status:               StatusActive,
 		BalanceNotifyEnabled: true,
 	}, 11, 2)
 	require.Eventually(t, func() bool { return pushA.forUser(1) > before }, 2*time.Second, 5*time.Millisecond)

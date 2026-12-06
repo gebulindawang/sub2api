@@ -134,6 +134,11 @@ export const FeatureFlags = {
     mode: 'opt-in',
     label: 'Affiliate',
   }),
+  subsite: defineFlag({
+    key: 'subsite_enabled',
+    mode: 'opt-out',
+    label: 'Subsite',
+  }),
   subsiteSelfApply: defineFlag({
     key: 'subsite_self_apply_enabled',
     mode: 'opt-out',
@@ -143,6 +148,11 @@ export const FeatureFlags = {
     key: 'teams_enabled',
     mode: 'opt-out',
     label: 'Teams',
+  }),
+  invoice: defineFlag({
+    key: 'invoice_enabled',
+    mode: 'opt-in',
+    label: 'Invoice',
   }),
 } as const
 

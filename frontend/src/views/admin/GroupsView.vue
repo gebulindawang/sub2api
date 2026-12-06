@@ -164,19 +164,19 @@
           @update:selected-keys="handleSelectionChange"
         >
           <template #cell-name="{ value }">
-            <span class="font-medium text-highlighted">{{
+            <span class="block max-w-[220px] truncate font-medium text-highlighted" :title="value">{{
               value
             }}</span>
           </template>
 
           <template #cell-id="{ value }">
-            <span class="font-mono text-xs tabular-nums text-muted"
+            <span class="whitespace-nowrap font-mono text-xs tabular-nums text-muted"
               >#{{ value }}</span
             >
           </template>
 
           <template #cell-platform="{ value }">
-            <UBadge color="neutral" variant="subtle" class="gap-1.5">
+            <UBadge color="neutral" variant="subtle" class="h-[22px] gap-1.5 whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium leading-4 ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.08]">
               <PlatformIcon :platform="value" size="xs" />
               {{ t("admin.groups.platforms." + value) }}
             </UBadge>
@@ -187,6 +187,7 @@
               <UBadge
                 :color="row.subscription_type === 'subscription' ? 'primary' : 'neutral'"
                 variant="subtle"
+                class="h-[22px] whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium leading-4"
               >
                 {{
                   row.subscription_type === "subscription"
@@ -244,9 +245,9 @@
                 <span v-else class="text-dimmed">{{
                   t("admin.groups.subscription.noLimit")
                 }}</span>
-                <div class="text-dimmed">
+                <div class="whitespace-nowrap text-dimmed">
                   {{ t("admin.groups.usageTotal") }}
-                  <span class="ml-1 font-medium tabular-nums text-default">{{
+                  <span class="ml-1 font-mono font-medium tabular-nums text-default">{{
                     formatGroupUsageCost(row.id, "total_cost")
                   }}</span>
                   <UBadge
@@ -262,13 +263,13 @@
           </template>
 
           <template #cell-rate_multiplier="{ value }">
-            <span class="text-sm text-default"
+            <span class="whitespace-nowrap font-mono text-xs font-medium tabular-nums text-highlighted"
               >{{ value }}x</span
             >
           </template>
 
           <template #cell-is_exclusive="{ value }">
-            <UBadge :color="value ? 'primary' : 'neutral'" variant="subtle">
+            <UBadge :color="value ? 'primary' : 'neutral'" variant="subtle" class="h-[22px] whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium leading-4">
               {{
                 value ? t("admin.groups.exclusive") : t("admin.groups.public")
               }}
@@ -276,20 +277,20 @@
           </template>
 
           <template #cell-account_count="{ row }">
-            <div class="space-y-0.5 text-xs text-muted">
-              <div>
+            <div class="space-y-0.5 text-xs tabular-nums text-muted">
+              <div class="whitespace-nowrap">
                 {{ t("admin.groups.accountsAvailable") }}
-                <span class="font-medium text-success">{{ row.active_account_count || 0 }}</span>
+                <span class="font-mono font-medium text-success">{{ row.active_account_count || 0 }}</span>
                 <span class="text-dimmed">{{ t("admin.groups.accountsUnit") }}</span>
               </div>
-              <div v-if="row.rate_limited_account_count">
+              <div v-if="row.rate_limited_account_count" class="whitespace-nowrap">
                 {{ t("admin.groups.accountsRateLimited") }}
-                <span class="font-medium text-warning">{{ row.rate_limited_account_count }}</span>
+                <span class="font-mono font-medium text-warning">{{ row.rate_limited_account_count }}</span>
                 <span class="text-dimmed">{{ t("admin.groups.accountsUnit") }}</span>
               </div>
-              <div>
+              <div class="whitespace-nowrap">
                 {{ t("admin.groups.accountsTotal") }}
-                <span class="font-medium text-highlighted">{{ row.account_count || 0 }}</span>
+                <span class="font-mono font-medium text-highlighted">{{ row.account_count || 0 }}</span>
                 <span class="text-dimmed">{{ t("admin.groups.accountsUnit") }}</span>
               </div>
             </div>
@@ -315,20 +316,25 @@
           </template>
 
           <template #cell-usage="{ row }">
-            <div v-if="usageMap?.has(row.id)" class="space-y-0.5 text-xs">
-              <div class="text-muted">
-                <span class="text-dimmed">{{ t("admin.groups.usageToday") }}</span>
-                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "today_cost") }}</span>
-              </div>
-              <div class="text-muted">
-                <span class="text-dimmed">{{ t("admin.groups.usageYesterday") }}</span>
-                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "yesterday_cost") }}</span>
-              </div>
-              <div class="text-muted">
-                <span class="text-dimmed">{{ t("admin.groups.usageTotal") }}</span>
-                <span class="ml-1 font-medium text-default">{{ formatGroupUsageCost(row.id, "total_cost") }}</span>
-              </div>
-              <UBadge v-if="usageSummaryFailed" color="warning" variant="subtle" size="sm">
+            <div v-if="usageMap?.has(row.id)" class="space-y-1">
+              <dl class="grid min-w-[116px] grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-2.5 gap-y-0.5 text-xs tabular-nums">
+                <dt class="whitespace-nowrap text-[11px] leading-4 text-dimmed">{{ t("admin.groups.usageToday") }}</dt>
+                <dd
+                  class="whitespace-nowrap text-right font-mono text-[11px] leading-4"
+                  :class="(usageMap?.get(row.id)?.today_cost ?? 0) > 0 ? 'font-semibold text-highlighted' : 'text-dimmed'"
+                >{{ formatGroupUsageCost(row.id, "today_cost") }}</dd>
+                <dt class="whitespace-nowrap text-[11px] leading-4 text-dimmed">{{ t("admin.groups.usageYesterday") }}</dt>
+                <dd
+                  class="whitespace-nowrap text-right font-mono text-[11px] leading-4"
+                  :class="(usageMap?.get(row.id)?.yesterday_cost ?? 0) > 0 ? 'font-medium text-default' : 'text-dimmed'"
+                >{{ formatGroupUsageCost(row.id, "yesterday_cost") }}</dd>
+                <dt class="whitespace-nowrap text-[11px] leading-4 text-dimmed">{{ t("admin.groups.usageTotal") }}</dt>
+                <dd
+                  class="whitespace-nowrap text-right font-mono text-[11px] leading-4"
+                  :class="(usageMap?.get(row.id)?.total_cost ?? 0) > 0 ? 'font-medium text-default' : 'text-dimmed'"
+                >{{ formatGroupUsageCost(row.id, "total_cost") }}</dd>
+              </dl>
+              <UBadge v-if="usageSummaryFailed" color="warning" variant="subtle" size="sm" class="h-[22px] whitespace-nowrap rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4">
                 {{ t("admin.groups.usageStale") }}
               </UBadge>
             </div>
@@ -336,13 +342,22 @@
           </template>
 
           <template #cell-status="{ value }">
-            <UBadge :color="value === 'active' ? 'success' : 'error'" variant="subtle">
+            <UBadge
+              :color="value === 'active' ? 'success' : 'error'"
+              variant="subtle"
+              class="h-[22px] whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] font-medium leading-4 ring-1 ring-inset ring-black/[0.06] dark:ring-white/[0.08]"
+            >
+              <span
+                class="size-1.5 shrink-0 rounded-full"
+                :class="value === 'active' ? 'bg-emerald-500' : 'bg-rose-500'"
+                aria-hidden="true"
+              />
               {{ t("admin.accounts.status." + value) }}
             </UBadge>
           </template>
 
           <template #cell-actions="{ row }">
-            <div class="flex items-center gap-0.5">
+            <div class="flex items-center justify-end gap-0.5 whitespace-nowrap">
               <AdminRowAction
                 :label="t('common.edit')"
                 icon="edit"
@@ -3820,11 +3835,15 @@ import PricingEntryCard from "@/components/admin/channel/PricingEntryCard.vue";
 import type { PricingFormEntry } from "@/components/admin/channel/types";
 import {
   apiIntervalsToForm,
+  apiVideoPricingToForm,
   createDefaultTimePricingForm,
+  createDefaultVideoPricingForm,
   formIntervalsToAPI,
+  formVideoPricingToAPI,
   mTokToPerToken,
   perTokenToMTok,
   toNullableNumber,
+  validateVideoPricing,
 } from "@/components/admin/channel/types";
 import type { ChannelModelPricing } from "@/api/admin/channels";
 import { VueDraggable } from "vue-draggable-plus";
@@ -3907,6 +3926,8 @@ const supportsLivePlatform = (platform: string): boolean =>
 const emptyGroupPricing = (): PricingFormEntry => ({
   models: [],
   billing_mode: "token",
+  pricing_currency: "USD",
+  cny_exchange_rate: null,
   input_price: null,
   output_price: null,
   cache_write_price: null,
@@ -3918,6 +3939,7 @@ const emptyGroupPricing = (): PricingFormEntry => ({
   per_request_price: null,
   intervals: [],
   time_pricing: createDefaultTimePricingForm(),
+  video_pricing: createDefaultVideoPricingForm(),
 });
 
 const addGroupPricing = (entries: PricingFormEntry[]) =>
@@ -3929,6 +3951,8 @@ const groupPricingFromAPI = (
   (pricing || []).map((entry) => ({
     models: entry.models || [],
     billing_mode: entry.billing_mode || "token",
+    pricing_currency: entry.pricing_currency === "CNY" ? "CNY" : "USD",
+    cny_exchange_rate: entry.cny_exchange_rate ?? null,
     input_price: perTokenToMTok(entry.input_price),
     output_price: perTokenToMTok(entry.output_price),
     cache_write_price: perTokenToMTok(entry.cache_write_price),
@@ -3940,6 +3964,7 @@ const groupPricingFromAPI = (
     per_request_price: entry.per_request_price,
     intervals: apiIntervalsToForm(entry.intervals || []),
     time_pricing: createDefaultTimePricingForm(),
+    video_pricing: apiVideoPricingToForm(entry.video_pricing),
   }));
 
 const groupPricingToAPI = (
@@ -3952,6 +3977,11 @@ const groupPricingToAPI = (
       platform,
       models: entry.models,
       billing_mode: entry.billing_mode,
+      pricing_currency: entry.pricing_currency === "CNY" ? "CNY" : "USD",
+      cny_exchange_rate:
+        entry.pricing_currency === "CNY"
+          ? toNullableNumber(entry.cny_exchange_rate)
+          : null,
       input_price: mTokToPerToken(entry.input_price),
       output_price: mTokToPerToken(entry.output_price),
       cache_write_price: mTokToPerToken(entry.cache_write_price),
@@ -3966,7 +3996,67 @@ const groupPricingToAPI = (
           ? []
           : formIntervalsToAPI(entry.intervals || []),
       time_pricing: null,
+      video_pricing: formVideoPricingToAPI(
+        entry.billing_mode,
+        entry.video_pricing,
+      ),
     }));
+
+const validateGroupModelPricing = (entries: PricingFormEntry[]): boolean => {
+  for (const entry of entries) {
+    if (entry.models.length === 0) continue;
+    const modelLabel =
+      entry.models.join(", ") || t("admin.channels.form.unnamed");
+    if (
+      entry.pricing_currency === "CNY" &&
+      entry.cny_exchange_rate != null &&
+      entry.cny_exchange_rate !== ""
+    ) {
+      const rate = Number(entry.cny_exchange_rate);
+      if (!Number.isFinite(rate) || rate <= 0 || rate > 1000) {
+        appStore.showError(
+          `${modelLabel}: ${t("admin.channels.form.invalidCnyExchangeRate")}`,
+        );
+        return false;
+      }
+    }
+    const hasCatchAllVideoTier =
+      entry.billing_mode === "video" &&
+      (entry.video_pricing?.duration_tiers?.some(
+        (tier) =>
+          tier.resolution.trim() === "" &&
+          (tier.duration_seconds == null ||
+            tier.duration_seconds === "" ||
+            Number(tier.duration_seconds) === 0) &&
+          tier.with_audio === "any" &&
+          tier.price != null &&
+          tier.price !== "",
+      ) ?? false);
+    if (
+      (entry.billing_mode === "per_request" ||
+        entry.billing_mode === "image" ||
+        entry.billing_mode === "video") &&
+      (entry.per_request_price == null || entry.per_request_price === "") &&
+      (!entry.intervals || entry.intervals.length === 0) &&
+      !hasCatchAllVideoTier
+    ) {
+      appStore.showError(
+        `${modelLabel}: ${t("admin.channels.form.perRequestPriceRequired")}`,
+      );
+      return false;
+    }
+    const videoErr = validateVideoPricing(
+      entry.billing_mode,
+      entry.video_pricing,
+      t,
+    );
+    if (videoErr) {
+      appStore.showError(`${modelLabel}: ${videoErr}`);
+      return false;
+    }
+  }
+  return true;
+};
 
 const { t } = useI18n();
 const appStore = useAppStore();
@@ -5807,7 +5897,8 @@ const handleCreateGroup = async () => {
   if (
     !validateProfitControlForm(createForm) ||
     !validateDeepseekToolPrices(createForm) ||
-    !validateOpenAITierMultipliers("create", createForm)
+    !validateOpenAITierMultipliers("create", createForm) ||
+    !validateGroupModelPricing(createForm.model_pricing)
   ) {
     return;
   }
@@ -6232,7 +6323,8 @@ const handleUpdateGroup = async () => {
   if (
     !validateProfitControlForm(editForm) ||
     !validateDeepseekToolPrices(editForm) ||
-    !validateOpenAITierMultipliers("edit", editForm)
+    !validateOpenAITierMultipliers("edit", editForm) ||
+    !validateGroupModelPricing(editForm.model_pricing)
   ) {
     return;
   }

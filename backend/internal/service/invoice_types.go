@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/shopspring/decimal"
 )
 
@@ -94,54 +95,69 @@ type InvoiceRequestOrder struct {
 	CreatedAt           time.Time `json:"created_at"`
 }
 
+// InvoiceRequestRedeemItem records one positive balance redeem record merged into an invoice request.
+type InvoiceRequestRedeemItem struct {
+	ID                 int64     `json:"id"`
+	InvoiceRequestID   int64     `json:"invoice_request_id"`
+	RedeemCodeID       int64     `json:"redeem_code_id"`
+	UserID             int64     `json:"user_id"`
+	CodeDisplay        string    `json:"code_display"`
+	RedeemType         string    `json:"redeem_type"`
+	ItemPayAmountCNY   float64   `json:"item_pay_amount_cny"`
+	ItemCreditedAmount float64   `json:"item_credited_amount"`
+	Active             bool      `json:"active"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
 // InvoiceRequest represents a user's merged invoice application and its review/upstream lifecycle.
 type InvoiceRequest struct {
-	ID                  int64                 `json:"id"`
-	InvoiceNo           string                `json:"invoice_no"`
-	UserID              int64                 `json:"user_id"`
-	UserEmail           string                `json:"user_email"`
-	IdempotencyKey      string                `json:"idempotency_key,omitempty"`
-	Status              string                `json:"status"`
-	UpstreamInvoiceID   string                `json:"upstream_invoice_id,omitempty"`
-	UpstreamStatus      string                `json:"upstream_status,omitempty"`
-	RedFlushStatus      string                `json:"red_flush_status"`
-	Downloadable        bool                  `json:"downloadable"`
-	UpstreamRefunded    bool                  `json:"upstream_refunded"`
-	OrderCount          int                   `json:"order_count"`
-	InvoiceAmountCNY    float64               `json:"invoice_amount_cny"`
-	CreditedAmountTotal float64               `json:"credited_amount_total"`
-	UpstreamFeeRate     float64               `json:"upstream_fee_rate"`
-	SurchargeFeeRate    float64               `json:"surcharge_fee_rate"`
-	UserFeeRate         float64               `json:"user_fee_rate"`
-	CNYToBalanceRate    float64               `json:"cny_to_balance_rate"`
-	FeeAmountCNY        float64               `json:"fee_amount_cny"`
-	FeeBalanceAmount    float64               `json:"fee_balance_amount"`
-	UpstreamChargeCNY   float64               `json:"upstream_charge_cny"`
-	FeeDeducted         bool                  `json:"fee_deducted"`
-	FeeRefunded         bool                  `json:"fee_refunded"`
-	FeeRefundedAt       *time.Time            `json:"fee_refunded_at,omitempty"`
-	FeeRefundReason     string                `json:"fee_refund_reason,omitempty"`
-	BuyerName           string                `json:"buyer_name"`
-	BuyerTaxID          string                `json:"buyer_tax_id,omitempty"`
-	Category            string                `json:"category"`
-	Seller              string                `json:"seller"`
-	TaxRate             string                `json:"tax_rate"`
-	ItemName            string                `json:"item_name"`
-	Specification       string                `json:"specification,omitempty"`
-	Unit                string                `json:"unit,omitempty"`
-	Remark              string                `json:"remark,omitempty"`
-	ReviewedBy          *int64                `json:"reviewed_by,omitempty"`
-	ReviewedAt          *time.Time            `json:"reviewed_at,omitempty"`
-	RejectReason        string                `json:"reject_reason,omitempty"`
-	SubmittedAt         *time.Time            `json:"submitted_at,omitempty"`
-	CompletedAt         *time.Time            `json:"completed_at,omitempty"`
-	LastError           string                `json:"last_error,omitempty"`
-	LastSyncedAt        *time.Time            `json:"last_synced_at,omitempty"`
-	LastWebhookSequence int64                 `json:"last_webhook_sequence,omitempty"`
-	UpstreamSnapshot    json.RawMessage       `json:"upstream_snapshot,omitempty"`
-	Orders              []InvoiceRequestOrder `json:"orders,omitempty"`
-	CreatedAt           time.Time             `json:"created_at"`
-	UpdatedAt           time.Time             `json:"updated_at"`
+	ID                  int64                      `json:"id"`
+	InvoiceNo           string                     `json:"invoice_no"`
+	UserID              int64                      `json:"user_id"`
+	UserEmail           string                     `json:"user_email"`
+	IdempotencyKey      string                     `json:"idempotency_key,omitempty"`
+	Status              string                     `json:"status"`
+	UpstreamInvoiceID   string                     `json:"upstream_invoice_id,omitempty"`
+	UpstreamStatus      string                     `json:"upstream_status,omitempty"`
+	RedFlushStatus      string                     `json:"red_flush_status"`
+	Downloadable        bool                       `json:"downloadable"`
+	UpstreamRefunded    bool                       `json:"upstream_refunded"`
+	OrderCount          int                        `json:"order_count"`
+	InvoiceAmountCNY    float64                    `json:"invoice_amount_cny"`
+	CreditedAmountTotal float64                    `json:"credited_amount_total"`
+	UpstreamFeeRate     float64                    `json:"upstream_fee_rate"`
+	SurchargeFeeRate    float64                    `json:"surcharge_fee_rate"`
+	UserFeeRate         float64                    `json:"user_fee_rate"`
+	CNYToBalanceRate    float64                    `json:"cny_to_balance_rate"`
+	FeeAmountCNY        float64                    `json:"fee_amount_cny"`
+	FeeBalanceAmount    float64                    `json:"fee_balance_amount"`
+	UpstreamChargeCNY   float64                    `json:"upstream_charge_cny"`
+	FeeDeducted         bool                       `json:"fee_deducted"`
+	FeeRefunded         bool                       `json:"fee_refunded"`
+	FeeRefundedAt       *time.Time                 `json:"fee_refunded_at,omitempty"`
+	FeeRefundReason     string                     `json:"fee_refund_reason,omitempty"`
+	BuyerName           string                     `json:"buyer_name"`
+	BuyerTaxID          string                     `json:"buyer_tax_id,omitempty"`
+	Category            string                     `json:"category"`
+	Seller              string                     `json:"seller"`
+	TaxRate             string                     `json:"tax_rate"`
+	ItemName            string                     `json:"item_name"`
+	Specification       string                     `json:"specification,omitempty"`
+	Unit                string                     `json:"unit,omitempty"`
+	Remark              string                     `json:"remark,omitempty"`
+	ReviewedBy          *int64                     `json:"reviewed_by,omitempty"`
+	ReviewedAt          *time.Time                 `json:"reviewed_at,omitempty"`
+	RejectReason        string                     `json:"reject_reason,omitempty"`
+	SubmittedAt         *time.Time                 `json:"submitted_at,omitempty"`
+	CompletedAt         *time.Time                 `json:"completed_at,omitempty"`
+	LastError           string                     `json:"last_error,omitempty"`
+	LastSyncedAt        *time.Time                 `json:"last_synced_at,omitempty"`
+	LastWebhookSequence int64                      `json:"last_webhook_sequence,omitempty"`
+	UpstreamSnapshot    json.RawMessage            `json:"upstream_snapshot,omitempty"`
+	Orders              []InvoiceRequestOrder      `json:"orders,omitempty"`
+	RedeemItems         []InvoiceRequestRedeemItem `json:"redeem_items,omitempty"`
+	CreatedAt           time.Time                  `json:"created_at"`
+	UpdatedAt           time.Time                  `json:"updated_at"`
 }
 
 // OrderInvoiceSummary is attached to user payment orders so the UI can display
@@ -169,6 +185,29 @@ type InvoiceEligibleOrder struct {
 	Currency        string
 	HasSubsite      bool
 	ActiveInvoiceID int64
+}
+
+// InvoiceEligibleRedeemCode holds the authoritative redeem_codes columns used for fee math and locking.
+type InvoiceEligibleRedeemCode struct {
+	ID              int64
+	UserID          int64
+	HasUsedBy       bool
+	Code            string
+	CodePrefix      string
+	CodeDisplay     string
+	Type            string
+	Value           decimal.Decimal
+	Status          string
+	SourceRef       string
+	HasSubsite      bool
+	ActiveInvoiceID int64
+}
+
+// RedeemInvoiceEnrichment holds invoice status and converted CNY face value for redeem history rows.
+type RedeemInvoiceEnrichment struct {
+	Invoice          *OrderInvoiceSummary
+	InvoiceEligible  bool
+	InvoiceAmountCNY *float64
 }
 
 // IsInvoiceEligiblePaymentChannel returns false for crypto/USDT channels (including EPUSDT whose
@@ -206,6 +245,7 @@ type UserInvoiceOptionsResponse struct {
 // InvoicePreviewRequest is sent to POST /api/v1/payment/invoices/preview.
 type InvoicePreviewRequest struct {
 	PaymentOrderIDs []int64 `json:"payment_order_ids"`
+	RedeemCodeIDs   []int64 `json:"redeem_code_ids"`
 	Category        string  `json:"category"`
 	Seller          string  `json:"seller"`
 	TaxRate         string  `json:"tax_rate"`
@@ -247,6 +287,7 @@ type InvoicePreviewResponse struct {
 // SubmitInvoiceRequestInput is the payload for POST /api/v1/payment/invoices.
 type SubmitInvoiceRequestInput struct {
 	PaymentOrderIDs []int64 `json:"payment_order_ids"`
+	RedeemCodeIDs   []int64 `json:"redeem_code_ids"`
 	IdempotencyKey  string  `json:"idempotency_key"`
 	BuyerName       string  `json:"buyer_name"`
 	BuyerTaxID      string  `json:"buyer_tax_id"`
@@ -276,24 +317,27 @@ type InvoiceListResult struct {
 
 // CreateInvoiceRequestAtomicInput carries validated request fields into the PG transaction.
 type CreateInvoiceRequestAtomicInput struct {
-	InvoiceNo        string
-	UserID           int64
-	IdempotencyKey   string
-	PaymentOrderIDs  []int64
-	UpstreamFeeRate  decimal.Decimal
-	SurchargeFeeRate decimal.Decimal
-	OverrideCNYRate  decimal.Decimal
-	MinAmountCNY     decimal.Decimal
-	BuyerName        string
-	BuyerTaxID       string
-	Category         string
-	Seller           string
-	TaxRate          string
-	ItemName         string
-	ItemNameOmitted  bool
-	Specification    string
-	Unit             string
-	Remark           string
+	InvoiceNo           string
+	UserID              int64
+	IdempotencyKey      string
+	PaymentOrderIDs     []int64
+	RedeemCodeIDs       []int64
+	RedeemBalancePerCNY decimal.Decimal
+	RedeemCNYPerBalance decimal.Decimal
+	UpstreamFeeRate     decimal.Decimal
+	SurchargeFeeRate    decimal.Decimal
+	OverrideCNYRate     decimal.Decimal
+	MinAmountCNY        decimal.Decimal
+	BuyerName           string
+	BuyerTaxID          string
+	Category            string
+	Seller              string
+	TaxRate             string
+	ItemName            string
+	ItemNameOmitted     bool
+	Specification       string
+	Unit                string
+	Remark              string
 }
 
 // ApplyUpstreamStateInput describes an atomic upstream state update (from approve, sync, cancel, or webhook).
@@ -333,6 +377,7 @@ type InvoiceRepository interface {
 	WithConfigLock(ctx context.Context, fn func(context.Context) error) error
 	GetUserBalanceSnapshot(ctx context.Context, userID int64) (balance, unsettled decimal.Decimal, isSubsite bool, err error)
 	GetOrdersForInvoicePreview(ctx context.Context, userID int64, orderIDs []int64) ([]InvoiceEligibleOrder, error)
+	GetRedeemCodesForInvoicePreview(ctx context.Context, userID int64, redeemCodeIDs []int64) ([]InvoiceEligibleRedeemCode, error)
 	GetByUserAndIdempotencyKey(ctx context.Context, userID int64, key string) (*InvoiceRequest, error)
 	CreateInvoiceRequestAtomic(ctx context.Context, input CreateInvoiceRequestAtomicInput) (req *InvoiceRequest, balanceDelta float64, idempotentReplay bool, err error)
 	ClaimForApproveSubmit(ctx context.Context, id, adminID int64, allowRetry bool) (req *InvoiceRequest, fromUnknown bool, err error)
@@ -344,6 +389,7 @@ type InvoiceRepository interface {
 	GetByUserAndID(ctx context.Context, userID, id int64) (*InvoiceRequest, error)
 	List(ctx context.Context, params InvoiceListParams) (*InvoiceListResult, error)
 	GetActiveOrderInvoiceMap(ctx context.Context, userID int64, orderIDs []int64) (map[int64]OrderInvoiceSummary, error)
+	GetActiveRedeemInvoiceMap(ctx context.Context, userID int64, redeemCodeIDs []int64) (map[int64]OrderInvoiceSummary, error)
 	HasActiveInvoiceForOrder(ctx context.Context, paymentOrderID int64) (bool, error)
 	CountActiveUpstreamInvoices(ctx context.Context) (int64, error)
 	CountUncertainUpstreamInvoices(ctx context.Context) (int64, error)
@@ -380,15 +426,14 @@ type SettingCacheInvalidator interface {
 
 // SameInvoiceIdempotencyPayload checks whether an existing request matches the normalized
 // order set and invoice fields for idempotency replay validation.
-// When itemNameOmitted is true, any stored item name matches so changing the site default
-// between an initial commit and an idempotent retry never causes a false conflict.
 func SameInvoiceIdempotencyPayload(existing *InvoiceRequest, orderIDs []int64, buyerName, buyerTaxID, category, seller, taxRate, itemName string, itemNameOmitted bool, spec, unit, remark string) bool {
-	if existing == nil {
-		return false
-	}
-	seen := make(map[int64]struct{}, len(orderIDs))
-	sortedIDs := make([]int64, 0, len(orderIDs))
-	for _, id := range orderIDs {
+	return SameInvoiceIdempotencyPayloadItems(existing, orderIDs, nil, buyerName, buyerTaxID, category, seller, taxRate, itemName, itemNameOmitted, spec, unit, remark)
+}
+
+func normalizeSortedUniquePositiveIDs(ids []int64) []int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	sortedIDs := make([]int64, 0, len(ids))
+	for _, id := range ids {
 		if id > 0 {
 			if _, ok := seen[id]; !ok {
 				seen[id] = struct{}{}
@@ -397,19 +442,47 @@ func SameInvoiceIdempotencyPayload(existing *InvoiceRequest, orderIDs []int64, b
 		}
 	}
 	sort.Slice(sortedIDs, func(i, j int) bool { return sortedIDs[i] < sortedIDs[j] })
-	if len(existing.Orders) != len(sortedIDs) {
+	return sortedIDs
+}
+
+// SameInvoiceIdempotencyPayloadItems checks whether an existing request matches the normalized
+// order set, redeem-code set, and invoice fields for idempotency replay validation.
+// When itemNameOmitted is true, any stored item name matches so changing the site default
+// between an initial commit and an idempotent retry never causes a false conflict.
+func SameInvoiceIdempotencyPayloadItems(existing *InvoiceRequest, orderIDs, redeemCodeIDs []int64, buyerName, buyerTaxID, category, seller, taxRate, itemName string, itemNameOmitted bool, spec, unit, remark string) bool {
+	if existing == nil {
 		return false
 	}
-	existingIDs := make([]int64, len(existing.Orders))
-	for i, o := range existing.Orders {
-		existingIDs[i] = o.PaymentOrderID
+	sortedOrderIDs := normalizeSortedUniquePositiveIDs(orderIDs)
+	if len(existing.Orders) != len(sortedOrderIDs) {
+		return false
 	}
-	sort.Slice(existingIDs, func(i, j int) bool { return existingIDs[i] < existingIDs[j] })
-	for i := range sortedIDs {
-		if existingIDs[i] != sortedIDs[i] {
+	existingOrderIDs := make([]int64, len(existing.Orders))
+	for i, o := range existing.Orders {
+		existingOrderIDs[i] = o.PaymentOrderID
+	}
+	sort.Slice(existingOrderIDs, func(i, j int) bool { return existingOrderIDs[i] < existingOrderIDs[j] })
+	for i := range sortedOrderIDs {
+		if existingOrderIDs[i] != sortedOrderIDs[i] {
 			return false
 		}
 	}
+
+	sortedRedeemIDs := normalizeSortedUniquePositiveIDs(redeemCodeIDs)
+	if len(existing.RedeemItems) != len(sortedRedeemIDs) {
+		return false
+	}
+	existingRedeemIDs := make([]int64, len(existing.RedeemItems))
+	for i, r := range existing.RedeemItems {
+		existingRedeemIDs[i] = r.RedeemCodeID
+	}
+	sort.Slice(existingRedeemIDs, func(i, j int) bool { return existingRedeemIDs[i] < existingRedeemIDs[j] })
+	for i := range sortedRedeemIDs {
+		if existingRedeemIDs[i] != sortedRedeemIDs[i] {
+			return false
+		}
+	}
+
 	itemMatches := itemNameOmitted || existing.ItemName == itemName
 	return existing.BuyerName == buyerName &&
 		existing.BuyerTaxID == buyerTaxID &&
@@ -435,9 +508,21 @@ func ComputeInvoiceFee(
 	}
 	invoiceAmountCNY := decimal.Zero
 	creditedTotal := decimal.Zero
+	ratePayAmountCNY := decimal.Zero
+	rateCreditedTotal := decimal.Zero
 	for _, o := range orders {
-		invoiceAmountCNY = invoiceAmountCNY.Add(o.PayAmount.Round(2))
+		payCNY := o.PayAmount.Round(2)
+		invoiceAmountCNY = invoiceAmountCNY.Add(payCNY)
 		creditedTotal = creditedTotal.Add(o.Amount)
+		// Only balance top-up orders (or legacy fixtures without OrderType) carry
+		// a balance-unit Amount vs CNY PayAmount ratio. Subscription orders with
+		// default SubscriptionUSDToCNYRate=0 store CNY in both Amount and PayAmount,
+		// so mixing them into the auto rate inflates balance fees by ~7.15x.
+		orderType := strings.TrimSpace(o.OrderType)
+		if orderType == payment.OrderTypeBalance || orderType == "" {
+			ratePayAmountCNY = ratePayAmountCNY.Add(payCNY)
+			rateCreditedTotal = rateCreditedTotal.Add(o.Amount)
+		}
 	}
 	userRate := upstreamRate.Add(surchargeRate)
 	if userRate.IsNegative() {
@@ -459,15 +544,15 @@ func ComputeInvoiceFee(
 		}
 		feeBalanceAmount = feeAmountCNY.Mul(overrideCNYToBalanceRate).Round(8)
 	} else {
-		if invoiceAmountCNY.LessThanOrEqual(decimal.Zero) || creditedTotal.LessThanOrEqual(decimal.Zero) {
+		if invoiceAmountCNY.LessThanOrEqual(decimal.Zero) || ratePayAmountCNY.LessThanOrEqual(decimal.Zero) || rateCreditedTotal.LessThanOrEqual(decimal.Zero) {
 			return InvoiceFeeCalculation{}, ErrInvoiceInvalidOrderRatio
 		}
-		cnyToBalanceRate = creditedTotal.Div(invoiceAmountCNY).Round(8)
+		cnyToBalanceRate = rateCreditedTotal.Div(ratePayAmountCNY).Round(8)
 		if cnyToBalanceRate.LessThanOrEqual(decimal.Zero) {
 			return InvoiceFeeCalculation{}, ErrInvoiceInvalidOrderRatio
 		}
 		// Multiply before dividing so proportional ratios like 10 / 71.50 yield exact decimals.
-		feeBalanceAmount = feeAmountCNY.Mul(creditedTotal).Div(invoiceAmountCNY).Round(8)
+		feeBalanceAmount = feeAmountCNY.Mul(rateCreditedTotal).Div(ratePayAmountCNY).Round(8)
 	}
 	if feeBalanceAmount.IsNegative() {
 		feeBalanceAmount = decimal.Zero

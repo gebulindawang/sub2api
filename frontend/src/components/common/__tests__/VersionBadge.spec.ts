@@ -6,6 +6,7 @@ import type { ReleaseInfo } from '@/api/admin/system'
 const { auth, app, performUpdate, restartService } = vi.hoisted(() => ({
   auth: { isAdmin: false, isAdminObserver: false },
   app: {
+    subsiteId: 0,
     isSubsite: false,
     versionLoading: false,
     currentVersion: '2.0.0',
@@ -38,6 +39,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   auth.isAdmin = false
   auth.isAdminObserver = false
+  app.subsiteId = 0
   app.isSubsite = false
   app.buildType = 'release'
   app.hasUpdate = false
@@ -116,6 +118,7 @@ describe('version controls follow the owner permission', () => {
     { label: 'owner administrator', admin: true },
   ])('hides the version badge and skips version checks on subsites for a $label', async ({ admin }) => {
     auth.isAdmin = admin
+    app.subsiteId = 101
     app.isSubsite = true
     const wrapper = mount(VersionBadge, { props: { version: '2.4.7' } })
     await flushPromises()

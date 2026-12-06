@@ -606,8 +606,13 @@ describe('local custom usage fixtures', () => {
       models: Array<{ name: string }>
       data: Array<{ id: string }>
     }
-    expect(models.data.map(m => m.id)).toEqual(['gemini-2.5-pro', 'gemini-2.5-flash'])
-    expect(models.models.map(m => m.name)).toEqual(['models/gemini-2.5-pro', 'models/gemini-2.5-flash'])
+    expect(models.data.map(m => m.id)).toEqual(['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.8-flash'])
+    expect(models.models.map(m => m.name)).toEqual([
+      'models/gemini-4-neon',
+      'models/gemini-4-hydrogen',
+      'models/gemini-4-carbon',
+      'models/gemini-3.8-flash',
+    ])
   })
 
   it('serves payment dashboard, plugins, traffic, security, prompt-audit, ip-risk, ip-audit and pending oauth exchange fixtures', () => {
@@ -732,7 +737,8 @@ describe('local custom usage fixtures', () => {
     })
     expect(() => api.handle('PUT', '/api/v1/admin/subsites/config', query(), { cname_target: '127.0.0.1' })).toThrow(PreviewError)
     expect(api.handle('GET', '/api/v1/subsite-admin/groups', query())).toMatchObject({ items: expect.any(Array) })
-    expect(api.handle('GET', '/api/v1/subsite-admin/users', query())).toMatchObject({ total: 2 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/users', query())).toMatchObject({ total: 3 })
+    expect(api.handle('GET', '/api/v1/subsite-admin/users', query('balance_disabled=true'))).toMatchObject({ total: 1 })
     expect(api.handle('GET', '/api/v1/subsite-admin/tickets', query())).toMatchObject({ total: 1 })
     expect(
       api.handle('POST', '/api/v1/subsite-admin/tickets', query(), {
@@ -812,7 +818,18 @@ describe('local custom usage fixtures', () => {
 
     // Self-service subsite applications & config
     expect(api.handle('GET', '/api/v1/auth/me', query())).toMatchObject({ is_subsite_user: false })
-    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_self_apply_enabled: true })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({
+      subsite_enabled: true,
+      subsite_self_apply_enabled: true,
+    })
+    expect(api.handle('PUT', '/api/v1/admin/settings', query(), { subsite_enabled: false })).toMatchObject({
+      subsite_enabled: false,
+    })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_enabled: false })
+    expect(api.handle('PUT', '/api/v1/admin/settings', query(), { subsite_enabled: true })).toMatchObject({
+      subsite_enabled: true,
+    })
+    expect(api.handle('GET', '/api/v1/settings/public', query())).toMatchObject({ subsite_enabled: true })
     expect(
       api.handle('PUT', '/api/v1/admin/subsites/config', query(), {
         self_apply_enabled: false,
@@ -1529,18 +1546,22 @@ describe('local custom usage fixtures', () => {
       }),
     ).toThrow('幂等')
 
-    // Channels A & B: clawback-preview, bonus-clawback & balance-clawback
+    // Channels A & B: two-tier clawback-preview, bonus-clawback, balance-clawback, balance-disabled & disable-and-reclaim
     const preview910002 = api.handle('GET', '/api/v1/subsite-admin/users/910002/clawback-preview', query()) as {
       bonus_balance: number
       available_balance: number
       owner_net_funded: number
+      max_refundable_clawback: number
+      forfeitable_balance: number
       max_balance_clawback: number
     }
     expect(preview910002).toMatchObject({
       bonus_balance: 12.5,
       available_balance: 16.2,
       owner_net_funded: 10,
-      max_balance_clawback: 10,
+      max_refundable_clawback: 10,
+      forfeitable_balance: 6.2,
+      max_balance_clawback: 16.2,
     })
 
     const bonusCb = api.handle('POST', '/api/v1/subsite-admin/users/910002/bonus-clawback', query(), {
@@ -1552,21 +1573,42 @@ describe('local custom usage fixtures', () => {
 
     expect(() =>
       api.handle('POST', '/api/v1/subsite-admin/users/910002/balance-clawback', query(), {
-        amount: 11,
-        reason: 'Exceeds owner_net_funded 10',
+        amount: 20,
+        reason: 'Exceeds available balance 16.2',
         idempotency_key: 'cb-bal-over',
       }),
-    ).toThrow('上限')
+    ).toThrow('可用主余额')
 
     const balCb = api.handle('POST', '/api/v1/subsite-admin/users/910002/balance-clawback', query(), {
-      amount: 6,
-      reason: 'Offline refund settlement',
+      amount: 12,
+      reason: 'Two-tier refund settlement',
       idempotency_key: 'cb-bal-1',
-    }) as { deducted_amount: number; after_balance: number; owner_net_funded_remaining: number }
+    }) as { deducted_amount: number; after_balance: number; owner_net_funded_remaining: number; forfeited_amount: number }
     expect(balCb).toMatchObject({
-      deducted_amount: 6,
-      after_balance: 12.2,
-      owner_net_funded_remaining: 4,
+      deducted_amount: 12,
+      after_balance: 6.2,
+      owner_net_funded_remaining: 0,
+      forfeited_amount: 2,
+    })
+
+    expect(
+      api.handle('PUT', '/api/v1/subsite-admin/users/910002/balance-disabled', query(), {
+        balance_disabled: true,
+        reason: 'Risk freeze',
+      }),
+    ).toMatchObject({ id: 910002, balance_disabled: true })
+
+    expect(
+      api.handle('POST', '/api/v1/subsite-admin/users/910003/disable-and-reclaim', query(), {
+        reclaim_mode: 'owner_funded',
+        reason: 'Redeem code refund',
+        idempotency_key: 'dr-910003',
+      }),
+    ).toMatchObject({
+      user_id: 910003,
+      status: 'disabled',
+      balance_deducted: 1,
+      forfeited_amount: 0,
     })
   })
 
@@ -1715,5 +1757,158 @@ describe('local custom usage fixtures', () => {
       configured: false,
       connected: false,
     })
+  })
+
+  it('enriches /redeem/history with invoice eligibility, supports ?type=, enforces subsite/disabled gate, and invoices redeem_code_ids end-to-end', () => {
+    const api = createMockApi(date)
+
+    // 1. Non-paginated & paginated /redeem/history parity + ?type= filter
+    const allLegacy = api.handle('GET', '/api/v1/redeem/history', query()) as Array<{
+      id: number
+      type: string
+      value: number
+      invoice_eligible?: boolean
+      invoice_amount_cny?: number | null
+      invoice?: unknown
+    }>
+    const adminCredit = allLegacy.find(i => i.id === 9106)!
+    const positiveBalance = allLegacy.find(i => i.id === 9105)!
+    const legacyPayShadow = allLegacy.find(i => i.id === 9108)!
+    const legacyCryptoShadow = allLegacy.find(i => i.id === 9109)!
+    const paymentShadow = allLegacy.find(i => i.id === 9104)!
+    const subscriptionRow = allLegacy.find(i => i.id === 9103)!
+    const concurrencyRow = allLegacy.find(i => i.id === 9107)!
+    const negativeAdj = allLegacy.find(i => i.id === 9101)!
+
+    expect(adminCredit).toMatchObject({ type: 'admin_balance', value: 60 })
+    expect(adminCredit.invoice_eligible).toBeUndefined()
+    expect(adminCredit.invoice_amount_cny).toBeUndefined()
+    expect(positiveBalance).toMatchObject({ type: 'balance', value: 40, invoice_eligible: true, invoice_amount_cny: 40 })
+    expect(legacyPayShadow.invoice_eligible).toBeUndefined()
+    expect(legacyPayShadow.invoice_amount_cny).toBeUndefined()
+    expect(legacyCryptoShadow.invoice_eligible).toBeUndefined()
+    expect(legacyCryptoShadow.invoice_amount_cny).toBeUndefined()
+    expect(paymentShadow.invoice_eligible).toBeUndefined()
+    expect(subscriptionRow.invoice_eligible).toBeUndefined()
+    expect(concurrencyRow.invoice_eligible).toBeUndefined()
+    expect(negativeAdj.invoice_eligible).toBeUndefined()
+
+    const filteredBalance = api.handle('GET', '/api/v1/redeem/history', query('type=balance&page=1&page_size=10')) as PaginatedResponse<{ id: number; type: string; invoice_eligible?: boolean }>
+    expect(filteredBalance.items.every(i => i.type === 'balance')).toBe(true)
+    expect(filteredBalance.items.map(i => i.id)).toEqual([9105, 9108, 9109, 9102])
+    expect(filteredBalance.items.filter(i => i.invoice_eligible === true).map(i => i.id)).toEqual([9105, 9102])
+
+    expect(() => api.handle('GET', '/api/v1/redeem/history', query('type=invalid_unknown_type'))).toThrow(
+      expect.objectContaining({ status: 400 }),
+    )
+
+    // 2. Reject ineligible redeem types (including positive admin_balance), legacy PAY-/crypto- shadow codes & negative adjustments on preview/submit
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9106], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices', query(), {
+      redeem_code_ids: [9106],
+      buyer_name: '测试拦截管理员加款',
+      category: 'normal',
+      seller: 'default',
+      tax_rate: 'EXEMPT',
+      item_name: '技术服务费',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9104], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9108], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9109], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices', query(), {
+      redeem_code_ids: [9108],
+      buyer_name: '测试拦截历史影子',
+      category: 'normal',
+      seller: 'default',
+      tax_rate: 'EXEMPT',
+      item_name: '技术服务费',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9103], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9107], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9101], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'REDEEM_TYPE_UNSUPPORTED' }))
+
+    // 3. Pure redeem_code_ids preview + mixed order + redeem_code_ids submit -> reject -> release
+    const pureRedeemPreview = api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      payment_order_ids: [],
+      redeem_code_ids: [9105],
+      category: 'normal',
+      seller: 'default',
+      tax_rate: 'EXEMPT',
+    }) as { order_count: number; invoice_amount_cny: number; user_fee_rate: number; fee_amount_cny: number; fee_balance_amount: number }
+    expect(pureRedeemPreview).toMatchObject({
+      order_count: 1,
+      invoice_amount_cny: 40,
+      user_fee_rate: 4,
+      fee_amount_cny: 1.6,
+      fee_balance_amount: 1.6,
+    })
+
+    const initialBalance = api.user.balance
+    const mixedCreated = api.handle('POST', '/api/v1/payment/invoices', query(), {
+      payment_order_ids: [51005],
+      redeem_code_ids: [9105, 9102],
+      buyer_name: '混合开票示例有限公司',
+      category: 'normal',
+      seller: 'default',
+      tax_rate: 'EXEMPT',
+      item_name: '技术服务费',
+    }) as {
+      invoice: {
+        id: number
+        order_count: number
+        invoice_amount_cny: number
+        orders?: Array<{ payment_order_id: number }>
+        redeem_items?: Array<{ redeem_code_id: number; redeem_type: string; item_pay_amount_cny: number }>
+      }
+    }
+    expect(mixedCreated.invoice.order_count).toBe(3)
+    expect(mixedCreated.invoice.invoice_amount_cny).toBeCloseTo(165.6, 2)
+    expect(mixedCreated.invoice.orders?.map(o => o.payment_order_id)).toEqual([51005])
+    expect(mixedCreated.invoice.redeem_items?.map(r => r.redeem_code_id)).toEqual([9105, 9102])
+
+    const afterSubmitHistory = api.handle('GET', '/api/v1/redeem/history', query('type=balance')) as Array<{ id: number; invoice_eligible?: boolean; invoice?: { invoice_request_id: number } }>
+    const locked9105 = afterSubmitHistory.find(i => i.id === 9105)!
+    expect(locked9105.invoice_eligible).toBe(false)
+    expect(locked9105.invoice?.invoice_request_id).toBe(mixedCreated.invoice.id)
+
+    // Reject releases both orders and redeem items and refunds fee
+    api.handle('POST', `/api/v1/admin/payment/invoices/${mixedCreated.invoice.id}/reject`, query(), { reason: '测试退回释放兑换记录' })
+    expect(api.user.balance).toBeCloseTo(initialBalance, 4)
+    const afterRejectHistory = api.handle('GET', '/api/v1/redeem/history', query('type=balance')) as Array<{ id: number; invoice_eligible?: boolean; invoice?: unknown }>
+    expect(afterRejectHistory.find(i => i.id === 9105)).toMatchObject({ invoice_eligible: true })
+    expect(afterRejectHistory.find(i => i.id === 9105)?.invoice).toBeUndefined()
+
+    // 4. Override rate precedence (invoice_cny_to_balance_rate = 2 => $40 = ¥20.00)
+    api.handle('PUT', '/api/v1/admin/settings', query(), { invoice_cny_to_balance_rate: 2 })
+    const overrideHistory = api.handle('GET', '/api/v1/redeem/history', query('type=balance')) as Array<{ id: number; invoice_amount_cny?: number }>
+    expect(overrideHistory.find(i => i.id === 9105)?.invoice_amount_cny).toBe(20)
+    api.handle('PUT', '/api/v1/admin/settings', query(), { invoice_cny_to_balance_rate: 0 })
+
+    // 5. Disabled invoice gate & subsite user gate omit all invoice metadata from /redeem/history
+    api.handle('PUT', '/api/v1/admin/settings', query(), { invoice_enabled: false })
+    const disabledHistory = api.handle('GET', '/api/v1/redeem/history', query()) as Array<Record<string, unknown>>
+    expect(disabledHistory.every(i => !('invoice_eligible' in i) && !('invoice_amount_cny' in i) && !('invoice' in i))).toBe(true)
+    api.handle('PUT', '/api/v1/admin/settings', query(), { invoice_enabled: true })
+
+    api.user.subsite_id = 101
+    const subsiteHistory = api.handle('GET', '/api/v1/redeem/history', query()) as Array<Record<string, unknown>>
+    expect(subsiteHistory.every(i => !('invoice_eligible' in i) && !('invoice_amount_cny' in i) && !('invoice' in i))).toBe(true)
+    expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
+      redeem_code_ids: [9105], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
+    })).toThrow(expect.objectContaining({ reason: 'INVOICE_DISABLED' }))
   })
 })
