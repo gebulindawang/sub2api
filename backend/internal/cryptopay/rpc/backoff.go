@@ -1,0 +1,438 @@
+package rpc
+
+import (
+	"context"
+	"errors"
+	"math/rand"
+	"sync"
+	"time"
+)
+
+// Public RPC providers rate-limit and time out under the scanner's batch load.
+// The pool therefore remembers recent endpoint failures: a node that just
+// failed is skipped for a short cooldown, and a transient failure of the whole
+// rotation is retried with exponential backoff instead of failing the batch
+// immediately (which used to happen on every scan cycle).
+const (
+	transientEndpointCooldown = 3 * time.Second
+	authEndpointCooldown      = 5 * time.Minute
+	maxEndpointCooldown       = 2 * time.Minute
+	// quotaEndpointCooldown keeps an endpoint whose daily/monthly allowance or
+	// prepaid balance is used up out of rotation. Allowances reset at most once a
+	// day, so probing every few seconds only burns requests and hides the nodes
+	// that still work behind a wall of identical refusals.
+	quotaEndpointCooldown = 15 * time.Minute
+	maxCallRounds         = 3
+)
+
+var (
+	// Variables so tests can shrink the delays without sleeping for seconds.
+	callRetryBaseDelay = 200 * time.Millisecond
+	callRetryMaxDelay  = 2 * time.Second
+	nowFunc            = time.Now
+)
+
+type endpointHealth struct {
+	failures int
+	until    time.Time
+	// maxSpan is the largest eth_getLogs block span this endpoint said it
+	// accepts, valid until spanUntil. It is independent of the failure cooldown:
+	// a node that refuses wide queries is healthy for narrow ones.
+	maxSpan   uint64
+	spanUntil time.Time
+	// lastHead caches the most recent eth_blockNumber observed directly from
+	// this endpoint so pass-level syncWitness checks do not repeat redundant
+	// eth_blockNumber probes within a short window.
+	lastHead uint64
+	headAt   time.Time
+}
+
+// endpointHeadRetainTTL caps how long an observed endpoint head stays cached
+// on the shared health tracker.
+const endpointHeadRetainTTL = time.Minute
+
+// learnedSpanTTL bounds how long a node's stated block-range limit is trusted.
+// Operators upgrade plans, so a limit must expire rather than pin a node to a
+// narrow window forever.
+const learnedSpanTTL = 30 * time.Minute
+
+// methodRefusalThreshold and methodRefusalTTL govern a node that serves some
+// methods and rejects another outright. The BNB Chain public seeds answer blocks
+// in ~100 ms, 16 at a time, and every eth_getLogs with -32005 "limit exceeded":
+// good for reading blocks, useless for logs. Sending each log query to such a node
+// first costs a round trip (and a slice of its limit) before the rotation moves
+// on, so after methodRefusalThreshold refusals in a row with no success in between
+// the node is left out of that method for methodRefusalTTL, then asked again.
+const (
+	methodRefusalThreshold = 3
+	methodRefusalTTL       = 10 * time.Minute
+	// methodRefusalEventWindow makes the count one per EVENT, not one per call: the
+	// concurrent calls of one scan pass that hit the same node within a moment (and
+	// a node answering -32005 in words we do not recognise as a rate limit does that
+	// to all of them at once) are one refusal. Three calls in flight at the same
+	// instant must not leave a healthy node out of log queries for ten minutes.
+	methodRefusalEventWindow = 3 * time.Second
+)
+
+type methodRefusal struct {
+	refusals int
+	until    time.Time
+	// last is when the last counted refusal happened.
+	last time.Time
+}
+
+type endpointHealthTracker struct {
+	mu     sync.Mutex
+	states map[string]*endpointHealth
+	// methods is kept apart from states on purpose: succeed() forgets an endpoint's
+	// state on any success, and a node that answers blocks fine must not be
+	// forgiven for refusing logs.
+	methods map[string]map[string]*methodRefusal
+}
+
+func newEndpointHealthTracker() *endpointHealthTracker {
+	return &endpointHealthTracker{
+		states:  make(map[string]*endpointHealth),
+		methods: make(map[string]map[string]*methodRefusal),
+	}
+}
+
+// isMethodRefusal reports a node rejecting a log query outright rather than for
+// its size or because it is busy: a JSON-RPC error with no reason we recognise
+// (those are range, rate, auth and the like, each with its own handling) and one of
+// the two codes a node uses for "not available here" ("method not found", and
+// -32005 "limit exceeded").
+func isMethodRefusal(method string, err error) bool {
+	if method != "eth_getLogs" {
+		return false
+	}
+	var failure *Failure
+	if !errors.As(err, &failure) || failure.Kind != "remote" || failure.Reason != "" || failure.SpanLimit != 0 {
+		return false
+	}
+	return failure.RPCCode == -32005 || failure.RPCCode == -32601
+}
+
+// noteMethodFailure counts a refusal of method by endpoint. Any other failure
+// leaves the count alone: a timeout says nothing about whether the node serves logs.
+func (t *endpointHealthTracker) noteMethodFailure(endpoint, method string, err error) {
+	if !isMethodRefusal(method, err) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.methods == nil {
+		t.methods = make(map[string]map[string]*methodRefusal)
+	}
+	byMethod := t.methods[endpoint]
+	if byMethod == nil {
+		byMethod = make(map[string]*methodRefusal)
+		t.methods[endpoint] = byMethod
+	}
+	state := byMethod[method]
+	if state == nil {
+		state = &methodRefusal{}
+		byMethod[method] = state
+	}
+	now := nowFunc()
+	if now.Before(state.until) {
+		return // already left out: this refusal belongs to a call that started before
+	}
+	if !state.last.IsZero() && now.Sub(state.last) < methodRefusalEventWindow {
+		return // the same event as the refusal already counted
+	}
+	state.last = now
+	state.refusals++
+	if state.refusals >= methodRefusalThreshold {
+		state.until = now.Add(methodRefusalTTL)
+		// On probation afterwards: one more refusal once the cooldown is over leaves
+		// the node out again, so a node that keeps refusing costs one probe per
+		// cooldown, not a fresh run of them. A success forgives it entirely.
+		state.refusals = methodRefusalThreshold - 1
+	}
+}
+
+// noteMethodSuccess forgives the refusals of method by endpoint: one answer proves
+// the node serves it, so a node that refused a single oversized query is never
+// left out.
+func (t *endpointHealthTracker) noteMethodSuccess(endpoint, method string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if byMethod := t.methods[endpoint]; byMethod != nil {
+		delete(byMethod, method)
+		if len(byMethod) == 0 {
+			delete(t.methods, endpoint)
+		}
+	}
+}
+
+// candidatesFor is the endpoints a call of method may be sent to. The ORDER of the
+// two filters matters: first the nodes that serve the method, then, among those,
+// the ones not cooling down. Each filter falls back to its whole input when it
+// would leave nothing, and the fallback must never reach a node that is known to
+// refuse the method: when the only log-serving node is cooling down, a log query
+// is better sent to it anyway (a retryable 429 or timeout) than to a node that
+// answers -32005, which is final and sends the scanner off to split the query.
+func (t *endpointHealthTracker) candidatesFor(endpoints []string, method string) []string {
+	return t.eligible(t.servingMethod(endpoints, method))
+}
+
+// servingMethod drops the endpoints currently left out of method. When that would
+// leave none it returns them all: asking a node that probably refuses is better
+// than not asking, exactly as eligible() does for cooldowns.
+func (t *endpointHealthTracker) servingMethod(endpoints []string, method string) []string {
+	if method != "eth_getLogs" {
+		return endpoints
+	}
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.methods) == 0 {
+		return endpoints
+	}
+	out := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if state := t.methods[endpoint][method]; state != nil && now.Before(state.until) {
+			continue
+		}
+		out = append(out, endpoint)
+	}
+	if len(out) == 0 {
+		return endpoints
+	}
+	return out
+}
+
+// eligible drops endpoints inside their cooldown window. When every endpoint
+// is cooling down it returns the full list: probing one node is better than
+// stalling the scanner until a cooldown expires.
+func (t *endpointHealthTracker) eligible(endpoints []string) []string {
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if state := t.states[endpoint]; state == nil || !now.Before(state.until) {
+			out = append(out, endpoint)
+		}
+	}
+	if len(out) == 0 {
+		return append([]string(nil), endpoints...)
+	}
+	return out
+}
+
+func (t *endpointHealthTracker) fail(endpoint string, err error) {
+	cooldown := endpointCooldown(err)
+	if cooldown <= 0 {
+		// Request-specific rejections (nonce too low, already known, ...) say
+		// nothing about node health; only transport/auth categories cool down.
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.states[endpoint]
+	if state == nil {
+		state = &endpointHealth{}
+		t.states[endpoint] = state
+	}
+	if nowFunc().Before(state.until) {
+		// The endpoint is already cooling down: this failure belongs to a call that
+		// started before the cooldown. A burst of N concurrent calls hitting one
+		// rate limit is one event, not N, and counting it N times would push the
+		// cooldown from seconds to the two minute cap in a single burst.
+		return
+	}
+	state.failures++
+	limit := maxEndpointCooldown
+	if cooldown > limit {
+		limit = cooldown
+	}
+	delay := cooldown
+	for i := 1; i < state.failures && delay < limit; i++ {
+		delay *= 2
+	}
+	if delay > limit {
+		delay = limit
+	}
+	state.until = nowFunc().Add(delay)
+}
+
+func (t *endpointHealthTracker) succeed(endpoint string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.states[endpoint]
+	if state == nil {
+		return
+	}
+	// Recovery clears the failure streak only. A stated block-range limit or a
+	// recent observed head is not a fault, and one narrow success must not erase it.
+	state.failures = 0
+	state.until = time.Time{}
+	now := nowFunc()
+	hasSpan := state.maxSpan != 0 && now.Before(state.spanUntil)
+	hasHead := !state.headAt.IsZero() && now.Sub(state.headAt) < endpointHeadRetainTTL
+	if !hasSpan && !hasHead {
+		delete(t.states, endpoint)
+	}
+}
+
+// noteHead records a valid block height directly observed from endpoint.
+// Reorgs and load-balanced replicas can regress an endpoint's head, so every
+// fresh observation overwrites both the height and timestamp.
+func (t *endpointHealthTracker) noteHead(endpoint string, head uint64) {
+	if endpoint == "" {
+		return
+	}
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.states[endpoint]
+	if state == nil {
+		state = &endpointHealth{}
+		t.states[endpoint] = state
+	}
+	state.lastHead = head
+	state.headAt = now
+}
+
+// cachedHead returns the last height observed directly from endpoint if it is
+// no older than maxAge.
+func (t *endpointHealthTracker) cachedHead(endpoint string, maxAge time.Duration) (uint64, bool) {
+	if endpoint == "" || maxAge <= 0 {
+		return 0, false
+	}
+	if maxAge > endpointHeadRetainTTL {
+		maxAge = endpointHeadRetainTTL
+	}
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.states[endpoint]
+	if state == nil || state.headAt.IsZero() {
+		return 0, false
+	}
+	age := now.Sub(state.headAt)
+	if age < 0 || age >= maxAge {
+		return 0, false
+	}
+	return state.lastHead, true
+}
+
+// learnSpan records the block span an endpoint said it accepts.
+func (t *endpointHealthTracker) learnSpan(endpoint string, limit uint64) {
+	if limit == 0 {
+		return
+	}
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	state := t.states[endpoint]
+	if state == nil {
+		state = &endpointHealth{}
+		t.states[endpoint] = state
+	}
+	if state.maxSpan == 0 || !now.Before(state.spanUntil) || limit < state.maxSpan {
+		state.maxSpan = limit
+	}
+	state.spanUntil = now.Add(learnedSpanTTL)
+}
+
+// spanAllowedLocked reports whether endpoint may be asked for span blocks.
+func (t *endpointHealthTracker) spanAllowedLocked(endpoint string, span uint64, now time.Time) bool {
+	state := t.states[endpoint]
+	if state == nil || state.maxSpan == 0 || !now.Before(state.spanUntil) {
+		return true
+	}
+	return span <= state.maxSpan
+}
+
+// capableOfSpan keeps the endpoints not known to refuse a query of span blocks,
+// ignoring cooldowns: whether to wait for a cooling node is the caller's call.
+func (t *endpointHealthTracker) capableOfSpan(endpoints []string, span uint64) []string {
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if t.spanAllowedLocked(endpoint, span, now) {
+			out = append(out, endpoint)
+		}
+	}
+	return out
+}
+
+// widestLimit is the largest stated block-span limit among the endpoints, i.e.
+// the widest query any of them still accepts. It is only a hint for the failure
+// that asks the caller to split; zero when any endpoint stated no limit.
+func (t *endpointHealthTracker) widestLimit(endpoints []string) uint64 {
+	now := nowFunc()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var widest uint64
+	for _, endpoint := range endpoints {
+		state := t.states[endpoint]
+		if state == nil || state.maxSpan == 0 || !now.Before(state.spanUntil) {
+			// An endpoint without a stated limit has none to report.
+			return 0
+		}
+		if state.maxSpan > widest {
+			widest = state.maxSpan
+		}
+	}
+	return widest
+}
+
+func endpointCooldown(err error) time.Duration {
+	var failure *Failure
+	if errors.As(err, &failure) {
+		if failure.Throttled {
+			// Our own pacing refused the call; the node was never asked.
+			return 0
+		}
+		if failure.Quota {
+			return quotaEndpointCooldown
+		}
+	}
+	switch CategoryOf(err) {
+	case CategoryAuthConfig:
+		return authEndpointCooldown
+	case CategoryTransport, CategoryTimeout, CategoryStale:
+		return transientEndpointCooldown
+	default:
+		return 0
+	}
+}
+
+// callRetryDelay is an exponential backoff with jitter in [d/2, d].
+func callRetryDelay(round int) time.Duration {
+	delay := callRetryBaseDelay
+	for i := 0; i < round; i++ {
+		delay *= 2
+	}
+	if delay > callRetryMaxDelay {
+		delay = callRetryMaxDelay
+	}
+	jitter := time.Duration(rand.Int63n(int64(delay/2) + 1))
+	return delay/2 + jitter
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// isRetryableWithoutResponse reports failures where no HTTP answer arrived
+// (dial errors, timeouts, broken reads). HTTP rate limits and 5xx responses
+// come from a reachable node: retrying them inline only burns quota, so the
+// caller (scanner) retries the batch later instead.
+func isRetryableWithoutResponse(err error) bool {
+	var failure *Failure
+	return errors.As(err, &failure) && failure.Kind == "transport" && failure.IsTransient()
+}

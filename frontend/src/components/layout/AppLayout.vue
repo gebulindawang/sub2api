@@ -7,7 +7,7 @@
   >
     <!-- Nuxt UI dashboard: UDashboardGroup > sidebar + one panel (navbar, optional toolbar,
          body). The panel body is the scroll container. -->
-    <UDashboardGroup unit="rem" storage="local" storage-key="sub2api-console">
+    <UDashboardGroup unit="rem" storage="local" storage-key="app-console">
       <AppSidebar />
 
       <UDashboardPanel id="console" class="console-panel" :ui="{ body: 'console-panel-body' }">
@@ -56,7 +56,7 @@ const appStore = useAppStore()
 const authStore = useAuthStore()
 const { isConsoleSignal, isAdminSignal } = useConsoleSignal()
 const sidebarCollapsed = computed(() => appStore.sidebarCollapsed)
-const isAdmin = computed(() => authStore.user?.role === 'admin')
+const isAdmin = computed(() => authStore.user?.role === 'admin' || authStore.isAdminObserver)
 
 // Page headers and <PageNavbar> / <PageToolbar> inject this to reach the navbar and toolbar.
 const mainRef = ref<HTMLElement | null>(null)

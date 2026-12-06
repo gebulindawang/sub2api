@@ -37,6 +37,7 @@
                 :options="[
                   { value: '', label: t('admin.users.allRoles'), icon: 'i-lucide-layers' },
                   { value: 'admin', label: t('admin.users.admin'), icon: 'i-lucide-shield', iconClass: 'text-primary' },
+                  { value: 'observer', label: t('admin.users.roles.observer'), icon: 'i-lucide-eye' },
                   { value: 'user', label: t('admin.users.user'), icon: 'i-lucide-user' }
                 ]"
                 @change="applyFilter"
@@ -186,7 +187,7 @@
           :data="sortedUsers"
           :loading="loading"
           row-key="id"
-          selectable
+          :selectable="!authStore.isDelegatedAdmin"
           :selected-keys="selectedIds"
           :selection-label="getUserSelectionLabel"
           :actions-count="3"
@@ -243,7 +244,7 @@
             <div v-if="allGroups.length > 0" class="flex flex-col items-start gap-0.5">
               <!-- Exclusive groups: the menu lists them; picking one opens the replace dialog -->
               <UDropdownMenu
-                v-if="getUserGroups(row).exclusive.length > 0"
+                v-if="(!authStore.isDelegatedAdmin || row.role === 'user') && getUserGroups(row).exclusive.length > 0"
                 :items="exclusiveGroupMenuItems(row)"
                 :content="{ align: 'start' }"
               >
@@ -259,6 +260,7 @@
                   <span class="text-muted">{{ t('admin.users.exclusiveLabel') }}</span>
                 </UButton>
               </UDropdownMenu>
+              <span v-else-if="getUserGroups(row).exclusive.length" class="text-xs text-muted">{{ getUserGroups(row).exclusive.length }} {{ t('admin.users.exclusiveLabel') }}</span>
               <UTooltip v-if="getUserGroups(row).publicGroups.length > 0" :content="{ side: 'bottom', align: 'start' }">
                 <span class="inline-flex cursor-default items-center gap-1 px-0.5 text-xs">
                   <UIcon name="i-lucide-globe" class="size-3.5 text-dimmed" />
@@ -296,7 +298,8 @@
           </template>
 
           <template #cell-balance="{ value, row }">
-            <div class="flex items-center gap-1">
+            <span v-if="authStore.isDelegatedAdmin && row.role !== 'user'" class="font-medium tabular-nums">{{ `$${value.toFixed(2)}` }}</span>
+            <div v-else class="flex items-center gap-1">
               <UTooltip :text="t('admin.users.balanceHistoryTip')">
                 <UButton
                   color="neutral"
@@ -320,7 +323,8 @@
           </template>
 
           <template #cell-balance_platform_quota="{ row }">
-            <UButton
+            <UserPlatformQuotaCell v-if="authStore.isDelegatedAdmin && row.role !== 'user'" :quotas="platformQuotaStats[row.id]" />
+            <UButton v-else
               color="neutral"
               variant="ghost"
               size="sm"
@@ -401,15 +405,15 @@
 
           <template #cell-actions="{ row }">
             <div class="flex items-center justify-end gap-0.5">
-              <AdminRowAction :label="t('common.edit')" icon="edit" tone="primary" @click="handleEdit(row)" />
+              <AdminRowAction v-if="!authStore.isDelegatedAdmin || row.role === 'user'" :label="t('common.edit')" icon="edit" tone="primary" @click="handleEdit(row)" />
               <AdminRowAction
-                v-if="row.role !== 'admin'"
+                v-if="row.role === 'user'"
                 :label="row.status === 'active' ? t('admin.users.disable') : t('admin.users.enable')"
                 :icon="row.status === 'active' ? 'ban' : 'checkCircle'"
                 :tone="row.status === 'active' ? 'warning' : 'success'"
                 @click="handleToggleStatus(row)"
               />
-              <UDropdownMenu :items="rowMenuItems(row)" :content="{ align: 'end' }">
+              <UDropdownMenu v-if="!authStore.isDelegatedAdmin || row.role === 'user'" :items="rowMenuItems(row)" :content="{ align: 'end' }">
                 <AdminRowAction :label="t('common.more')" icon="more" />
               </UDropdownMenu>
             </div>
@@ -482,6 +486,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
 import { useTableSelection } from '@/composables/useTableSelection'
 import { formatDateTime } from '@/utils/format'
@@ -525,6 +530,7 @@ import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
 import { useStepUp, isStepUpRequired, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 
 const appStore = useAppStore()
+const authStore = useAuthStore()
 // 删号属不可逆敏感操作：后端要求 step-up 二次验证，这里负责弹码并重试一次。
 const stepUp = useStepUp()
 
@@ -1210,7 +1216,8 @@ const rowMenuItems = (user: AdminUser): DropdownMenuItem[][] => {
       }
     ]
   ]
-  if (user.role !== 'admin') {
+  if (authStore.isDelegatedAdmin) groups.pop() // Account recovery stays primary-only.
+  if (user.role === 'user') {
     groups.push([{ label: t('common.delete'), icon: 'i-lucide-trash', color: 'error', onSelect: () => handleDelete(user) }])
   }
   return groups

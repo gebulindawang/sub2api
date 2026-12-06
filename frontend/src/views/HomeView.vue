@@ -3,7 +3,7 @@
   <div v-if="hasHomeContent" class="min-h-dvh">
     <!-- iframe mode -->
     <iframe
-      v-if="isHomeContentUrl"
+      v-if="isHomeContentUrl && safeHomeUrl"
       :src="safeHomeUrl"
       sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads allow-modals"
       referrerpolicy="no-referrer"
@@ -226,7 +226,7 @@
         tabindex="-1"
         aria-labelledby="home-intro-title"
       >
-        <div class="home-hero-art" aria-hidden="true"></div>
+        <HomeGatewayArt />
         <div class="home-chapter-inner home-hero-inner">
           <div data-home-reveal class="home-hero-copy">
             <p class="home-eyebrow">{{ t('home.chapters.gateway') }}</p>
@@ -263,34 +263,84 @@
         data-testid="home-status"
         data-home-chapter
         tabindex="-1"
-        aria-labelledby="home-providers-title"
+        aria-labelledby="home-ecosystem-title"
       >
         <div class="home-chapter-inner home-models-inner">
-          <div class="home-model-layout">
-            <div data-home-reveal class="home-section-copy">
-              <p class="home-eyebrow">{{ t('home.chapters.models') }}</p>
-              <h2 id="home-providers-title" class="home-section-title">{{ t('home.providers.title') }}</h2>
-              <p class="home-section-description">{{ t('home.providers.description') }}</p>
-              <UButton
-                v-if="showModelPlazaEntry"
-                to="/model-plaza"
-                color="neutral"
-                variant="outline"
-                class="home-secondary-button mt-6"
-              >{{ t('nav.modelPlaza') }}</UButton>
+          <div data-home-reveal class="home-ecosystem-heading">
+            <div class="home-section-copy">
+              <h2 id="home-ecosystem-title" class="home-section-title">{{ t('home.ecosystem.title') }}</h2>
+              <p class="home-section-description">{{ t('home.ecosystem.subtitle') }}</p>
+            </div>
+            <UButton
+              v-if="showModelPlazaEntry"
+              to="/model-plaza"
+              color="neutral"
+              variant="outline"
+              class="home-secondary-button"
+            >{{ t('nav.modelPlaza') }}</UButton>
+          </div>
+
+          <div data-home-reveal class="home-reveal-later">
+            <div class="home-client-rail" data-testid="home-client-rail" :data-scroll-paused="clientScrollPaused || undefined">
+              <div
+                v-for="row in homeClientRows"
+                :key="row.id"
+                class="home-client-viewport"
+                :class="{ 'home-client-viewport--reverse': row.id === 'apps' }"
+              >
+                <div class="home-client-track">
+                  <ul
+                    v-for="copy in 2"
+                    :key="copy"
+                    class="home-client-items"
+                    :class="{ 'home-client-items--duplicate': copy === 2 }"
+                    :aria-label="copy === 1 ? t(row.label) : undefined"
+                    :aria-hidden="copy === 2 ? 'true' : undefined"
+                  >
+                    <li v-for="client in row.items" :key="client.id">
+                      <router-link
+                        :to="{ path: '/docs', query: { page: 'agent-setup', agent: client.guideId } }"
+                        :tabindex="copy === 2 ? -1 : undefined"
+                        class="home-client-link"
+                      >
+                        <AgentBrandIcon :icon-key="client.iconKey" :platform="client.platform" size="sm" />
+                        <span>{{ client.name }}</span>
+                      </router-link>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="home-client-scroll-toggle"
+                :aria-label="t('home.ecosystem.pauseScroll')"
+                :aria-pressed="clientScrollPaused"
+                @click="clientScrollPaused = !clientScrollPaused"
+              >
+                <UIcon v-if="clientScrollPaused" name="i-lucide-play" class="size-4" aria-hidden="true" />
+                <UIcon v-else name="i-lucide-pause" class="size-4" aria-hidden="true" />
+              </button>
             </div>
 
-            <div data-home-reveal data-testid="home-provider-list" class="home-provider-groups home-reveal-later">
-              <div v-for="group in providerGroups" :key="group.id" class="home-provider-group">
-                <h3 class="home-provider-heading">{{ group.label }}</h3>
-                <ul class="home-provider-list" :class="{ 'home-provider-list--international': group.id === 'international' }">
-                  <li v-for="provider in group.items" :key="provider.key" class="home-provider-item">
-                    <PlatformIcon v-if="provider.platform" :platform="provider.platform" size="md" aria-hidden="true" />
-                    <span v-else class="home-provider-mark" aria-hidden="true">{{ provider.mark }}</span>
-                    <span>{{ provider.name }}</span>
-                  </li>
-                </ul>
-              </div>
+            <div class="home-actions home-direct-import">
+              <span>{{ t('home.ecosystem.directImport') }}</span>
+              <router-link
+                v-if="!hideCcsImport"
+                :to="isAuthenticated ? '/connect/cc-switch' : '/docs?page=agent-setup#site-ccswitch-workflow'"
+                data-testid="home-direct-import-ccswitch"
+                class="home-secondary-button"
+              >
+                <AgentBrandIcon icon-key="ccswitch" size="sm" />
+                <span>CC Switch</span>
+              </router-link>
+              <router-link
+                :to="isAuthenticated ? '/connect/magpie' : '/docs?page=agent-setup'"
+                data-testid="home-direct-import-magpie"
+                class="home-secondary-button"
+              >
+                <AgentBrandIcon icon-key="magpie" size="sm" />
+                <span>magpie</span>
+              </router-link>
             </div>
           </div>
 
@@ -303,6 +353,34 @@
               </li>
             </ul>
           </div>
+
+          <details v-if="plazaPricingRows.length" class="home-pricing" data-testid="home-pricing-preview">
+            <summary>{{ t('home.pricing.title') }}</summary>
+            <p>{{ t('home.pricing.subtitle') }}</p>
+            <div class="home-pricing-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">{{ t('home.pricing.model') }}</th>
+                    <th scope="col">{{ t('home.pricing.input') }}</th>
+                    <th scope="col" class="home-pricing-cache">{{ t('home.pricing.cacheRead') }}</th>
+                    <th scope="col">{{ t('home.pricing.output') }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="row in plazaPricingRows" :key="row.name">
+                    <th scope="row">
+                      <PlatformIcon :platform="row.platform" size="sm" aria-hidden="true" />
+                      <span>{{ row.name }}</span>
+                    </th>
+                    <td>{{ row.inputPerMillion }}</td>
+                    <td class="home-pricing-cache">{{ row.cacheReadPerMillion }}</td>
+                    <td>{{ row.outputPerMillion }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </details>
         </div>
       </section>
 
@@ -349,22 +427,71 @@
               <Icon name="terminal" size="sm" aria-hidden="true" />
               {{ t('home.chapters.requestExample') }}
             </div>
-            <div v-for="example in examples" :key="example.field" class="home-code-block">
+            <div class="home-code-block">
               <div class="home-code-toolbar">
-                <span>{{ example.label }}</span>
+                <span>Base URL</span>
                 <UButton
-                  :data-testid="`home-copy-${example.testId}`"
+                  data-testid="home-copy-base-url"
                   size="xs"
                   color="neutral"
                   variant="ghost"
-                  :icon="copiedField === example.field ? 'i-lucide-check' : 'i-lucide-copy'"
-                  :aria-label="copiedField === example.field ? t('common.copied') : t('common.copy')"
-                  @click="copyExample(example.field, example.value)"
+                  :icon="copiedField === 'baseUrl' ? 'i-lucide-check' : 'i-lucide-copy'"
+                  :aria-label="copiedField === 'baseUrl' ? t('common.copied') : t('common.copy')"
+                  @click="copyExample('baseUrl', sdkBaseUrl)"
                 >
-                  <span aria-live="polite">{{ copiedField === example.field ? t('common.copied') : t('common.copy') }}</span>
+                  <span aria-live="polite">{{ copiedField === 'baseUrl' ? t('common.copied') : t('common.copy') }}</span>
                 </UButton>
               </div>
-              <pre :data-testid="`home-${example.testId}-example`"><code>{{ example.value }}</code></pre>
+              <pre data-testid="home-base-url-example"><code>{{ sdkBaseUrl }}</code></pre>
+            </div>
+            <div class="home-code-block">
+              <div class="home-code-toolbar">
+                <div role="group" :aria-label="t('home.quickStart.request.protocolLabel')" class="home-code-options" data-testid="home-code-protocols">
+                  <button
+                    v-for="protocol in codeProtocols"
+                    :key="protocol.id"
+                    :data-testid="`home-code-proto-${protocol.id}`"
+                    :aria-pressed="activeCodeProtocol === protocol.id"
+                    type="button"
+                    @click="activeCodeProtocol = protocol.id"
+                  >{{ protocol.label }}</button>
+                </div>
+                <button
+                  v-if="activeProtocolEndpointUrl"
+                  type="button"
+                  data-testid="home-code-endpoint-copy"
+                  :aria-label="copiedField === 'endpoint' ? t('common.copied') : t('home.quickStart.request.copyEndpoint')"
+                  class="home-code-endpoint"
+                  @click="copyExample('endpoint', activeProtocolEndpointUrl)"
+                >
+                  <span class="min-w-0 wrap-anywhere">{{ activeProtocolEndpointPath }}</span>
+                  <Icon :name="copiedField === 'endpoint' ? 'check' : 'copy'" size="xs" class="shrink-0" aria-hidden="true" />
+                </button>
+              </div>
+              <div class="home-code-toolbar">
+                <div role="group" :aria-label="t('home.quickStart.request.languageLabel')" class="home-code-options" data-testid="home-code-languages">
+                  <button
+                    v-for="language in codeLanguages"
+                    :key="language.id"
+                    :data-testid="`home-code-lang-${language.id}`"
+                    :aria-pressed="activeCodeLang === language.id"
+                    type="button"
+                    @click="activeCodeLang = language.id"
+                  >{{ language.label }}</button>
+                </div>
+                <UButton
+                  data-testid="home-copy-request"
+                  size="xs"
+                  color="neutral"
+                  variant="ghost"
+                  :icon="copiedField === 'request' ? 'i-lucide-check' : 'i-lucide-copy'"
+                  :aria-label="copiedField === 'request' ? t('common.copied') : t('common.copy')"
+                  @click="copyExample('request', requestExample)"
+                >
+                  <span aria-live="polite">{{ copiedField === 'request' ? t('common.copied') : t('common.copy') }}</span>
+                </UButton>
+              </div>
+              <pre data-testid="home-request-example"><code>{{ requestExample }}</code></pre>
             </div>
           </div>
         </div>
@@ -414,15 +541,29 @@
           </ul>
 
           <div data-home-reveal class="home-ccs home-reveal-later">
-            <AgentBrandIcon icon-key="ccswitch" size="sm" class="shrink-0" />
-            <p>{{ t('home.agentSetup.ccSwitchStrip') }}</p>
-            <UButton
-              data-testid="home-agent-setup-ccs"
-              to="/docs?page=agent-setup#site-ccswitch-workflow"
-              color="neutral"
-              variant="outline"
-              class="home-secondary-button"
-            >{{ t('home.agentSetup.openCcSwitchGuide') }}</UButton>
+            <div class="home-connect-icons">
+              <AgentBrandIcon v-if="!hideCcsImport" icon-key="ccswitch" size="sm" />
+              <AgentBrandIcon icon-key="magpie" size="sm" />
+            </div>
+            <p>{{ hideCcsImport ? t('home.ecosystem.directImport') : t('home.agentSetup.ccSwitchStrip') }}</p>
+            <div v-if="isAuthenticated || !hideCcsImport" class="home-connect-actions">
+              <UButton
+                v-if="isAuthenticated"
+                data-testid="home-agent-setup-magpie"
+                to="/connect/magpie"
+                color="neutral"
+                variant="outline"
+                class="home-secondary-button"
+              >{{ t('home.agentSetup.openMagpieConnect') }}</UButton>
+              <UButton
+                v-if="!hideCcsImport"
+                data-testid="home-agent-setup-ccs"
+                to="/docs?page=agent-setup#site-ccswitch-workflow"
+                color="neutral"
+                variant="outline"
+                class="home-secondary-button"
+              >{{ t('home.agentSetup.openCcSwitchGuide') }}</UButton>
+            </div>
           </div>
         </div>
       </section>
@@ -465,7 +606,8 @@ import Icon from '@/components/icons/Icon.vue'
 import PlatformIcon from '@/components/common/PlatformIcon.vue'
 import AgentBrandIcon from '@/components/docs/AgentBrandIcon.vue'
 import LegalFooterLinks from '@/components/legal/LegalFooterLinks.vue'
-import { sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
+import HomeGatewayArt from '@/components/home/HomeGatewayArt.vue'
+import { hasUnsafeControlOrBackslash, sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
 import { sanitizeHtml } from '@/utils/sanitize'
 import { INTERNAL_DOCS_URL, resolveDocsUrl } from '@/utils/docsUrl'
 import { apiSiteRoot } from '@/utils/apiBaseUrl'
@@ -473,7 +615,7 @@ import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/site
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCurrency, formatNumber } from '@/utils/format'
 import { getModelPlaza, type ModelPlazaResponse } from '@/api/modelPlaza'
-import { getHomeAgentHighlights } from '@/data/agentSetupGuides'
+import { getAgentSetupCatalog, getHomeAgentHighlights } from '@/data/agentSetupGuides'
 import type { GroupPlatform } from '@/types'
 
 const i18nContext = useI18n()
@@ -492,7 +634,7 @@ const authStore = useAuthStore()
 const appStore = useAppStore()
 
 // Site settings - directly from appStore (already initialized from injected config)
-const isSubsite = computed(() => appStore.subsiteId > 0)
+const isSubsite = computed(() => appStore.isSubsite)
 const siteName = computed(() =>
   resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
     isSubsite: isSubsite.value,
@@ -511,6 +653,7 @@ const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContac
 const homeContent = computed(() => appStore.cachedPublicSettings?.home_content || '')
 const hasHomeContent = computed(() => homeContent.value.trim().length > 0)
 const compactHomeEnabled = computed(() => appStore.cachedPublicSettings?.compact_home_enabled === true)
+const hideCcsImport = computed(() => appStore.cachedPublicSettings?.hide_ccs_import_button === true)
 const modelPlazaEnabled = computed(() => isFeatureFlagEnabled(FeatureFlags.modelPlaza))
 
 // Check if homeContent is a URL (for iframe display)
@@ -519,7 +662,7 @@ const safeHomeUrl = computed(() => sanitizeUrl(homeContent.value.trim(), { allow
 
 const isHomeContentUrl = computed(() => {
   const content = homeContent.value.trim()
-  return content.startsWith('http://') || content.startsWith('https://')
+  return /^https?:\/\//i.test(content) && Boolean(safeHomeUrl.value)
 })
 
 // Theme
@@ -577,19 +720,80 @@ const docsLink = computed(() => {
 // API examples follow this site: the admin-configured endpoint when set, otherwise the current origin.
 // The configured address is usually written with its /v1 suffix (OpenAI SDK style), so it is reduced to the
 // site root first and /v1 is appended exactly once below; building from it as-is produced .../v1/v1/chat/completions.
+const UNSAFE_ENDPOINT_CHARS_RE = /[\s"'`<>\\$();|&{}!]/
+
+function normalizeEndpointBase(raw: string | null | undefined): string {
+  const candidate = (raw ?? '').trim()
+  if (!candidate || hasUnsafeControlOrBackslash(candidate) || UNSAFE_ENDPOINT_CHARS_RE.test(candidate)) {
+    return ''
+  }
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return ''
+    }
+    parsed.username = ''
+    parsed.password = ''
+    parsed.search = ''
+    parsed.hash = ''
+    const pathname = parsed.pathname === '/' ? '' : parsed.pathname
+    const normalized = apiSiteRoot(`${parsed.origin}${pathname}`)
+    if (!normalized || hasUnsafeControlOrBackslash(normalized) || UNSAFE_ENDPOINT_CHARS_RE.test(normalized)) {
+      return ''
+    }
+    return normalized
+  } catch {
+    return ''
+  }
+}
+
+function browserEndpointOrigin(): string {
+  if (typeof window === 'undefined' || !window.location?.origin) return ''
+  return normalizeEndpointBase(window.location.origin)
+}
+
 const endpointBase = computed(() => {
-  const configured = apiSiteRoot(
-    resolveEffectiveApiBaseUrl(appStore.apiBaseUrl || appStore.cachedPublicSettings?.api_base_url, {
+  const effective = resolveEffectiveApiBaseUrl(
+    appStore.apiBaseUrl || appStore.cachedPublicSettings?.api_base_url,
+    {
       isSubsite: isSubsite.value,
       subsiteDomain: appStore.subsiteDomain,
-    }),
+    },
   )
-  if (configured) return configured
-  if (typeof window !== 'undefined') return window.location.origin.replace(/\/+$/, '')
-  return ''
+  return normalizeEndpointBase(effective) || browserEndpointOrigin()
 })
 const sdkBaseUrl = computed(() => (endpointBase.value ? `${endpointBase.value}/v1` : ''))
 const homeAgentHighlights = computed(() => getHomeAgentHighlights(activeLocale.value, endpointBase.value || 'http://localhost'))
+const clientScrollPaused = ref(false)
+
+type HomeClient = { id: string; guideId: string; name: string; iconKey: string; platform?: GroupPlatform }
+
+const homeClientRows = computed(() => {
+  const catalog = getAgentSetupCatalog(activeLocale.value, endpointBase.value || 'http://localhost')
+  const guides = new Map([...catalog.agents, ...catalog.mobileAgents].map(guide => [guide.id, guide]))
+  const clients = (ids: string[]): HomeClient[] => ids.flatMap(id => {
+    const guide = guides.get(id)
+    return guide ? [{ id, guideId: id, name: guide.name, iconKey: guide.iconKey, platform: 'platform' in guide ? guide.platform : undefined }] : []
+  })
+
+  return [
+    {
+      id: 'coding',
+      label: 'home.ecosystem.coding',
+      items: [
+        ...clients(['codex', 'claude-code']),
+        { id: 'deepseek-harness', guideId: 'ccswitch-ecosystem', name: 'DeepSeek Harness', iconKey: 'deepseek-harness' },
+        { id: 'pi', guideId: 'ccswitch-ecosystem', name: 'Pi', iconKey: 'pi' },
+        ...clients(['gemini-cli', 'opencode', 'grok-build', 'openclaw']),
+      ],
+    },
+    {
+      id: 'apps',
+      label: 'home.ecosystem.apps',
+      items: clients(['cursor', 'vscode', 'claude-desktop', 'chatbox', 'kelivo', 'rikkahub', 'cherry-studio-mobile']),
+    },
+  ] satisfies { id: string; label: string; items: HomeClient[] }[]
+})
 
 // Model plaza doubles as the public source for model/platform counts. It is only fetched when
 // the feature is on and anonymous visitors are allowed to read it; any failure simply hides the
@@ -657,66 +861,231 @@ const stats = computed<HomeStat[]>(() => {
   return items
 })
 
-type HomeProvider = {
-  key: string
-  platform: GroupPlatform | null
+interface HomePricingRow {
   name: string
-  region: 'domestic' | 'international'
-  mark: string
+  platform: GroupPlatform
+  inputRaw: number
+  inputPerMillion: string
+  cacheReadPerMillion: string
+  outputPerMillion: string
 }
 
-const providers = computed<HomeProvider[]>(() => {
-  const isChinese = activeLocale.value.startsWith('zh')
-  return [
-    { key: 'deepseek', platform: 'deepseek', name: 'DeepSeek', region: 'domestic', mark: 'D' },
-    { key: 'qwen', platform: null, name: isChinese ? '通义千问' : 'Qwen', region: 'domestic', mark: 'Q' },
-    { key: 'kimi', platform: 'kimi', name: 'Kimi', region: 'domestic', mark: 'K' },
-    { key: 'glm', platform: 'zhipu', name: isChinese ? 'GLM / 智谱' : 'GLM', region: 'domestic', mark: 'Z' },
-    { key: 'minimax', platform: 'minimax', name: 'MiniMax', region: 'domestic', mark: 'M' },
-    {
-      key: 'hunyuan', platform: null, name: isChinese ? '腾讯混元' : 'Tencent Hunyuan',
-      region: 'domestic', mark: 'H',
-    },
-    { key: 'claude', platform: 'anthropic', name: t('home.providers.claude'), region: 'international', mark: 'C' },
-    { key: 'gpt', platform: 'openai', name: 'GPT', region: 'international', mark: 'G' },
-    { key: 'gemini', platform: 'gemini', name: t('home.providers.gemini'), region: 'international', mark: 'G' },
-    { key: 'grok', platform: 'grok', name: 'Grok', region: 'international', mark: 'X' },
-  ]
+function formatMillionPrice(perToken: number | null | undefined, multiplier: number): string {
+  if (perToken == null || !Number.isFinite(perToken) || perToken < 0) return '—'
+  const perMillion = perToken * 1_000_000 * multiplier
+  if (perMillion === 0) return '$0.00'
+  if (perMillion >= 0.1) return `$${perMillion.toFixed(2)}`
+  if (perMillion >= 0.01) return `$${perMillion.toFixed(3).replace(/0$/, '')}`
+  return `$${perMillion.toFixed(4).replace(/0+$/, '').replace(/\.$/, '.00')}`
+}
+
+const plazaPricingRows = computed<HomePricingRow[]>(() => {
+  const groups = plaza.value?.groups ?? []
+  if (!groups.length) return []
+  const bestByModel = new Map<string, HomePricingRow>()
+  for (const group of groups) {
+    const mult = Number(group.user_rate_multiplier ?? group.rate_multiplier ?? 1)
+    if (!Number.isFinite(mult) || mult <= 0) continue
+    for (const model of group.models ?? []) {
+      const inputToken = model.pricing?.input_price ?? model.official_pricing?.input_price ?? null
+      const outputToken = model.pricing?.output_price ?? model.official_pricing?.output_price ?? null
+      const cacheToken = model.pricing?.cache_read_price ?? model.official_pricing?.cache_read_price ?? null
+      if (inputToken == null || outputToken == null || !Number.isFinite(inputToken) || !Number.isFinite(outputToken)) {
+        continue
+      }
+      const effectiveInput = inputToken * mult
+      const prev = bestByModel.get(model.name)
+      if (!prev || effectiveInput < prev.inputRaw) {
+        const plat = (model.platform || group.platform || 'openai') as GroupPlatform
+        bestByModel.set(model.name, {
+          name: model.name,
+          platform: plat,
+          inputRaw: effectiveInput,
+          inputPerMillion: formatMillionPrice(inputToken, mult),
+          cacheReadPerMillion: formatMillionPrice(cacheToken, mult),
+          outputPerMillion: formatMillionPrice(outputToken, mult),
+        })
+      }
+    }
+  }
+  return Array.from(bestByModel.values()).slice(0, 8)
 })
-const providerGroups = computed(() => [
-  { id: 'domestic', label: t('home.providers.domestic'), items: providers.value.filter((provider) => provider.region === 'domestic') },
-  { id: 'international', label: t('home.providers.global'), items: providers.value.filter((provider) => provider.region === 'international') },
-])
+
+type CodeProtocol = 'openai' | 'anthropic' | 'gemini'
+type CodeLanguage = 'curl' | 'python' | 'javascript'
+
+const codeProtocols: Array<{ id: CodeProtocol; label: string }> = [
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'anthropic', label: 'Anthropic' },
+  { id: 'gemini', label: 'Gemini' },
+]
+
+const codeLanguages: Array<{ id: CodeLanguage; label: string }> = [
+  { id: 'curl', label: 'cURL' },
+  { id: 'python', label: 'Python' },
+  { id: 'javascript', label: 'JavaScript' },
+]
+
+const activeCodeProtocol = ref<CodeProtocol>('openai')
+const activeCodeLang = ref<CodeLanguage>('curl')
+
+const activeProtocolModelId = computed(() => {
+  const protocol = activeCodeProtocol.value
+  if (protocol === 'openai') return exampleModelId.value
+  for (const group of plaza.value?.groups ?? []) {
+    for (const model of group.models ?? []) {
+      const platform = (model.platform || group.platform || '').toLowerCase()
+      if (platform === protocol && model.name) return model.name
+    }
+  }
+  return 'YOUR_MODEL_ID'
+})
+
+const activeProtocolPath = computed(() => {
+  if (activeCodeProtocol.value === 'anthropic') return '/v1/messages'
+  if (activeCodeProtocol.value === 'gemini') {
+    const model = encodeURIComponent(activeProtocolModelId.value).replace(/[!'()*]/g, (char) => (
+      `%${char.charCodeAt(0).toString(16).toUpperCase()}`
+    ))
+    return `/v1beta/models/${model}:generateContent`
+  }
+  return '/v1/chat/completions'
+})
+const activeProtocolEndpointPath = computed(() => `POST ${activeProtocolPath.value}`)
+const activeProtocolEndpointUrl = computed(() => (
+  endpointBase.value ? `${endpointBase.value}${activeProtocolPath.value}` : ''
+))
 
 // First request example: real field names, the site's real endpoint, and a model ID that this
-// site actually lists when the plaza is available.
+// site actually lists when the plaza is available. Default (OpenAI + cURL) preserves existing contract.
 const requestExample = computed(() => {
   const base = endpointBase.value
   if (!base) return ''
+  const model = activeProtocolModelId.value
+  const modelLiteral = JSON.stringify(model)
+  const url = activeProtocolEndpointUrl.value
+
+  if (activeCodeProtocol.value === 'openai') {
+    if (activeCodeLang.value === 'python') {
+      return [
+        'from openai import OpenAI',
+        '',
+        `client = OpenAI(base_url="${base}/v1", api_key="YOUR_API_KEY")`,
+        'resp = client.chat.completions.create(',
+        `    model=${modelLiteral},`,
+        '    messages=[{"role": "user", "content": "Hello!"}],',
+        ')',
+        'print(resp.choices[0].message.content)',
+      ].join('\n')
+    }
+    if (activeCodeLang.value === 'javascript') {
+      return [
+        'import OpenAI from "openai";',
+        '',
+        `const client = new OpenAI({ baseURL: "${base}/v1", apiKey: process.env.API_KEY });`,
+        'const resp = await client.chat.completions.create({',
+        `  model: ${modelLiteral},`,
+        '  messages: [{ role: "user", content: "Hello!" }],',
+        '});',
+        'console.log(resp.choices[0].message.content);',
+      ].join('\n')
+    }
+    const body = JSON.stringify({
+      model,
+      messages: [{ role: 'user', content: 'Hello!' }],
+    })
+    return [
+      `curl ${url} \\`,
+      '  -H "Authorization: Bearer $API_KEY" \\',
+      '  -H "Content-Type: application/json" \\',
+      `  -d '${body.replace(/'/g, "'\"'\"'")}'`,
+    ].join('\n')
+  }
+
+  if (activeCodeProtocol.value === 'anthropic') {
+    if (activeCodeLang.value === 'python') {
+      return [
+        'import anthropic',
+        '',
+        `client = anthropic.Anthropic(base_url="${base}", api_key="YOUR_API_KEY")`,
+        'msg = client.messages.create(',
+        `    model=${modelLiteral},`,
+        '    max_tokens=1024,',
+        '    messages=[{"role": "user", "content": "Hello!"}],',
+        ')',
+        'print(msg.content[0].text)',
+      ].join('\n')
+    }
+    if (activeCodeLang.value === 'javascript') {
+      return [
+        'import Anthropic from "@anthropic-ai/sdk";',
+        '',
+        `const client = new Anthropic({ baseURL: "${base}", apiKey: process.env.API_KEY });`,
+        'const msg = await client.messages.create({',
+        `  model: ${modelLiteral},`,
+        '  max_tokens: 1024,',
+        '  messages: [{ role: "user", content: "Hello!" }],',
+        '});',
+        'console.log(msg.content[0]);',
+      ].join('\n')
+    }
+    const body = JSON.stringify({
+      model,
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'Hello!' }],
+    })
+    return [
+      `curl ${url} \\`,
+      '  -H "x-api-key: $API_KEY" \\',
+      '  -H "anthropic-version: 2023-06-01" \\',
+      '  -H "Content-Type: application/json" \\',
+      `  -d '${body.replace(/'/g, "'\"'\"'")}'`,
+    ].join('\n')
+  }
+
+  // Gemini native
+  if (activeCodeLang.value === 'python') {
+    return [
+      'from google import genai',
+      '',
+      'client = genai.Client(',
+      '    api_key="YOUR_API_KEY",',
+      `    http_options={"base_url": "${base}"},`,
+      ')',
+      `resp = client.models.generate_content(model=${modelLiteral}, contents="Hello!")`,
+      'print(resp.text)',
+    ].join('\n')
+  }
+  if (activeCodeLang.value === 'javascript') {
+    return [
+      'import { GoogleGenAI } from "@google/genai";',
+      '',
+      'const ai = new GoogleGenAI({',
+      '  apiKey: process.env.API_KEY,',
+      `  httpOptions: { baseUrl: "${base}" },`,
+      '});',
+      `const resp = await ai.models.generateContent({ model: ${modelLiteral}, contents: "Hello!" });`,
+      'console.log(resp.text);',
+    ].join('\n')
+  }
   const body = JSON.stringify({
-    model: exampleModelId.value,
-    messages: [{ role: 'user', content: 'Hello!' }],
+    contents: [{ parts: [{ text: 'Hello!' }] }],
   })
   return [
-    `curl ${base}/v1/chat/completions \\`,
-    '  -H "Authorization: Bearer $API_KEY" \\',
+    `curl "${url}" \\`,
+    '  -H "x-goog-api-key: $API_KEY" \\',
     '  -H "Content-Type: application/json" \\',
-    `  -d '${body}'`,
+    `  -d '${body.replace(/'/g, "'\"'\"'")}'`,
   ].join('\n')
 })
-
-const examples = computed(() => [
-  { field: 'baseUrl' as const, testId: 'base-url', label: 'Base URL', value: sdkBaseUrl.value },
-  { field: 'request' as const, testId: 'request', label: 'cURL', value: requestExample.value },
-])
 
 // Copy feedback lives on the button itself (icon + label) so it is visible without a toast in
 // the corner; useClipboard also surfaces the site's standard success toast.
 const { copyToClipboard } = useClipboard()
-const copiedField = ref<'' | 'baseUrl' | 'request'>('')
+const copiedField = ref<'' | 'baseUrl' | 'request' | 'endpoint'>('')
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
-async function copyExample(field: 'baseUrl' | 'request', text: string) {
+async function copyExample(field: 'baseUrl' | 'request' | 'endpoint', text: string) {
   if (!text) return
   const ok = await copyToClipboard(text)
   if (!ok) return
@@ -765,9 +1134,9 @@ onMounted(() => {
   void loadPlazaStats()
 })
 
-// Settings may arrive after mount (no injected config); fetch the figures once the flag is known.
-watch(modelPlazaEnabled, (enabled) => {
-  if (enabled) void loadPlazaStats()
+// Settings and authentication may change after mount.
+watch(showModelPlazaEntry, (visible) => {
+  if (visible) void loadPlazaStats()
 })
 </script>
 
@@ -952,15 +1321,6 @@ watch(modelPlazaEnabled, (enabled) => {
   padding-bottom: 5rem;
   color: #f2f6ff;
 }
-.home-hero-art {
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background:
-    linear-gradient(90deg, #080e18 1%, rgb(8 14 24 / 83%) 25%, rgb(8 14 24 / 25%) 59%, transparent 86%),
-    linear-gradient(0deg, #080e18 0%, transparent 22%),
-    url('@/assets/home-hero-gateway.png') center 60% / cover no-repeat;
-}
 .home-hero-copy { max-width: 47rem; }
 .home-eyebrow {
   margin: 0 0 1.25rem;
@@ -1026,6 +1386,20 @@ watch(modelPlazaEnabled, (enabled) => {
   --home-line: rgb(187 213 247 / 32%);
   --home-surface-raised: #15283e;
 }
+@media (max-width: 640px) {
+  .home-hero .home-secondary-button:not(:hover) { background: rgb(8 14 24 / 72%); }
+}
+.home-direct-import {
+  margin-top: 1rem;
+  color: var(--home-muted);
+  font-size: .875rem;
+}
+.home-direct-import .home-secondary-button {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  padding-inline: .8rem;
+}
 .home-next-chapter {
   position: absolute;
   top: calc(100% + clamp(1.25rem, 5vh, 3.25rem));
@@ -1057,57 +1431,112 @@ watch(modelPlazaEnabled, (enabled) => {
 .home-models {
   background: radial-gradient(ellipse at 75% 30%, color-mix(in srgb, var(--home-accent) 12%, transparent), transparent 52%), var(--home-bg);
 }
-.home-model-layout, .home-quick-layout {
+.home-quick-layout {
   display: grid;
   grid-template-columns: minmax(0, .82fr) minmax(0, 1.18fr);
   align-items: center;
   gap: clamp(2rem, 5vw, 5rem);
 }
-.home-provider-groups, .home-code {
+.home-code {
   overflow: hidden;
   border: 1px solid var(--home-line);
   border-radius: 1rem;
   background: var(--home-surface);
 }
-.home-provider-group { padding: clamp(.9rem, 2.1vw, 1.55rem); }
-.home-provider-group + .home-provider-group { border-top: 1px solid var(--home-line); }
-.home-provider-heading {
-  margin: 0 0 .75rem;
-  color: var(--home-muted);
-  font-size: .875rem;
-  font-weight: 600;
+.home-ecosystem-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 1.25rem;
 }
-.home-provider-list {
+.home-client-rail {
+  --home-client-gap: .65rem;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: .55rem;
+  gap: .7rem;
+  margin-top: clamp(1.35rem, 4vh, 2.4rem);
+  padding: .9rem 0 .45rem;
+  border-block: 1px solid var(--home-line);
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--home-accent) 6%, transparent), transparent);
+}
+.home-client-viewport { min-width: 0; overflow: clip; }
+.home-client-track { display: flex; width: max-content; }
+.home-client-items {
+  display: flex;
+  flex: 1 0 auto;
+  justify-content: space-between;
+  gap: var(--home-client-gap);
   margin: 0;
-  padding: 0;
+  padding: .2rem var(--home-client-gap) .2rem 0;
   list-style: none;
 }
-.home-provider-item {
+.home-client-link {
   display: flex;
-  min-height: 3.15rem;
-  padding: .5rem .65rem;
+  min-height: 2.9rem;
   align-items: center;
   gap: .55rem;
+  padding: .5rem .8rem;
   border: 1px solid var(--home-line);
-  border-radius: .55rem;
+  border-radius: .65rem;
   background: var(--home-surface-raised);
-  font-size: .9rem;
+  color: var(--home-ink);
+  font-size: .875rem;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
-.home-provider-item > :first-child { flex: none; }
-.home-provider-mark {
-  display: grid;
-  width: 1.4rem;
-  height: 1.4rem;
-  place-items: center;
-  border-radius: .35rem;
-  background: color-mix(in srgb, var(--home-accent) 16%, transparent);
+.home-client-link:is(:hover, :focus-visible) {
+  border-color: var(--home-accent);
   color: var(--home-accent);
-  font-size: .75rem;
+}
+.home-client-link:focus-visible, .home-client-scroll-toggle:focus-visible {
+  outline: 2px solid var(--home-accent);
+  outline-offset: -3px;
+}
+.home-client-scroll-toggle {
+  display: grid;
+  width: 2rem;
+  height: 2rem;
+  place-items: center;
+  justify-self: end;
+  border-radius: .35rem;
+  color: var(--home-muted);
+}
+.home-client-scroll-toggle:hover, .home-client-scroll-toggle[aria-pressed='true'] {
+  background: var(--home-surface-raised);
+  color: var(--home-accent);
+}
+@media (min-width: 900px) and (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .home-client-viewport { mask-image: linear-gradient(90deg, transparent, black 3.5%, black 96.5%, transparent); }
+  .home-client-track {
+    min-width: 200%;
+    animation: home-client-scroll 38s linear infinite;
+  }
+  .home-client-viewport--reverse .home-client-track {
+    animation-direction: reverse;
+    animation-duration: 44s;
+  }
+  .home-client-viewport:is(:hover, :focus-within) .home-client-track,
+  [data-scroll-paused] .home-client-track { animation-play-state: paused; }
+  .home-client-viewport:has(:focus-visible) {
+    overflow-x: auto;
+    mask-image: none;
+  }
+  .home-client-viewport:has(:focus-visible) .home-client-track {
+    min-width: 0;
+    animation: none;
+  }
+  .home-client-viewport:has(:focus-visible) .home-client-items--duplicate { display: none; }
+}
+@keyframes home-client-scroll {
+  to { transform: translateX(-50%); }
+}
+@media (max-width: 899px), (hover: none), (pointer: coarse), (prefers-reduced-motion: reduce) {
+  .home-client-viewport {
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: thin;
+  }
+  .home-client-items--duplicate, .home-client-scroll-toggle { display: none; }
 }
 .home-stats {
   margin-top: clamp(1.75rem, 5vh, 3.2rem);
@@ -1145,7 +1574,24 @@ watch(modelPlazaEnabled, (enabled) => {
   overflow-wrap: anywhere;
 }
 .home-stat-list [data-stat-label] { margin-top: .3rem; color: var(--home-muted); font-size: .875rem; }
-.home-stat-preview { margin-top: .2rem; color: var(--home-muted); font-size: .75rem; }
+.home-pricing { margin-top: 1.2rem; border-top: 1px solid var(--home-line); }
+.home-pricing summary { padding-block: .8rem; color: var(--home-accent); cursor: pointer; }
+.home-pricing summary:focus-visible { outline: 2px solid var(--home-accent); }
+.home-pricing p { margin: 0 0 .6rem; color: var(--home-muted); font-size: .875rem; }
+.home-pricing-scroll { overflow-x: auto; }
+.home-pricing table { width: 100%; border-collapse: collapse; font-size: .875rem; }
+.home-pricing :is(th, td) {
+  padding: .55rem .75rem;
+  border-bottom: 1px solid var(--home-line);
+  text-align: right;
+}
+.home-pricing th:first-child { text-align: left; overflow-wrap: anywhere; }
+.home-pricing tbody th > :first-child { display: inline-block; margin-right: .4rem; }
+.home-pricing td { white-space: nowrap; font-variant-numeric: tabular-nums; }
+@media (max-width: 540px) {
+  .home-pricing :is(th, td) { padding-inline: .35rem; }
+  .home-pricing-cache { display: none; }
+}
 
 .home-quickstart {
   background: radial-gradient(ellipse at 15% 85%, color-mix(in srgb, var(--home-accent) 9%, transparent), transparent 53%), var(--home-bg);
@@ -1191,9 +1637,36 @@ watch(modelPlazaEnabled, (enabled) => {
   font-weight: 650;
 }
 .home-code-toolbar {
+  flex-wrap: wrap;
   justify-content: space-between;
   color: var(--home-muted);
   font: .875rem var(--font-mono, monospace);
+}
+.home-code-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem;
+}
+.home-code-options button, .home-code-endpoint {
+  min-height: 2.25rem;
+  padding: .25rem .45rem;
+  border-radius: .4rem;
+  font-size: .8125rem;
+}
+.home-code-options button:is([aria-pressed="true"], :hover), .home-code-endpoint:hover {
+  color: var(--home-ink);
+  background: var(--home-surface-raised);
+}
+.home-code-options button[aria-pressed="true"] {
+  box-shadow: inset 0 -2px var(--home-accent);
+}
+.home-code-endpoint {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: .45rem;
+  border: 1px solid var(--home-line);
+  text-align: left;
 }
 .home-code-block + .home-code-block { border-top: 1px solid var(--home-line); }
 .home-code pre {
@@ -1280,8 +1753,13 @@ watch(modelPlazaEnabled, (enabled) => {
   border-top: 1px solid var(--home-line);
   color: var(--home-muted);
 }
-.home-ccs p { flex: 1; margin: 0; font-size: .9rem; }
-.home-ccs > :last-child { flex-shrink: 0; }
+.home-ccs p { flex: 1 1 14rem; margin: 0; font-size: .9rem; }
+.home-connect-icons, .home-connect-actions {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+}
+.home-connect-actions { flex-wrap: wrap; }
 
 [data-home-motion] {
   --home-reveal-distance: clamp(1.85rem, 6vh, 3.5rem);
@@ -1311,14 +1789,13 @@ watch(modelPlazaEnabled, (enabled) => {
   .home-project-badge { display: none; }
 }
 @media (min-width: 1101px) {
-  .home-provider-list--international, .home-agent-list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .home-agent-list { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 }
 @media (max-width: 899px) {
   .home-topbar-links, .home-chapter-nav { display: none; }
   .home-chapter { min-height: auto; }
   .home-hero { min-height: 100svh; }
-  .home-hero-art { background-position: center, center, 58% center; }
-  .home-model-layout, .home-quick-layout { grid-template-columns: minmax(0, 1fr); }
+  .home-quick-layout { grid-template-columns: minmax(0, 1fr); }
   .home-agent-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 540px) {
@@ -1327,12 +1804,6 @@ watch(modelPlazaEnabled, (enabled) => {
   .home-topbar-utility { display: none; }
   .home-header-cta { padding-inline: .65rem; }
   .home-hero-title { font-size: clamp(2.45rem, 9.2vw, 3.25rem); }
-  .home-hero-art {
-    background:
-      linear-gradient(180deg, #080e18 0%, rgb(8 14 24 / 73%) 44%, rgb(8 14 24 / 10%) 76%, #080e18 100%),
-      url('@/assets/home-hero-gateway.png') 72% bottom / auto 75% no-repeat;
-  }
-  .home-provider-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .home-tools-heading, .home-ccs { align-items: flex-start; flex-wrap: wrap; }
   .home-agent-list { grid-template-columns: minmax(0, 1fr); }
 }

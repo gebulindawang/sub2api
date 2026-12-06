@@ -350,7 +350,7 @@
               <UBadge v-else-if="primaryGroupId(row) != null" color="neutral" variant="subtle" size="sm" data-test="key-bound-group" :data-group-id="primaryGroupId(row)">#{{ primaryGroupId(row) }}</UBadge>
               <span v-else class="text-sm text-dimmed">{{ t('keys.noGroup') }}</span>
               <UBadge
-                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -397,7 +397,7 @@
                 :show-rate-change="showRateChangeFor(groupForKey(row, primaryGroupId(row)))"
               />
               <UBadge
-                v-if="groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode === 'bonus_only'"
+                v-if="(groupForKey(row, primaryGroupId(row))?.wallet_mode ?? groupForKey(row, primaryGroupId(row))?.self_operated_funding_mode) === 'bonus_only'"
                 color="success"
                 variant="subtle"
                 size="xs"
@@ -1619,7 +1619,24 @@
             :description="t('keys.batchRotate.sealHint')"
             data-test="batch-rotate-seal-checkbox"
           />
-          <div v-if="batchRotateSealEnabled" class="space-y-1.5 pl-6">
+          <form
+            v-if="batchRotateSealEnabled"
+            autocomplete="off"
+            class="space-y-1.5 pl-6"
+            data-test="batch-rotate-seal-form"
+            @submit.prevent="resealRotatedKeys"
+          >
+            <input
+              type="text"
+              name="username"
+              autocomplete="username"
+              :value="authStore.user?.email || ''"
+              readonly
+              tabindex="-1"
+              aria-hidden="true"
+              class="sr-only"
+              data-test="batch-rotate-seal-username"
+            />
             <label for="batch-rotate-seal-password" class="block text-xs font-medium text-default">
               {{ t('keys.seal.passwordLabel') }}
             </label>
@@ -1627,13 +1644,18 @@
               id="batch-rotate-seal-password"
               v-model="batchRotateSealPassword"
               type="password"
+              name="batch-rotate-seal-passphrase"
               autocomplete="current-password"
+              data-lpignore="true"
+              data-1p-ignore="true"
+              data-bwignore="true"
               :disabled="batchRotateSealing"
               class="w-full"
               data-test="batch-rotate-seal-password"
             />
             <div class="flex flex-wrap items-center gap-2">
               <UButton
+                type="button"
                 color="neutral"
                 variant="soft"
                 size="xs"
@@ -1654,7 +1676,7 @@
                 }) }}
               </span>
             </div>
-          </div>
+          </form>
           <p v-if="batchRotateSealError" class="text-xs text-error" role="alert" data-test="batch-rotate-seal-error">
             {{ batchRotateSealError }}
           </p>
@@ -2409,7 +2431,11 @@ const groupStatusClasses = ref<Record<number, string>>({})
 const publicSettings = ref<PublicSettings | null>(null)
 const customEndpoints = ref<CustomEndpoint[]>([])
 const isSubsiteContext = computed(
-  () => appStore.subsiteId > 0 || (publicSettings.value?.subsite_id ?? 0) > 0 || authStore.isSubsiteUser
+  () =>
+    appStore.isSubsite ||
+    Boolean(publicSettings.value?.tenant_isolated) ||
+    (publicSettings.value?.subsite_id ?? 0) > 0 ||
+    authStore.isSubsiteUser
 )
 const effectiveSubsiteDomain = computed(
   () => publicSettings.value?.subsite_domain || appStore.subsiteDomain || ''
@@ -2608,7 +2634,7 @@ const groupOptions = computed(() =>
     signals: group,
     showRateChange: showRateChangeFor(group),
     isSelfOperated: Boolean(group.is_self_operated),
-    selfOperatedFundingMode: group.self_operated_funding_mode ?? null
+    selfOperatedFundingMode: group.wallet_mode ?? group.self_operated_funding_mode ?? null
   }))
 )
 

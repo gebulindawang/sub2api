@@ -67,9 +67,14 @@ export const routes: RouteRecordRaw[] = [
     name: 'AgentSetupRedirect',
     redirect: (to) => {
       const agent = typeof to.params.agent === 'string' && to.params.agent.trim() ? to.params.agent.trim() : ''
+      const rawDevice = typeof to.query.device === 'string' ? to.query.device.trim().toLowerCase() : ''
+      const device = rawDevice === 'desktop' || rawDevice === 'mobile' ? rawDevice : ''
+      const query: Record<string, string> = { page: 'agent-setup' }
+      if (device) query.device = device
+      if (agent) query.agent = agent
       return {
         path: '/docs',
-        query: agent ? { page: 'agent-setup', agent } : { page: 'agent-setup' },
+        query,
         hash: to.hash,
       }
     },
@@ -185,7 +190,8 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: '/auth/subsite-callback',
-    name: 'SubsiteOAuthCallback',
+    alias: '/auth/handoff-callback',
+    name: 'AuthHandoffCallback',
     component: () => import('@/views/auth/SubsiteCallbackView.vue'),
     meta: {
       requiresAuth: false,
@@ -275,6 +281,43 @@ export const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/connect',
+    redirect: '/connect/magpie'
+  },
+  {
+    path: '/connect/magpie',
+    name: 'ConnectMagpie',
+    component: () => import('@/views/user/ConnectHubView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'magpie',
+      titleKey: 'connectHub.magpie.title'
+    }
+  },
+  {
+    path: '/connect/cc-switch',
+    name: 'ConnectCcSwitch',
+    component: () => import('@/views/user/ConnectHubView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'CC Switch',
+      titleKey: 'connectHub.ccSwitch.title'
+    }
+  },
+  {
+    path: '/connect/:agent',
+    name: 'ConnectAgent',
+    component: () => import('@/views/user/ConnectHubView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Connect',
+      titleKey: 'connectHub.title'
+    }
+  },
+  {
     path: '/batch-image',
     name: 'BatchImageGuide',
     alias: '/docs/batch-image',
@@ -312,6 +355,17 @@ export const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/billing',
+    name: 'Billing',
+    component: () => import('@/views/user/BillingView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'Billing',
+      titleKey: 'billing.title'
+    }
+  },
+  {
     path: '/redeem',
     name: 'Redeem',
     component: () => import('@/views/user/RedeemView.vue'),
@@ -337,24 +391,26 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: '/subsite-admin',
-    name: 'SubsiteAdmin',
+    name: 'PartnerConsole',
     component: () => import('@/views/user/SubsiteAdminView.vue'),
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
-      title: 'Subsite Console',
+      mainSiteOnly: true,
+      title: 'Partner Console',
       titleKey: 'subsiteAdmin.title',
       descriptionKey: 'subsiteAdmin.description'
     }
   },
   {
     path: '/subsite-apply',
-    name: 'SubsiteApply',
+    name: 'PartnerApply',
     component: () => import('@/views/user/SubsiteApplyView.vue'),
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
-      title: 'Open Subsite',
+      mainSiteOnly: true,
+      title: 'Partner Portal',
       titleKey: 'subsiteApply.title',
       descriptionKey: 'subsiteApply.description'
     }
@@ -980,12 +1036,13 @@ export const routes: RouteRecordRaw[] = [
   },
   {
     path: '/admin/subsites',
-    name: 'AdminSubsites',
+    name: 'AdminTenants',
     component: () => import('@/views/admin/SubsitesView.vue'),
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
-      title: 'Subsite Management',
+      mainSiteOnly: true,
+      title: 'Tenant Management',
       titleKey: 'admin.subsites.title',
       descriptionKey: 'admin.subsites.description'
     }
@@ -1038,6 +1095,19 @@ export const routes: RouteRecordRaw[] = [
       requiresAdmin: true,
       title: 'Subscription Plans',
       titleKey: 'nav.paymentPlans',
+      requiresPayment: true
+    }
+  },
+  {
+    path: '/admin/orders/invoices',
+    name: 'AdminInvoices',
+    component: () => import('@/views/admin/orders/AdminInvoicesView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Invoice Management',
+      titleKey: 'nav.invoiceManagement',
+      mainSiteOnly: true,
       requiresPayment: true
     }
   },

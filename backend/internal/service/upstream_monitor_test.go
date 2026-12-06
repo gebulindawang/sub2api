@@ -1,0 +1,571 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+type upstreamMonitorSampleRepo struct {
+	UpstreamMonitorRepository
+	snapshots   []UpstreamProbeSnapshot
+	states      map[int64]UpstreamMonitorState
+	rules       map[int64]UpstreamAlertRule
+	recordErr   error
+	applyErr    error
+	recordCalls [][]UpstreamAlert
+	applyCalls  [][]UpstreamSampleWrite
+}
+
+func (r *upstreamMonitorSampleRepo) ListProbeSnapshots(context.Context) ([]UpstreamProbeSnapshot, error) {
+	return r.snapshots, nil
+}
+
+func (r *upstreamMonitorSampleRepo) LoadSampleStates(context.Context) (map[int64]UpstreamMonitorState, error) {
+	return r.states, nil
+}
+
+func (r *upstreamMonitorSampleRepo) LoadAlertRules(context.Context) (map[int64]UpstreamAlertRule, error) {
+	return r.rules, nil
+}
+
+func (r *upstreamMonitorSampleRepo) RecordAlerts(_ context.Context, alerts []UpstreamAlert, since time.Time) (int, error) {
+	r.recordCalls = append(r.recordCalls, append([]UpstreamAlert(nil), alerts...))
+	if r.recordErr != nil {
+		return len(alerts), r.recordErr // A failed transaction can report affected rows before rollback.
+	}
+	return len(alerts), nil
+}
+
+func (r *upstreamMonitorSampleRepo) ApplySamples(_ context.Context, writes []UpstreamSampleWrite, _, _, _ time.Time) error {
+	r.applyCalls = append(r.applyCalls, append([]UpstreamSampleWrite(nil), writes...))
+	if r.applyErr != nil {
+		return r.applyErr
+	}
+	// Mirror the repository's state advancement so retry tests do not regenerate
+	// alerts accidentally from an unchanged mock state.
+	for _, write := range writes {
+		state := r.states[write.AccountID]
+		if write.HasBalance {
+			balance := write.Balance
+			state.LastBalance, state.LastUnit = &balance, write.Unit
+		}
+		if write.HasRate {
+			rate := write.Rate
+			state.LastRate = &rate
+		}
+		if write.SampledAt != nil {
+			state.LastSampleAt = write.SampledAt
+		}
+		r.states[write.AccountID] = state
+	}
+	return nil
+}
+
+func TestUpstreamMonitorSampleNowKeepsSamplesAndRetriesFailedAlerts(t *testing.T) {
+	for _, sampleFails := range []bool{false, true} {
+		name := "alerts_fail"
+		if sampleFails {
+			name = "alerts_and_samples_fail"
+		}
+		t.Run(name, func(t *testing.T) {
+			lastSample := time.Now().UTC().Add(-time.Minute)
+			balance, rate := 15.0, 1.0
+			recordErr := errors.New("alert write failed")
+			applyErr := errors.New("sample write failed")
+			repo := &upstreamMonitorSampleRepo{
+				snapshots: []UpstreamProbeSnapshot{
+					{AccountID: 1, BalanceText: "5", Unit: "USD", RateText: "1.5"},
+					{AccountID: 2, BalanceText: "20", Unit: "USD"},
+				},
+				states: map[int64]UpstreamMonitorState{
+					1: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+				},
+				rules:     map[int64]UpstreamAlertRule{1: {AccountID: 1, Threshold: 10, Unit: "USD", Enabled: true}},
+				recordErr: recordErr,
+			}
+			if sampleFails {
+				repo.applyErr = applyErr
+			}
+			svc := NewUpstreamMonitorService(repo)
+			hub := NewNotificationHub()
+			notified := 0
+			hub.Register(NotificationChannelFunc{ChannelName: "test", Send: func(context.Context, NotificationMessage) error {
+				notified++
+				return nil
+			}})
+			svc.SetNotificationHub(hub)
+
+			result, err := svc.SampleNow(context.Background())
+			require.ErrorIs(t, err, recordErr)
+			if sampleFails {
+				require.ErrorIs(t, err, applyErr)
+			}
+			require.Zero(t, result.Alerts, "rolled-back alerts are not recorded")
+			require.Zero(t, notified, "an alert must be committed before notification")
+			require.Len(t, repo.applyCalls, 1, "alert errors must not skip the sampling transaction")
+			require.Len(t, repo.applyCalls[0], 2, "all accounts must still be sampled")
+			require.Equal(t, 10.0, repo.applyCalls[0][0].Spend)
+			require.True(t, repo.applyCalls[0][0].RateChanged)
+			require.Len(t, repo.recordCalls[0], 2)
+
+			repo.recordErr, repo.applyErr = nil, nil
+			result, err = svc.SampleNow(context.Background())
+			require.NoError(t, err)
+			require.Equal(t, 2, result.Alerts)
+			require.Len(t, repo.recordCalls, 2, "unchanged snapshots must still retry the failed alert batch")
+			require.Len(t, repo.recordCalls[1], len(repo.recordCalls[0]))
+			for _, alert := range repo.recordCalls[0] {
+				found := false
+				for _, retried := range repo.recordCalls[1] {
+					if retried.Kind == alert.Kind && retried.AccountID == alert.AccountID {
+						found = true
+						require.False(t, retried.CreatedAt.Before(alert.CreatedAt))
+						alert.CreatedAt = retried.CreatedAt
+						require.Equal(t, alert, retried, "retry must preserve event data without duplicates")
+					}
+				}
+				require.True(t, found)
+			}
+			require.Equal(t, 2, notified)
+			if !sampleFails {
+				require.Zero(t, result.Sampled)
+				require.Zero(t, result.RateChanges, "retrying an alert must not rewrite rate history")
+				require.Empty(t, repo.applyCalls[1], "already committed spend must not be counted twice")
+			}
+			_, err = svc.SampleNow(context.Background())
+			require.NoError(t, err)
+			require.Len(t, repo.recordCalls, 2, "successful retries must clear pending alerts")
+		})
+	}
+}
+
+func TestUpstreamMonitorSampleNowRetriesOldPendingAlertsWithFreshCooldown(t *testing.T) {
+	old := time.Now().UTC().Add(-7 * time.Hour)
+	repo := &upstreamMonitorSampleRepo{
+		snapshots: []UpstreamProbeSnapshot{{AccountID: 1, BalanceText: "invalid"}},
+		states:    map[int64]UpstreamMonitorState{},
+	}
+	svc := NewUpstreamMonitorService(repo)
+	svc.pendingAlerts = map[string]UpstreamAlert{
+		"1:rate_jump": {AccountID: 1, Kind: UpstreamAlertKindRateJump, Message: "original rate change", CreatedAt: old},
+		"2:rate_jump": {AccountID: 2, Kind: UpstreamAlertKindRateJump, CreatedAt: old},
+	}
+	before := time.Now().UTC()
+	result, err := svc.SampleNow(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Alerts, "missing accounts must not poison retries for existing accounts")
+	require.Len(t, repo.recordCalls, 1)
+	require.Len(t, repo.recordCalls[0], 1)
+	retried := repo.recordCalls[0][0]
+	require.Equal(t, int64(1), retried.AccountID)
+	require.Equal(t, "original rate change", retried.Message)
+	require.False(t, retried.CreatedAt.Before(before), "recording now must start a full six-hour cooldown")
+	require.Empty(t, svc.pendingAlerts)
+}
+
+func TestBuildUpstreamSampleWritesFirstSnapshot(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "12.5", Unit: "USD", RateText: "0.8"},
+	}, map[int64]UpstreamMonitorState{}, now)
+
+	require.Len(t, writes, 1)
+	require.True(t, writes[0].HasBalance)
+	require.Equal(t, 12.5, writes[0].Balance)
+	require.Equal(t, "USD", writes[0].Unit)
+	require.NotNil(t, writes[0].SampledAt)
+	require.True(t, writes[0].HasRate)
+	require.False(t, writes[0].RateChanged, "the first rate has no previous value to report")
+}
+
+func TestBuildUpstreamSampleWritesSkipsUnchangedWithinWindow(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	lastSample := now.Add(-5 * time.Minute)
+	balance := 12.5
+	rate := 0.8
+
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "12.5", Unit: "USD", RateText: "0.8"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+	}, now)
+
+	require.Empty(t, writes)
+}
+
+func TestBuildUpstreamSampleWritesRefreshesAfterWindow(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	lastSample := now.Add(-31 * time.Minute)
+	balance := 12.5
+	rate := 0.8
+
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "12.5", Unit: "USD", RateText: "0.8"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+	}, now)
+
+	require.Len(t, writes, 1)
+	require.NotNil(t, writes[0].SampledAt)
+	require.False(t, writes[0].RateChanged)
+}
+
+func TestBuildUpstreamSampleWritesDetectsBalanceAndCurrencyChanges(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	lastSample := now.Add(-5 * time.Minute)
+	balance := 12.5
+	rate := 0.8
+
+	changed := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "9.25", Unit: "USD", RateText: "0.8"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+	}, now)
+	require.Len(t, changed, 1)
+	require.NotNil(t, changed[0].SampledAt)
+
+	currency := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "12.5", Unit: "CNY", RateText: "0.8"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+	}, now)
+	require.Len(t, currency, 1)
+	require.NotNil(t, currency[0].SampledAt)
+}
+
+func TestBuildUpstreamSampleWritesDetectsRateChange(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	lastSample := now.Add(-5 * time.Minute)
+	balance := 12.5
+	rate := 0.8
+
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceText: "12.5", Unit: "USD", RateText: "0.65"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &balance, LastUnit: "USD", LastRate: &rate, LastSampleAt: &lastSample},
+	}, now)
+
+	require.Len(t, writes, 1)
+	require.True(t, writes[0].RateChanged)
+	require.NotNil(t, writes[0].PreviousRate)
+	require.Equal(t, 0.8, *writes[0].PreviousRate)
+	require.Equal(t, 0.65, writes[0].Rate)
+	require.Nil(t, writes[0].SampledAt, "only the rate changed")
+}
+
+func TestBuildUpstreamSampleWritesIgnoresInvalidNumbers(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 1, BalanceText: "n/a", Unit: "USD"},
+		{AccountID: 2, RateText: "NaN"},
+	}, map[int64]UpstreamMonitorState{}, now)
+	require.Empty(t, writes)
+}
+
+func TestFinalizeMarksExpiredBalanceStale(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	freshUntil := now.Add(-time.Minute)
+	account := UpstreamMonitorAccount{BalanceStatus: UpstreamBalanceStatusOK, BalanceFreshTo: &freshUntil}
+	account.finalize(now)
+	require.Equal(t, UpstreamBalanceStatusStale, account.BalanceStatus)
+
+	empty := UpstreamMonitorAccount{}
+	empty.finalize(now)
+	require.Equal(t, UpstreamBalanceStatusUnknown, empty.BalanceStatus)
+}
+
+func TestDownsampleUpstreamPointsKeepsEndpoints(t *testing.T) {
+	base := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
+	points := make([]UpstreamMonitorPoint, 0, 1000)
+	for i := 0; i < 1000; i++ {
+		points = append(points, UpstreamMonitorPoint{Balance: float64(i), SampledAt: base.Add(time.Duration(i) * time.Minute)})
+	}
+	out := downsampleUpstreamPoints(points, 240)
+	require.LessOrEqual(t, len(out), 241)
+	require.Equal(t, points[0], out[0])
+	require.Equal(t, points[len(points)-1], out[len(out)-1])
+}
+
+func TestNormalizeUpstreamMonitorFilter(t *testing.T) {
+	filter := normalizeUpstreamMonitorFilter(UpstreamMonitorFilter{BalanceStatus: "bogus", Sort: "drop table", Page: 0, PageSize: 9999})
+	require.Empty(t, filter.BalanceStatus)
+	require.Equal(t, "name", filter.Sort)
+	require.Equal(t, 1, filter.Page)
+	require.Equal(t, 200, filter.PageSize)
+}
+
+func TestBuildUpstreamSampleWritesSpendOnlyOnBalanceDrop(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	lastSample := now.Add(-10 * time.Minute)
+	previous := 10.0
+
+	drop := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 1, BalanceText: "7.25", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		1: {LastBalance: &previous, LastUnit: "USD", LastSampleAt: &lastSample},
+	}, now)
+	require.Len(t, drop, 1)
+	require.Equal(t, 2.75, drop[0].Spend, "a balance drop is spend")
+
+	topUp := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 2, BalanceText: "12", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		2: {LastBalance: &previous, LastUnit: "USD", LastSampleAt: &lastSample},
+	}, now)
+	require.Len(t, topUp, 1)
+	require.Zero(t, topUp[0].Spend, "a top-up is not spend")
+
+	otherUnit := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 3, BalanceText: "3", Unit: "CNY"},
+	}, map[int64]UpstreamMonitorState{
+		3: {LastBalance: &previous, LastUnit: "USD", LastSampleAt: &lastSample},
+	}, now)
+	require.Len(t, otherUnit, 1)
+	require.Zero(t, otherUnit[0].Spend, "a currency change cannot be converted into spend")
+}
+
+func TestBuildUpstreamAlertsLowBalanceRules(t *testing.T) {
+	sampledAt := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	writes := []UpstreamSampleWrite{
+		{AccountID: 1, HasBalance: true, Balance: 4.5, Unit: "USD", SampledAt: &sampledAt},
+		{AccountID: 2, HasBalance: true, Balance: 0, Unit: "USD", SampledAt: &sampledAt},
+		{AccountID: 3, HasBalance: true, Balance: 1, Unit: "USD", SampledAt: &sampledAt},
+		{AccountID: 4, HasBalance: true, Balance: 1, Unit: "CNY", SampledAt: &sampledAt},
+		{AccountID: 5, HasBalance: true, Balance: 1, Unit: "USD", SampledAt: &sampledAt},
+	}
+	rules := map[int64]UpstreamAlertRule{
+		1: {AccountID: 1, Threshold: 5, Unit: "USD", Enabled: true},
+		2: {AccountID: 2, Threshold: 5, Unit: "USD", Enabled: true},
+		3: {AccountID: 3, Threshold: 5, Unit: "USD", Enabled: false},
+		4: {AccountID: 4, Threshold: 5, Unit: "USD", Enabled: true},
+	}
+
+	alerts := buildUpstreamAlerts(writes, rules)
+	require.Len(t, alerts, 2)
+	require.Equal(t, "balance_low", alerts[0].Kind)
+	require.Equal(t, int64(1), alerts[0].AccountID)
+	require.Equal(t, "warning", alerts[0].Level)
+	require.NotNil(t, alerts[0].Threshold)
+	require.Equal(t, "balance_depleted", alerts[1].Kind)
+	require.Equal(t, int64(2), alerts[1].AccountID)
+	require.Equal(t, "critical", alerts[1].Level)
+}
+
+func TestBuildUpstreamAlertsRateJumpThreshold(t *testing.T) {
+	sampledAt := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	previous := 0.5
+	writes := []UpstreamSampleWrite{
+		{AccountID: 1, HasRate: true, Rate: 0.75, PreviousRate: &previous, RateChanged: true, SampledAt: &sampledAt},
+	}
+
+	alerts := buildUpstreamAlerts(writes, map[int64]UpstreamAlertRule{
+		1: {AccountID: 1, RateMinPct: 10, Enabled: true},
+	})
+	require.Len(t, alerts, 1)
+	require.Equal(t, "rate_jump", alerts[0].Kind)
+	require.InDelta(t, 50, UpstreamRateChangePct(previous, 0.75), 0.001)
+
+	strict := buildUpstreamAlerts(writes, map[int64]UpstreamAlertRule{
+		1: {AccountID: 1, RateMinPct: 60, Enabled: true},
+	})
+	require.Empty(t, strict, "a move below the configured percentage stays quiet")
+}
+
+func TestUpstreamBeijingDayUsesFixedOffset(t *testing.T) {
+	utc := time.Date(2026, 11, 5, 17, 30, 0, 0, time.UTC)
+	require.Equal(t, "2026-11-06", UpstreamBeijingDay(utc))
+	begin := beginOfUpstreamBeijingDay(utc)
+	require.Equal(t, 0, begin.Hour())
+	require.Equal(t, 6, begin.Day())
+}
+
+func TestParseUpstreamUsageSummaryReadsWindowsAndExpiry(t *testing.T) {
+	raw := `{
+  "status": "ok",
+  "received_at": "2026-11-05T04:00:00Z",
+  "data": {
+    "is_valid": true,
+    "mode": "unrestricted",
+    "key_status": "active",
+    "plan_name": "Pro 200",
+    "unit": "USD",
+    "remaining": 12,
+    "windows": [
+      {"window": "daily", "limit": 5, "used": 4.4, "reset_at": "2026-11-06T00:00:00Z"},
+      {"window": "monthly", "limit": 200, "used": 24}
+    ],
+    "expires_at": "2026-11-20T00:00:00Z"
+  }
+}`
+
+	usage := ParseUpstreamUsageSummary(raw)
+	require.NotNil(t, usage)
+	require.Equal(t, "Pro 200", usage.PlanName)
+	require.Equal(t, "active", usage.KeyStatus)
+	require.Len(t, usage.Windows, 2)
+	require.InDelta(t, 12.0, usage.Windows[0].RemainingPct, 0.001)
+	require.InDelta(t, 88.0, usage.Windows[1].RemainingPct, 0.001)
+	require.NotNil(t, usage.MinRemainingPct)
+	require.InDelta(t, 12.0, *usage.MinRemainingPct, 0.001)
+	require.NotNil(t, usage.ExpiresAt)
+	require.NotNil(t, TightestUpstreamUsageWindow(usage))
+	require.Equal(t, "daily", TightestUpstreamUsageWindow(usage).Window)
+}
+
+func TestParseUpstreamUsageSummarySkipsWalletOnlyAndFailed(t *testing.T) {
+	require.Nil(t, ParseUpstreamUsageSummary(""))
+	require.Nil(t, ParseUpstreamUsageSummary("null"))
+	require.Nil(t, ParseUpstreamUsageSummary(`{"status":"failed","data":{"remaining":3}}`))
+	require.Nil(t, ParseUpstreamUsageSummary(`{"status":"ok","data":{"unit":"USD"}}`))
+}
+
+func TestParseUpstreamUsageSummaryPreservesPlanNameWhenStatusNotOK(t *testing.T) {
+	for _, status := range []string{"failed", "pending", "unsupported"} {
+		usage := ParseUpstreamUsageSummary(`{"status":"` + status + `","received_at":"2026-11-05T04:00:00Z","data":{"plan_name":"Pro 200","unit":"USD","remaining":12,"windows":[{"window":"daily","limit":5,"used":4.9}]}}`)
+		require.NotNil(t, usage, status)
+		require.Equal(t, "Pro 200", usage.PlanName, status)
+		require.Equal(t, status, usage.Status)
+		require.Empty(t, usage.Windows, "%s snapshots must not expose stale quota windows", status)
+		require.Nil(t, usage.Limit, status)
+
+		// Non-ok usage summary must never trigger quota/expiry alerts.
+		alerts := buildUpstreamUsageAlerts([]UpstreamProbeSnapshot{{AccountID: 7, Usage: usage}}, map[int64]UpstreamAlertRule{7: {Enabled: true, UsageMinPct: 20}}, time.Date(2026, 11, 5, 4, 5, 0, 0, time.UTC))
+		require.Empty(t, alerts, status)
+	}
+}
+
+func TestBuildUpstreamSampleWritesSkipsFailedBalanceSnapshots(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	prevRate := 1.0
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 1, BalanceStatus: UpstreamBalanceStatusFailed, BalanceText: "99.5", Unit: "USD"},
+		{AccountID: 2, BalanceStatus: UpstreamBalanceStatusFailed, BalanceText: "99.5", Unit: "USD", RateText: "1.2"},
+		{AccountID: 3, BalanceStatus: UpstreamBalanceStatusOK, BalanceText: "15.0", Unit: "USD"},
+		{AccountID: 4, BalanceStatus: UpstreamBalanceStatusPending, BalanceText: "88.0", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		2: {LastRate: &prevRate},
+	}, now)
+	require.Len(t, writes, 2)
+	require.Equal(t, int64(2), writes[0].AccountID)
+	require.False(t, writes[0].HasBalance, "failed balance must not be sampled")
+	require.Nil(t, writes[0].SampledAt)
+	require.True(t, writes[0].RateChanged)
+	require.Equal(t, int64(3), writes[1].AccountID)
+	require.True(t, writes[1].HasBalance)
+	require.Equal(t, 15.0, writes[1].Balance)
+}
+
+func TestNormalizeUpstreamMonitorFilterAcceptsPending(t *testing.T) {
+	filter := normalizeUpstreamMonitorFilter(UpstreamMonitorFilter{BalanceStatus: "pending"})
+	require.Equal(t, UpstreamBalanceStatusPending, filter.BalanceStatus)
+}
+
+func TestParseUpstreamUsageSummaryUsesKeyQuotaWhenNoWindows(t *testing.T) {
+	usage := ParseUpstreamUsageSummary(`{"status":"ok","data":{"mode":"quota_limited","unit":"USD","quota_limit":10,"quota_used":7.5}}`)
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.MinRemainingPct)
+	require.InDelta(t, 25.0, *usage.MinRemainingPct, 0.001)
+	require.NotNil(t, usage.Remaining)
+	require.InDelta(t, 2.5, *usage.Remaining, 0.001)
+}
+
+func TestBuildUpstreamUsageAlertsQuotaAndExpiry(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	received := now.Add(-10 * time.Minute)
+	expires := now.Add(3 * 24 * time.Hour)
+	snapshots := []UpstreamProbeSnapshot{{
+		AccountID: 7,
+		Usage: &UpstreamUsageSummary{
+			Status:     UpstreamBillingProbeStatusOK,
+			Unit:       "USD",
+			ReceivedAt: &received,
+			ExpiresAt:  &expires,
+			Windows: []UpstreamUsageWindow{
+				{Window: "daily", Limit: 5, Used: 4.6, Remaining: 0.4, RemainingPct: 8},
+			},
+			MinRemainingPct: func() *float64 { value := 8.0; return &value }(),
+		},
+	}}
+	rules := map[int64]UpstreamAlertRule{
+		7: {AccountID: 7, Enabled: true, UsageMinPct: 20, ExpireDays: 7},
+	}
+
+	alerts := buildUpstreamUsageAlerts(snapshots, rules, now)
+	require.Len(t, alerts, 2)
+	require.Equal(t, UpstreamAlertKindQuotaLow, alerts[0].Kind)
+	require.Equal(t, "warning", alerts[0].Level)
+	require.Contains(t, alerts[0].Message, "日额度剩余 8.0%")
+	require.Equal(t, UpstreamAlertKindExpiring, alerts[1].Kind)
+	require.Contains(t, alerts[1].Message, "到期")
+}
+
+func TestBuildUpstreamUsageAlertsRespectsRulesAndFreshness(t *testing.T) {
+	now := time.Date(2026, 11, 5, 12, 0, 0, 0, time.UTC)
+	stale := now.Add(-48 * time.Hour)
+	fresh := now.Add(-time.Hour)
+	lowPct := func() *float64 { value := 50.0; return &value }()
+	base := UpstreamUsageSummary{
+		Status:          UpstreamBillingProbeStatusOK,
+		Unit:            "USD",
+		MinRemainingPct: lowPct,
+		Windows:         []UpstreamUsageWindow{{Window: "monthly", Limit: 10, Used: 5, Remaining: 5, RemainingPct: 50}},
+	}
+	staleUsage := base
+	staleUsage.ReceivedAt = &stale
+	freshUsage := base
+	freshUsage.ReceivedAt = &fresh
+
+	require.Empty(t, buildUpstreamUsageAlerts([]UpstreamProbeSnapshot{{AccountID: 7, Usage: &staleUsage}}, map[int64]UpstreamAlertRule{7: {Enabled: true}}, now),
+		"a stale snapshot must not keep alerting")
+	require.Empty(t, buildUpstreamUsageAlerts([]UpstreamProbeSnapshot{{AccountID: 7, Usage: &freshUsage}}, map[int64]UpstreamAlertRule{}, now),
+		"an account without a rule stays silent")
+	require.Empty(t, buildUpstreamUsageAlerts([]UpstreamProbeSnapshot{{AccountID: 7, Usage: &freshUsage}}, map[int64]UpstreamAlertRule{7: {Enabled: true, UsageMinPct: 10}}, now),
+		"50% remaining stays above a 10% threshold")
+}
+
+func TestBuildUpstreamSampleWritesDoesNotRecordSpendAcrossBalanceScopes(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	prevTime := now.Add(-10 * time.Minute)
+	prevRemaining := 19.5
+
+	// Switching from a key-remaining baseline ("USD") to wallet scope ("USD|w")
+	// must reset the baseline without counting the scope change as spend.
+	writes := buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceStatus: UpstreamBalanceStatusOK, BalanceText: "3.0", BalanceScope: "wallet", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &prevRemaining, LastUnit: "USD", LastSampleAt: &prevTime},
+	}, now)
+	require.Len(t, writes, 1)
+	require.Equal(t, "USD", writes[0].Unit, "persisted sample/daily display unit must stay clean")
+	require.Equal(t, "USD|w", writes[0].BalanceStateUnit)
+	require.Zero(t, writes[0].Spend, "scope switch from remaining to wallet must not record bogus spend")
+
+	// Subsequent drop within the same wallet scope records real spend.
+	prevWallet := 3.0
+	writes = buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceStatus: UpstreamBalanceStatusOK, BalanceText: "2.25", BalanceScope: "wallet", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &prevWallet, LastUnit: "USD|w", LastSampleAt: &prevTime},
+	}, now)
+	require.Len(t, writes, 1)
+	require.InDelta(t, 0.75, writes[0].Spend, 0.0001)
+
+	// Switching back from wallet scope ("USD|w") to finite remaining ("USD")
+	// also resets baseline with zero spend and still triggers depletion at 0.
+	writes = buildUpstreamSampleWrites([]UpstreamProbeSnapshot{
+		{AccountID: 7, BalanceStatus: UpstreamBalanceStatusOK, BalanceText: "0", BalanceScope: "", Unit: "USD"},
+	}, map[int64]UpstreamMonitorState{
+		7: {LastBalance: &prevRemaining, LastUnit: "USD|w", LastSampleAt: &prevTime},
+	}, now)
+	require.Len(t, writes, 1)
+	require.Zero(t, writes[0].Spend)
+	alerts := buildUpstreamAlerts(writes, map[int64]UpstreamAlertRule{
+		7: {AccountID: 7, Threshold: 0, Unit: "USD", Enabled: true},
+	})
+	require.Len(t, alerts, 1)
+	require.Equal(t, UpstreamAlertKindBalanceDepleted, alerts[0].Kind)
+}

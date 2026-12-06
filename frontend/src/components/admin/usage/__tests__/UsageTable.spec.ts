@@ -15,10 +15,6 @@ const messages: Record<string, string> = {
   'admin.usage.userDeletedBadge': 'Deleted',
   'usage.costDetails': 'Cost Breakdown',
   'usage.costDetailsStandard': 'Cost Breakdown (Standard price)',
-  'usage.failedMetered': 'Related error (metered)',
-  'usage.failedMeteredHint': 'Reported usage remains billed.',
-  'usage.requestFailed': 'Related error',
-  'usage.failureCode': 'Error code',
   'usage.toolBilling': 'Tool billing',
   'usage.fixedPerCall': 'Fixed per call',
   'admin.usage.inputCost': 'Input Cost',
@@ -145,26 +141,23 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
-  it('marks metered failures while leaving unknown outcomes unlabeled and charges intact', () => {
+  it('renders metered rows normally without correlated failure badges even when legacy payload carries failure_status_code', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [
-          { ...baseImageRow, request_id: 'failed-metered', failure_status_code: 502 },
-          { ...baseImageRow, request_id: 'unknown-outcome' },
-          { ...baseImageRow, request_id: 'failed-unbilled', failure_status_code: 500, actual_cost: 0 },
-          { ...baseImageRow, request_id: 'inflight-not-final', failure_status_code: 502, inflight: true },
+          { ...baseImageRow, request_id: 'failed-metered-502', failure_status_code: 502 } as any,
+          { ...baseImageRow, request_id: 'failed-metered-499', failure_status_code: 499 } as any,
+          { ...baseImageRow, request_id: 'normal-row' },
         ],
         loading: false,
         columns: [],
       },
       global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
     })
-    const badges = wrapper.findAll('[data-testid="usage-failure-badge"]')
-    expect(badges).toHaveLength(2)
-    expect(badges[0].text()).toBe('Related error (metered) · Error code 502')
-    expect(badges[0].attributes('title')).toBe('Reported usage remains billed.')
-    expect(badges[1].text()).toBe('Related error · Error code 500')
+    expect(wrapper.findAll('[data-testid="usage-failure-badge"]')).toHaveLength(0)
+    expect(wrapper.text()).toContain(baseImageRow.model)
     expect(wrapper.props('data')[0].actual_cost).toBe(0.4)
+    expect(wrapper.props('data')[1].actual_cost).toBe(0.4)
   })
   beforeEach(() => {
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
@@ -799,7 +792,7 @@ describe('admin UsageTable tooltip', () => {
     expect(wrapper.find('[data-testid="fixed-tool-billing"]').exists()).toBe(false)
   })
 
-  it('shows average output tokens per second beside latency', () => {
+  it('shows post-first-token output tokens per second beside latency', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{
@@ -822,10 +815,10 @@ describe('admin UsageTable tooltip', () => {
       },
     })
 
-    expect(wrapper.text()).toContain('52.1 t/s')
+    expect(wrapper.text()).toContain('57.5 t/s')
   })
 
-  it('shows the average even when the first token time is missing', () => {
+  it('hides output rate when the first token time is missing', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{
@@ -847,7 +840,7 @@ describe('admin UsageTable tooltip', () => {
       },
     })
 
-    expect(wrapper.text()).toContain('52.1 t/s')
+    expect(wrapper.text()).not.toContain('t/s')
   })
 
   it('hides output rate when first-token and total durations round to the same value', () => {
@@ -855,7 +848,7 @@ describe('admin UsageTable tooltip', () => {
       props: {
         data: [{
           request_id: 'req-throughput-rounded-window',
-          output_tokens: 10,
+          output_tokens: 100,
           first_token_ms: 2710,
           duration_ms: 2714,
           input_tokens: 10,
@@ -902,14 +895,40 @@ describe('admin UsageTable tooltip', () => {
     expect(wrapper.text()).not.toContain('t/s')
   })
 
-  it('hides output rate for a very short request', () => {
+  it('hides output rate for a very short generation window', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{
           request_id: 'req-throughput-short-window',
           output_tokens: 100,
-          first_token_ms: 60,
-          duration_ms: 400,
+          first_token_ms: 6900,
+          duration_ms: 7390,
+          input_tokens: 10,
+        }],
+        loading: false,
+        columns: [],
+      },
+      global: {
+        stubs: {
+          DataTable: DataTableStub,
+          EmptyState: true,
+          Icon: true,
+          Teleport: true,
+        },
+      },
+    })
+
+    expect(wrapper.text()).not.toContain('t/s')
+  })
+
+  it('hides output rate when it exceeds the output token count', () => {
+    const wrapper = mount(UsageTable, {
+      props: {
+        data: [{
+          request_id: 'req-throughput-exceeds-output',
+          output_tokens: 100,
+          first_token_ms: 200,
+          duration_ms: 1000,
           input_tokens: 10,
         }],
         loading: false,
@@ -932,7 +951,7 @@ describe('admin UsageTable tooltip', () => {
     const wrapper = mount(UsageTable, {
       props: {
         data: [{
-          request_id: 'req-throughput-exceeds-output',
+          request_id: 'req-throughput-missing-duration',
           output_tokens: 100,
           first_token_ms: 200,
           input_tokens: 10,

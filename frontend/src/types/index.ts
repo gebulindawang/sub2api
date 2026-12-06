@@ -88,7 +88,7 @@ export interface User {
   linuxdo_bound?: boolean
   oidc_bound?: boolean
   wechat_bound?: boolean
-  role: 'admin' | 'user' // User role for authorization
+  role: 'admin' | 'observer' | 'user' // User role for authorization
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
   concurrency: number // Allowed concurrent requests
@@ -99,6 +99,8 @@ export interface User {
   balance_notify_threshold: number | null
   balance_notify_extra_emails: NotifyEmailEntry[]
   subscriptions?: UserSubscription[] // User's active subscriptions
+  tenant_isolated?: boolean
+  bonus_balance?: number
   subsite_id?: number | null
   is_subsite_user?: boolean
   owns_subsite?: boolean
@@ -284,6 +286,7 @@ export interface PublicSettings {
   purchase_subscription_enabled?: boolean
   purchase_subscription_url?: string
   payment_enabled: boolean
+  invoice_enabled?: boolean
   crypto_enabled: boolean
   risk_control_enabled: boolean
   table_default_page_size: number
@@ -333,6 +336,10 @@ export interface PublicSettings {
   theme_radius?: number
   theme_font?: string
   theme_default_mode?: 'system' | 'light' | 'dark' | string
+  tenant_isolated?: boolean
+  site_footer_text?: string
+  site_contact_url?: string
+  oauth_providers?: string[]
   subsite_id?: number
   subsite_domain?: string
   oauth_broker_origin?: string
@@ -712,6 +719,7 @@ export interface Group {
   is_new?: boolean
   launched_at?: string | null
   launch_rate?: number | null
+  wallet_mode?: 'bonus_only' | null
   is_self_operated?: boolean
   self_operated_funding_mode?: 'bonus_only' | 'balance_only' | null
 }
@@ -1405,6 +1413,11 @@ export interface UpstreamBillingProbeSnapshot {
   // Value this probe wrote into the account rate multiplier; absent when the
   // probe did not sync a rate.
   synced_rate_multiplier?: number
+  // Set when rate sync refused an anomalous upstream multiplier instead of
+  // overwriting the account's rate_multiplier.
+  rate_sync_rejected_reason?: string
+  rate_sync_rejected_value?: number
+  rate_sync_rejected_at?: string
   // What the probe recognised the upstream as. Absent until the upstream answered one of the known
   // endpoints; kept across failed probes (backend/internal/service/upstream_kind_probe.go).
   upstream_kind?: UpstreamKind
@@ -2075,7 +2088,7 @@ export interface CodexSessionImportResult {
 
 // ==================== Usage & Redeem Types ====================
 
-export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'subsite_bonus'
+export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'bonus' | 'subsite_bonus'
 export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
@@ -2092,8 +2105,6 @@ export interface UsageLog {
   model: string
   /** Final response model; only present for user rows when the channel enables expose_response_model. */
   response_model?: string | null
-  /** Conservatively associated semantic error; not a durable delivery outcome or wire status. */
-  failure_status_code?: number | null
   service_tier?: string | null
   /** 该请求服务档位（Fast / UltraFast）实际叠加的档位倍率；null / 缺省 = 没有记录（老数据）。 */
   service_tier_multiplier?: number | null
@@ -2252,7 +2263,8 @@ export interface RedeemCode {
   migration_credit?: string
   migration_debt?: string
   new_concurrency?: number // 并发兑换后后端权威账户并发
-  new_subsite_bonus_balance?: number // 分站赠金兑换后后端权威分站赠金余额
+  new_bonus_balance?: number // 赠金兑换后后端权威赠金余额
+  new_subsite_bonus_balance?: number // 兼容字段：赠金兑换后后端权威赠金余额
   subsite_id?: number
   user?: User
   group?: Group // 关联的分组
@@ -2463,7 +2475,7 @@ export interface UpdateUserRequest {
   password?: string
   username?: string
   notes?: string
-  role?: 'admin' | 'user'
+  role?: User['role']
   balance?: number
   concurrency?: number
   rpm_limit?: number

@@ -99,6 +99,7 @@
             v-if="embedUrl"
             :src="embedUrl"
             class="canvas-embed-frame"
+            referrerpolicy="no-referrer"
             allow="clipboard-read; clipboard-write; fullscreen"
             :title="t('infiniteCanvas.title')"
           ></iframe>

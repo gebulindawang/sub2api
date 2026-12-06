@@ -19,6 +19,8 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ isDelegatedAdmin: false }) }))
+
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({ showSuccess, showError })
 }))

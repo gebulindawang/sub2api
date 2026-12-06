@@ -1,18 +1,19 @@
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import VersionBadge from '../VersionBadge.vue'
+import type { ReleaseInfo } from '@/api/admin/system'
 
 const { auth, app, performUpdate, restartService } = vi.hoisted(() => ({
   auth: { isAdmin: false, isAdminObserver: false },
   app: {
-    subsiteId: 0,
+    isSubsite: false,
     versionLoading: false,
     currentVersion: '2.0.0',
     latestVersion: '',
     hasUpdate: false,
     updateStrategy: 'disabled',
     buildType: 'release',
-    releaseInfo: null,
+    releaseInfo: null as ReleaseInfo | null,
     fetchVersion: vi.fn(),
     clearVersionCache: vi.fn(),
   },
@@ -37,7 +38,11 @@ beforeEach(() => {
   vi.clearAllMocks()
   auth.isAdmin = false
   auth.isAdminObserver = false
-  app.subsiteId = 0
+  app.isSubsite = false
+  app.buildType = 'release'
+  app.hasUpdate = false
+  app.latestVersion = ''
+  app.releaseInfo = null
 })
 
 describe('version controls follow the owner permission', () => {
@@ -82,11 +87,36 @@ describe('version controls follow the owner permission', () => {
   })
 
   it.each([
+    { buildType: 'source', hasUpdate: true, expectedControl: 'version.sourceModeHint' },
+    { buildType: 'release', hasUpdate: true, expectedControl: 'version.updateDisabledHint' },
+    { buildType: 'release', hasUpdate: false, expectedControl: 'version.rollback' },
+  ])('omits the project release link for $buildType builds (hasUpdate=$hasUpdate)', async ({ buildType, hasUpdate, expectedControl }) => {
+    auth.isAdmin = true
+    app.buildType = buildType
+    app.hasUpdate = hasUpdate
+    app.latestVersion = '2.1.0'
+    app.releaseInfo = {
+      name: '2.1.0',
+      body: 'Release notes',
+      published_at: '2026-12-04',
+      html_url: 'https://github.com/kiss-kedaya/sub2api/releases/tag/v2.1.0',
+    }
+
+    const wrapper = mount(VersionBadge)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+
+    expect(document.body.textContent).toContain(expectedControl)
+    expect(document.body.querySelector('a[href*="github.com"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it.each([
     { label: 'regular user', admin: false },
     { label: 'owner administrator', admin: true },
   ])('hides the version badge and skips version checks on subsites for a $label', async ({ admin }) => {
     auth.isAdmin = admin
-    app.subsiteId = 101
+    app.isSubsite = true
     const wrapper = mount(VersionBadge, { props: { version: '2.4.7' } })
     await flushPromises()
 

@@ -1,0 +1,2280 @@
+package repository
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
+)
+
+// GetUserStatsAggregated returns aggregated usage statistics for a user using database-level aggregation
+func (r *usageLogRepository) GetUserStatsAggregated(ctx context.Context, userID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "user_stats_aggregated", UserID: userID,
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) (*usagestats.UsageStats, error) {
+		return r.getUserStatsAggregatedUncached(ctx, userID, startTime, endTime)
+	})
+}
+
+func (r *usageLogRepository) getUserStatsAggregatedUncached(ctx context.Context, userID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	query := `
+		SELECT
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) as total_cache_creation_tokens,
+			COALESCE(SUM(cache_read_tokens), 0) as total_cache_read_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(COALESCE(duration_ms, 0)), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE user_id = $1 AND created_at >= $2 AND created_at < $3
+	`
+
+	var stats usagestats.UsageStats
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{userID, startTime, endTime},
+		&stats.TotalRequests,
+		&stats.TotalInputTokens,
+		&stats.TotalOutputTokens,
+		&stats.TotalCacheTokens,
+		&stats.TotalCacheCreationTokens,
+		&stats.TotalCacheReadTokens,
+		&stats.TotalCost,
+		&stats.TotalActualCost,
+		&stats.AverageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return &stats, nil
+}
+
+// GetAPIKeyStatsAggregated returns aggregated usage statistics for an API key using database-level aggregation.
+//
+// Over several days and when the window still holds today it is read in parts (keyWindowParts), the whole days that
+// are over kept for a day and the rest for the cache TTL or quarter hour, and added up (mergeAPIKeyStats).
+func (r *usageLogRepository) GetAPIKeyStatsAggregated(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	return readKeyWindow(ctx, r, apiKeyID, startTime, endTime, keyAggregateTTL(apiKeyID, startTime, endTime), func(partCtx context.Context, p keyWindowPart) (*usagestats.UsageStats, error) {
+		return loadUsageStatsCached(r.statsCache, partCtx, usageStatsCacheKey{
+			Query: "api_key_stats_aggregated", APIKeyID: apiKeyID,
+			Start: p.start.UTC().Format(time.RFC3339Nano), End: p.end.UTC().Format(time.RFC3339Nano),
+			TTL: p.ttl,
+		}, func(ctx context.Context) (*usagestats.UsageStats, error) {
+			return r.getAPIKeyStatsAggregatedUncached(ctx, apiKeyID, p.start, p.end)
+		})
+	}, mergeAPIKeyStats)
+}
+
+func (r *usageLogRepository) getAPIKeyStatsAggregatedUncached(ctx context.Context, apiKeyID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	query := `
+		SELECT
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) as total_cache_creation_tokens,
+			COALESCE(SUM(cache_read_tokens), 0) as total_cache_read_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(COALESCE(duration_ms, 0)), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE api_key_id = $1 AND created_at >= $2 AND created_at < $3
+	`
+
+	var stats usagestats.UsageStats
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{apiKeyID, startTime, endTime},
+		&stats.TotalRequests,
+		&stats.TotalInputTokens,
+		&stats.TotalOutputTokens,
+		&stats.TotalCacheTokens,
+		&stats.TotalCacheCreationTokens,
+		&stats.TotalCacheReadTokens,
+		&stats.TotalCost,
+		&stats.TotalActualCost,
+		&stats.AverageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return &stats, nil
+}
+
+// GetAccountStatsAggregated 使用 SQL 聚合统计账号使用数据
+//
+// 性能优化说明：
+// 原实现先查询所有日志记录，再在应用层循环计算统计值：
+// 1. 需要传输大量数据到应用层
+// 2. 应用层循环计算增加 CPU 和内存开销
+//
+// 新实现使用 SQL 聚合函数：
+// 1. 在数据库层完成 COUNT/SUM/AVG 计算
+// 2. 只返回单行聚合结果，大幅减少数据传输量
+// 3. 利用数据库索引优化聚合查询性能
+func (r *usageLogRepository) GetAccountStatsAggregated(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "account_stats_aggregated", AccountID: accountID,
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) (*usagestats.UsageStats, error) {
+		return r.getAccountStatsAggregatedUncached(ctx, accountID, startTime, endTime)
+	})
+}
+
+func (r *usageLogRepository) getAccountStatsAggregatedUncached(ctx context.Context, accountID int64, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	query := `
+		SELECT
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) as total_cache_creation_tokens,
+			COALESCE(SUM(cache_read_tokens), 0) as total_cache_read_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(COALESCE(duration_ms, 0)), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
+	`
+
+	var stats usagestats.UsageStats
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{accountID, startTime, endTime},
+		&stats.TotalRequests,
+		&stats.TotalInputTokens,
+		&stats.TotalOutputTokens,
+		&stats.TotalCacheTokens,
+		&stats.TotalCacheCreationTokens,
+		&stats.TotalCacheReadTokens,
+		&stats.TotalCost,
+		&stats.TotalActualCost,
+		&stats.AverageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return &stats, nil
+}
+
+// GetModelStatsAggregated 使用 SQL 聚合统计模型使用数据
+// 性能优化：数据库层聚合计算，避免应用层循环统计
+func (r *usageLogRepository) GetModelStatsAggregated(ctx context.Context, modelName string, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "model_stats_aggregated", Model: modelName,
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) (*usagestats.UsageStats, error) {
+		return r.getModelStatsAggregatedUncached(ctx, modelName, startTime, endTime)
+	})
+}
+
+func (r *usageLogRepository) getModelStatsAggregatedUncached(ctx context.Context, modelName string, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
+	query := fmt.Sprintf(`
+		SELECT
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) as total_cache_creation_tokens,
+			COALESCE(SUM(cache_read_tokens), 0) as total_cache_read_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(COALESCE(duration_ms, 0)), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE %s = $1 AND created_at >= $2 AND created_at < $3
+	`, rawUsageLogModelColumn)
+
+	var stats usagestats.UsageStats
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{modelName, startTime, endTime},
+		&stats.TotalRequests,
+		&stats.TotalInputTokens,
+		&stats.TotalOutputTokens,
+		&stats.TotalCacheTokens,
+		&stats.TotalCacheCreationTokens,
+		&stats.TotalCacheReadTokens,
+		&stats.TotalCost,
+		&stats.TotalActualCost,
+		&stats.AverageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return &stats, nil
+}
+
+// GetDailyStatsAggregated 使用 SQL 聚合统计用户的每日使用数据
+// 性能优化：使用 GROUP BY 在数据库层按日期分组聚合，避免应用层循环分组统计
+func (r *usageLogRepository) GetDailyStatsAggregated(ctx context.Context, userID int64, startTime, endTime time.Time) ([]map[string]any, error) {
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "daily_stats_aggregated", UserID: userID, Timezone: resolveUsageStatsTimezone(),
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) ([]map[string]any, error) {
+		return r.getDailyStatsAggregatedUncached(ctx, userID, startTime, endTime)
+	})
+}
+
+func (r *usageLogRepository) getDailyStatsAggregatedUncached(ctx context.Context, userID int64, startTime, endTime time.Time) (result []map[string]any, err error) {
+	tzName := resolveUsageStatsTimezone()
+	query := `
+		SELECT
+			-- 使用应用时区分组，避免数据库会话时区导致日边界偏移。
+			TO_CHAR(created_at AT TIME ZONE $4, 'YYYY-MM-DD') as date,
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(COALESCE(duration_ms, 0)), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE user_id = $1 AND created_at >= $2 AND created_at < $3
+		GROUP BY 1
+		ORDER BY 1
+	`
+
+	rows, err := r.sql.QueryContext(ctx, query, userID, startTime, endTime, tzName)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			result = nil
+		}
+	}()
+
+	result = make([]map[string]any, 0)
+	for rows.Next() {
+		var (
+			date              string
+			totalRequests     int64
+			totalInputTokens  int64
+			totalOutputTokens int64
+			totalCacheTokens  int64
+			totalCost         float64
+			totalActualCost   float64
+			avgDurationMs     float64
+		)
+		if err = rows.Scan(
+			&date,
+			&totalRequests,
+			&totalInputTokens,
+			&totalOutputTokens,
+			&totalCacheTokens,
+			&totalCost,
+			&totalActualCost,
+			&avgDurationMs,
+		); err != nil {
+			return nil, err
+		}
+		result = append(result, map[string]any{
+			"date":                date,
+			"total_requests":      totalRequests,
+			"total_input_tokens":  totalInputTokens,
+			"total_output_tokens": totalOutputTokens,
+			"total_cache_tokens":  totalCacheTokens,
+			"total_tokens":        totalInputTokens + totalOutputTokens + totalCacheTokens,
+			"total_cost":          totalCost,
+			"total_actual_cost":   totalActualCost,
+			"average_duration_ms": avgDurationMs,
+		})
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// resolveUsageStatsTimezone 获取用于 SQL 分组的时区名称。
+// 优先使用应用初始化的时区，其次尝试读取 TZ 环境变量，最后回落为 UTC。
+func resolveUsageStatsTimezone() string {
+	tzName := timezone.Name()
+	if tzName != "" && tzName != "Local" {
+		return tzName
+	}
+	if envTZ := strings.TrimSpace(os.Getenv("TZ")); envTZ != "" {
+		return envTZ
+	}
+	return "UTC"
+}
+
+// GetAccountTodayStats 获取账号今日统计
+func (r *usageLogRepository) GetAccountTodayStats(ctx context.Context, accountID int64) (*usagestats.AccountStats, error) {
+	today := timezone.Today()
+
+	query := `
+		SELECT
+			COUNT(*) as requests,
+			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as tokens,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as cost,
+			COALESCE(SUM(total_cost), 0) as standard_cost,
+			COALESCE(SUM(actual_cost), 0) as user_cost
+		FROM usage_logs
+		WHERE account_id = $1 AND created_at >= $2
+	`
+
+	stats := &usagestats.AccountStats{}
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{accountID, today},
+		&stats.Requests,
+		&stats.Tokens,
+		&stats.Cost,
+		&stats.StandardCost,
+		&stats.UserCost,
+	); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
+// GetAccountWindowStats 获取账号时间窗口内的统计
+func (r *usageLogRepository) GetAccountWindowStats(ctx context.Context, accountID int64, startTime time.Time) (*usagestats.AccountStats, error) {
+	query := `
+		SELECT
+			COUNT(*) as requests,
+			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as tokens,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as cost,
+			COALESCE(SUM(total_cost), 0) as standard_cost,
+			COALESCE(SUM(actual_cost), 0) as user_cost
+		FROM usage_logs
+		WHERE account_id = $1 AND created_at >= $2
+	`
+
+	stats := &usagestats.AccountStats{}
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{accountID, startTime},
+		&stats.Requests,
+		&stats.Tokens,
+		&stats.Cost,
+		&stats.StandardCost,
+		&stats.UserCost,
+	); err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
+// GetAccountWindowStatsBatch 批量获取同一窗口起点下多个账号的统计数据。
+// 返回 map[accountID]*AccountStats，未命中的账号会返回零值统计，便于上层直接复用。
+func (r *usageLogRepository) GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error) {
+	result := make(map[int64]*usagestats.AccountStats, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+
+	query := `
+		SELECT
+			account_id,
+			COUNT(*) as requests,
+			COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as tokens,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as cost,
+			COALESCE(SUM(total_cost), 0) as standard_cost,
+			COALESCE(SUM(actual_cost), 0) as user_cost
+		FROM usage_logs
+		WHERE account_id = ANY($1) AND created_at >= $2
+		GROUP BY account_id
+	`
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var accountID int64
+		stats := &usagestats.AccountStats{}
+		if err := rows.Scan(
+			&accountID,
+			&stats.Requests,
+			&stats.Tokens,
+			&stats.Cost,
+			&stats.StandardCost,
+			&stats.UserCost,
+		); err != nil {
+			return nil, err
+		}
+		result[accountID] = stats
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, accountID := range accountIDs {
+		if _, ok := result[accountID]; !ok {
+			result[accountID] = &usagestats.AccountStats{}
+		}
+	}
+	return result, nil
+}
+
+// GetAccountWindowStatsByStart returns window statistics for accounts whose
+// window starts differ. A single VALUES join replaces one aggregate query per
+// account on the admin account list.
+func (r *usageLogRepository) GetAccountWindowStatsByStart(ctx context.Context, starts map[int64]time.Time) (map[int64]*usagestats.AccountStats, error) {
+	result := make(map[int64]*usagestats.AccountStats, len(starts))
+	if len(starts) == 0 {
+		return result, nil
+	}
+	ids := make([]int64, 0, len(starts))
+	for id := range starts {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	var query strings.Builder
+	_, _ = query.WriteString(`SELECT
+			u.account_id,
+			COUNT(*) AS requests,
+			COALESCE(SUM(u.input_tokens + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens), 0) AS tokens,
+			COALESCE(SUM(COALESCE(u.account_stats_cost, u.total_cost) * COALESCE(u.account_rate_multiplier, 1)), 0) AS cost,
+			COALESCE(SUM(u.total_cost), 0) AS standard_cost,
+			COALESCE(SUM(u.actual_cost), 0) AS user_cost
+		FROM usage_logs u
+		JOIN (VALUES `)
+	args := make([]any, 0, len(ids)*2)
+	for i, id := range ids {
+		if i > 0 {
+			_, _ = query.WriteString(",")
+		}
+		fmt.Fprintf(&query, "($%d, $%d::timestamptz)", i*2+1, i*2+2)
+		args = append(args, id, starts[id])
+	}
+	_, _ = query.WriteString(`) AS w(account_id, start_at) ON u.account_id = w.account_id
+		WHERE u.created_at >= w.start_at
+		GROUP BY u.account_id`)
+
+	rows, err := r.sql.QueryContext(ctx, query.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var accountID int64
+		stats := &usagestats.AccountStats{}
+		if err := rows.Scan(&accountID, &stats.Requests, &stats.Tokens, &stats.Cost, &stats.StandardCost, &stats.UserCost); err != nil {
+			return nil, err
+		}
+		result[accountID] = stats
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if _, ok := result[id]; !ok {
+			result[id] = &usagestats.AccountStats{}
+		}
+	}
+	return result, nil
+}
+
+// GetAccountWindowCostsBatch returns only the standard (pre-multiplier)
+// window cost used by scheduler admission. Keeping this projection narrow
+// avoids aggregating request/token/user-cost columns on the gateway hot path.
+func (r *usageLogRepository) GetAccountWindowCostsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]float64, error) {
+	result := make(map[int64]float64, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+	uniqueIDs := make([]int64, 0, len(accountIDs))
+	seen := make(map[int64]struct{}, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID <= 0 {
+			continue
+		}
+		if _, ok := seen[accountID]; ok {
+			continue
+		}
+		seen[accountID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, accountID)
+	}
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	rows, err := r.sql.QueryContext(ctx, `
+		SELECT account_id, COALESCE(SUM(total_cost), 0)
+		FROM usage_logs
+		WHERE account_id = ANY($1) AND created_at >= $2
+		GROUP BY account_id
+	`, pq.Array(uniqueIDs), startTime)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var accountID int64
+		var cost float64
+		if err := rows.Scan(&accountID, &cost); err != nil {
+			return nil, err
+		}
+		result[accountID] = cost
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, accountID := range uniqueIDs {
+		if _, ok := result[accountID]; !ok {
+			result[accountID] = 0
+		}
+	}
+	return result, nil
+}
+
+// GetGeminiUsageTotalsBatch 批量聚合 Gemini 账号在窗口内的 Pro/Flash 请求与用量。
+// 模型分类规则与 service.geminiModelClassFromName 一致：model 包含 flash/lite 视为 flash，其余视为 pro。
+func (r *usageLogRepository) GetGeminiUsageTotalsBatch(ctx context.Context, accountIDs []int64, startTime, endTime time.Time) (map[int64]service.GeminiUsageTotals, error) {
+	result := make(map[int64]service.GeminiUsageTotals, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return result, nil
+	}
+
+	query := `
+		SELECT
+			account_id,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 1 ELSE 0 END), 0) AS flash_requests,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE 1 END), 0) AS pro_requests,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN (input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) ELSE 0 END), 0) AS flash_tokens,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE (input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) END), 0) AS pro_tokens,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN actual_cost ELSE 0 END), 0) AS flash_cost,
+			COALESCE(SUM(CASE WHEN LOWER(COALESCE(model, '')) LIKE '%flash%' OR LOWER(COALESCE(model, '')) LIKE '%lite%' THEN 0 ELSE actual_cost END), 0) AS pro_cost
+		FROM usage_logs
+		WHERE account_id = ANY($1) AND created_at >= $2 AND created_at < $3
+		GROUP BY account_id
+	`
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array(accountIDs), startTime, endTime)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var accountID int64
+		var totals service.GeminiUsageTotals
+		if err := rows.Scan(
+			&accountID,
+			&totals.FlashRequests,
+			&totals.ProRequests,
+			&totals.FlashTokens,
+			&totals.ProTokens,
+			&totals.FlashCost,
+			&totals.ProCost,
+		); err != nil {
+			return nil, err
+		}
+		result[accountID] = totals
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, accountID := range accountIDs {
+		if _, ok := result[accountID]; !ok {
+			result[accountID] = service.GeminiUsageTotals{}
+		}
+	}
+	return result, nil
+}
+
+// UsageStats represents usage statistics
+type UsageStats = usagestats.UsageStats
+
+// BatchUserUsageStats represents usage stats for a single user
+type BatchUserUsageStats = usagestats.BatchUserUsageStats
+
+// PlatformUsage represents per-platform usage breakdown
+type PlatformUsage = usagestats.PlatformUsage
+
+func normalizePositiveInt64IDs(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// GetBatchUserUsageStats gets today and total actual_cost for multiple users within a time range.
+// If startTime is zero, defaults to 30 days ago.
+// GetBatchUserUsageStats gets today and total actual_cost for multiple users within a time range.
+// If startTime is zero, defaults to 30 days ago.
+func (r *usageLogRepository) GetBatchUserUsageStats(ctx context.Context, userIDs []int64, startTime, endTime time.Time) (map[int64]*BatchUserUsageStats, error) {
+	return r.GetBatchUserUsageStatsWithOptions(ctx, userIDs, startTime, endTime, true)
+}
+
+func formatInt64IDList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(ids) * 8)
+	for i, id := range ids {
+		if i > 0 {
+			_ = b.WriteByte(',')
+		}
+		_, _ = b.WriteString(strconv.FormatInt(id, 10))
+	}
+	return b.String()
+}
+
+// GetBatchUserUsageStatsWithOptions can skip the per-platform breakdown.
+//
+// The users list only needs ByPlatform when one of the platform usage columns is
+// visible. Without that column the extra two JOINs and the second GROUP BY key
+// only make a bounded 30-day slice more expensive for no visible benefit.
+func (r *usageLogRepository) GetBatchUserUsageStatsWithOptions(ctx context.Context, userIDs []int64, startTime, endTime time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
+	normalizedUserIDs := normalizePositiveInt64IDs(userIDs)
+	if len(normalizedUserIDs) == 0 {
+		return map[int64]*BatchUserUsageStats{}, nil
+	}
+	sort.Slice(normalizedUserIDs, func(i, j int) bool { return normalizedUserIDs[i] < normalizedUserIDs[j] })
+
+	today := timezone.StartOfDay(r.dashboardNow())
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query:    "batch_user_usage",
+		Start:    startTime.UTC().Format(time.RFC3339Nano),
+		End:      endTime.UTC().Format(time.RFC3339Nano),
+		Timezone: resolveUsageStatsTimezone(),
+		Extra:    fmt.Sprintf("ids=%s|plat=%t|today=%s", formatInt64IDList(normalizedUserIDs), includePlatformBreakdown, today.UTC().Format(time.RFC3339Nano)),
+	}, func(ctx context.Context) (map[int64]*BatchUserUsageStats, error) {
+		return r.getBatchUserUsageStatsUncached(ctx, normalizedUserIDs, startTime, endTime, today, includePlatformBreakdown)
+	})
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsUncached(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
+	now := r.dashboardNow()
+	if startTime.IsZero() {
+		startTime = now.AddDate(0, 0, -30)
+	}
+	if endTime.IsZero() {
+		endTime = now
+	}
+
+	if r.rollupReadEnabled.Load() {
+		if stats, covered, err := r.getBatchUserUsageStatsWithRollups(ctx, normalizedUserIDs, startTime, endTime, today, now, includePlatformBreakdown); err == nil && covered {
+			return stats, nil
+		}
+	}
+	return r.getBatchUserUsageStatsRaw(ctx, normalizedUserIDs, startTime, endTime, today, time.Time{}, time.Time{}, includePlatformBreakdown)
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsWithRollups(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today, now time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, bool, error) {
+	minStart := startTime
+	if today.Before(minStart) {
+		minStart = today
+	}
+	maxEnd := endTime
+	if now.After(maxEnd) {
+		maxEnd = now
+	}
+	// Rollup buckets are whole local hours; ensure neither startTime nor endTime
+	// cuts mid-hour inside [window.from, window.cutoff).
+	var (
+		window rollupWindow
+		ok     bool
+	)
+	if includePlatformBreakdown {
+		window, ok = r.rollupBoundsForDimension(ctx, minStart, maxEnd, "user_group", 0)
+	} else {
+		window, ok = r.rollupBounds(ctx, minStart, maxEnd)
+	}
+	if !ok {
+		return nil, false, nil
+	}
+	if startTime.After(window.from) && startTime.Before(window.cutoff) && !startTime.Equal(floorLocalHour(startTime)) {
+		return nil, false, nil
+	}
+	if endTime.After(window.from) && endTime.Before(window.cutoff) && !endTime.Equal(floorLocalHour(endTime)) {
+		return nil, false, nil
+	}
+
+	result := make(map[int64]*BatchUserUsageStats, len(normalizedUserIDs))
+	platformByUser := make(map[int64]map[string]*PlatformUsage, len(normalizedUserIDs))
+	for _, id := range normalizedUserIDs {
+		result[id] = &BatchUserUsageStats{UserID: id}
+	}
+	addPlatform := func(userID int64, platform string, total, todayTotal float64) {
+		if platform == "" {
+			return
+		}
+		pm := platformByUser[userID]
+		if pm == nil {
+			pm = make(map[string]*PlatformUsage, 4)
+			platformByUser[userID] = pm
+		}
+		entry := pm[platform]
+		if entry == nil {
+			entry = &PlatformUsage{Platform: platform}
+			pm[platform] = entry
+		}
+		entry.TotalActualCost += total
+		entry.TodayActualCost += todayTotal
+	}
+
+	rawRanges := window.rawRanges()
+	rawParts := make([]map[int64]*BatchUserUsageStats, len(rawRanges))
+	buildRawTask := func(idx int, raw timeRange) func(context.Context) error {
+		rawEnd := raw.end
+		// Keep the live tail open-ended so writes during the current second are never
+		// clipped from TodayActualCost; TotalActualCost still enforces endTime in SQL.
+		if raw.start.Equal(window.cutoff) {
+			rawEnd = time.Time{}
+		}
+		return func(taskCtx context.Context) error {
+			part, err := r.getBatchUserUsageStatsRaw(taskCtx, normalizedUserIDs, startTime, endTime, today, raw.start, rawEnd, includePlatformBreakdown)
+			if err != nil {
+				return err
+			}
+			rawParts[idx] = part
+			return nil
+		}
+	}
+
+	parallel := canParallelizeWave8SQLExecutor(r.sql)
+	if !includePlatformBreakdown {
+		type rollupCostRow struct {
+			userID     int64
+			total      float64
+			todayTotal float64
+		}
+		var rollupRows []rollupCostRow
+		tasks := make([]func(context.Context) error, 0, 1+len(rawRanges))
+		tasks = append(tasks, func(taskCtx context.Context) error {
+			query := `
+				SELECT
+					user_id,
+					COALESCE(SUM(actual_cost) FILTER (WHERE bucket_start >= $4 AND bucket_start < $5), 0) AS total_cost,
+					COALESCE(SUM(actual_cost) FILTER (WHERE bucket_start >= $6), 0) AS today_cost
+				FROM usage_dashboard_hourly_users
+				WHERE user_id = ANY($1)
+				  AND bucket_start >= $2
+				  AND bucket_start < $3
+				GROUP BY user_id
+			`
+			rows, err := r.sql.QueryContext(taskCtx, query, pq.Array(normalizedUserIDs), window.from, window.cutoff, startTime, endTime, today)
+			if err != nil {
+				return err
+			}
+			localRows := make([]rollupCostRow, 0, len(normalizedUserIDs))
+			for rows.Next() {
+				var row rollupCostRow
+				if err := rows.Scan(&row.userID, &row.total, &row.todayTotal); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				localRows = append(localRows, row)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			rollupRows = localRows
+			return nil
+		})
+		for i, raw := range rawRanges {
+			tasks = append(tasks, buildRawTask(i, raw))
+		}
+		if err := runWave8Tasks(ctx, parallel, tasks...); err != nil {
+			return nil, false, err
+		}
+		for _, row := range rollupRows {
+			if stats, ok := result[row.userID]; ok {
+				stats.TotalActualCost += row.total
+				stats.TodayActualCost += row.todayTotal
+			}
+		}
+	} else {
+		query := `
+			SELECT
+				d.user_id,
+				d.group_id,
+				COALESCE(NULLIF(g.platform, ''), '') AS platform,
+				COALESCE(SUM(d.actual_cost) FILTER (WHERE d.bucket_start >= $4 AND d.bucket_start < $5), 0) AS total_cost,
+				COALESCE(SUM(d.actual_cost) FILTER (WHERE d.bucket_start >= $6), 0) AS today_cost
+			FROM usage_dashboard_hourly_dimensions d
+			LEFT JOIN groups g ON g.id = d.group_id
+			WHERE d.dimension_type = 'user_group'
+			  AND d.user_id = ANY($1)
+			  AND d.bucket_start >= $2
+			  AND d.bucket_start < $3
+			GROUP BY d.user_id, d.group_id, COALESCE(NULLIF(g.platform, ''), '')
+		`
+		rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedUserIDs), window.from, window.cutoff, startTime, endTime, today)
+		if err != nil {
+			return nil, false, err
+		}
+		needsRawFallback := false
+		for rows.Next() {
+			var userID, groupID int64
+			var platform string
+			var total, todayTotal float64
+			if err := rows.Scan(&userID, &groupID, &platform, &total, &todayTotal); err != nil {
+				_ = rows.Close()
+				return nil, false, err
+			}
+			if (groupID == 0 || platform == "") && (total > 0 || todayTotal > 0) {
+				// Account-level platform fallback cannot be inferred from user_group rollup alone.
+				needsRawFallback = true
+				break
+			}
+			stats, ok := result[userID]
+			if !ok {
+				continue
+			}
+			stats.TotalActualCost += total
+			stats.TodayActualCost += todayTotal
+			addPlatform(userID, platform, total, todayTotal)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, false, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, false, err
+		}
+		if needsRawFallback {
+			return nil, false, nil
+		}
+		if len(rawRanges) > 0 {
+			rawTasks := make([]func(context.Context) error, 0, len(rawRanges))
+			for i, raw := range rawRanges {
+				rawTasks = append(rawTasks, buildRawTask(i, raw))
+			}
+			if err := runWave8Tasks(ctx, parallel, rawTasks...); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+
+	for _, part := range rawParts {
+		for id, p := range part {
+			dst := result[id]
+			if dst == nil || p == nil {
+				continue
+			}
+			dst.TotalActualCost += p.TotalActualCost
+			dst.TodayActualCost += p.TodayActualCost
+			for _, bp := range p.ByPlatform {
+				addPlatform(id, bp.Platform, bp.TotalActualCost, bp.TodayActualCost)
+			}
+		}
+	}
+
+	if includePlatformBreakdown {
+		for id, pm := range platformByUser {
+			if len(pm) == 0 {
+				continue
+			}
+			list := make([]PlatformUsage, 0, len(pm))
+			for _, entry := range pm {
+				list = append(list, *entry)
+			}
+			sort.Slice(list, func(i, j int) bool {
+				if list[i].TotalActualCost != list[j].TotalActualCost {
+					return list[i].TotalActualCost > list[j].TotalActualCost
+				}
+				return list[i].Platform < list[j].Platform
+			})
+			result[id].ByPlatform = list
+		}
+	}
+
+	return result, true, nil
+}
+
+func (r *usageLogRepository) getBatchUserUsageStatsRaw(ctx context.Context, normalizedUserIDs []int64, startTime, endTime, today, sliceStart, sliceEnd time.Time, includePlatformBreakdown bool) (map[int64]*BatchUserUsageStats, error) {
+	result := make(map[int64]*BatchUserUsageStats, len(normalizedUserIDs))
+	for _, id := range normalizedUserIDs {
+		result[id] = &BatchUserUsageStats{UserID: id}
+	}
+
+	args := []any{pq.Array(normalizedUserIDs), startTime, endTime, today}
+	rangeCond := "ul.created_at >= LEAST($2, $4)"
+	if !sliceStart.IsZero() {
+		args = append(args, sliceStart)
+		rangeCond = fmt.Sprintf("ul.created_at >= $%d", len(args))
+	}
+	if !sliceEnd.IsZero() {
+		args = append(args, sliceEnd)
+		rangeCond += fmt.Sprintf(" AND ul.created_at < $%d", len(args))
+	}
+
+	if !includePlatformBreakdown {
+		query := `
+			SELECT
+				ul.user_id,
+				COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $2 AND ul.created_at < $3), 0) as total_cost,
+				COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $4), 0) as today_cost
+			FROM usage_logs ul
+			WHERE ul.user_id = ANY($1)
+			  AND ` + rangeCond + `
+			  AND ` + usageLogSuccessFilterUL + `
+			GROUP BY ul.user_id
+		`
+		rows, err := r.sql.QueryContext(ctx, query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var userID int64
+			var total float64
+			var todayTotal float64
+			if err := rows.Scan(&userID, &total, &todayTotal); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if stats, ok := result[userID]; ok {
+				stats.TotalActualCost += total
+				stats.TodayActualCost += todayTotal
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return result, nil
+	}
+
+	// GROUP BY (user_id, effective_platform) 一次查询同时得到总值与按平台拆分。
+	// 应用层把同一 user_id 的多行累加为总值，并把非空 platform 行收集到 ByPlatform。
+	query := `
+		SELECT
+			ul.user_id,
+			` + usageLogEffectivePlatformExpr + ` as platform,
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $2 AND ul.created_at < $3), 0) as total_cost,
+			COALESCE(SUM(ul.actual_cost) FILTER (WHERE ul.created_at >= $4), 0) as today_cost
+		FROM usage_logs ul
+		LEFT JOIN groups g ON g.id = ul.group_id
+		LEFT JOIN accounts a ON a.id = ul.account_id
+		WHERE ul.user_id = ANY($1)
+		  AND ` + rangeCond + `
+		  AND ` + usageLogSuccessFilterUL + `
+		GROUP BY ul.user_id, ` + usageLogEffectivePlatformExpr + `
+	`
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var userID int64
+		var platform sql.NullString
+		var total float64
+		var todayTotal float64
+		if err := rows.Scan(&userID, &platform, &total, &todayTotal); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		stats, ok := result[userID]
+		if !ok {
+			continue
+		}
+		stats.TotalActualCost += total
+		stats.TodayActualCost += todayTotal
+		if platform.Valid && platform.String != "" {
+			stats.ByPlatform = append(stats.ByPlatform, PlatformUsage{
+				Platform:        platform.String,
+				TotalActualCost: total,
+				TodayActualCost: todayTotal,
+			})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// BatchAPIKeyUsageStats represents usage stats for a single API key
+type BatchAPIKeyUsageStats = usagestats.BatchAPIKeyUsageStats
+
+// GetBatchAPIKeyUsageStats gets today and total actual_cost for multiple API keys within a time range.
+// If startTime is zero, defaults to 30 days ago.
+func (r *usageLogRepository) GetBatchAPIKeyUsageStats(ctx context.Context, apiKeyIDs []int64, startTime, endTime time.Time) (map[int64]*BatchAPIKeyUsageStats, error) {
+	normalizedAPIKeyIDs := normalizePositiveInt64IDs(apiKeyIDs)
+	if len(normalizedAPIKeyIDs) == 0 {
+		return map[int64]*BatchAPIKeyUsageStats{}, nil
+	}
+	sort.Slice(normalizedAPIKeyIDs, func(i, j int) bool { return normalizedAPIKeyIDs[i] < normalizedAPIKeyIDs[j] })
+
+	now := r.dashboardNow()
+	today := timezone.StartOfDay(now)
+	if r.statsCache != nil && now.Sub(today) >= userDashboardClosedGrace {
+		var headStart, closedStart time.Time
+		canSplit := false
+		if startTime.IsZero() && endTime.IsZero() {
+			// Preserve the exact rolling 30-day start while still caching the 29
+			// complete closed local days for 26 hours.
+			rollingStart := now.AddDate(0, 0, -30)
+			closedStart = today.AddDate(0, 0, -29)
+			if rollingStart.Before(closedStart) {
+				headStart = rollingStart
+			} else {
+				closedStart = rollingStart
+			}
+			canSplit = closedStart.Before(today)
+		} else if !startTime.IsZero() && startTime.Before(today) && (endTime.IsZero() || endTime.After(today)) && today.Sub(startTime) >= 24*time.Hour {
+			closedStart = startTime
+			canSplit = true
+		}
+		if canSplit {
+			return r.getBatchAPIKeyUsageStatsSplit(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime)
+		}
+	}
+
+	// Preserve zero (rolling-range) defaults in the identity instead of putting
+	// time.Now() nanoseconds in every key. Explicit ranges remain exact.
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "batch_api_key_usage", APIKeyIDs: normalizedAPIKeyIDs,
+		Start: startTime.UTC().Format(time.RFC3339Nano), End: endTime.UTC().Format(time.RFC3339Nano),
+		Timezone: resolveUsageStatsTimezone(), Extra: today.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) (map[int64]*BatchAPIKeyUsageStats, error) {
+		return r.getBatchAPIKeyUsageStatsUncached(ctx, normalizedAPIKeyIDs, startTime, endTime)
+	})
+}
+
+type batchAPIKeyLiveCost struct {
+	RangeCost float64 `json:"r"`
+	TodayCost float64 `json:"t"`
+}
+
+// getBatchAPIKeyUsageStatsSplit separates complete closed days (cached for 26 h)
+// from the live boundary slices (today, plus any oldest partial rolling day,
+// cached for the default short TTL) so refreshing /keys does not re-scan 30 days
+// of usage_logs every 60 seconds for high-volume API keys.
+func (r *usageLogRepository) getBatchAPIKeyUsageStatsSplit(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time) (map[int64]*BatchAPIKeyUsageStats, error) {
+	return r.getBatchAPIKeyUsageStatsSplitWithMode(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime, canParallelizeWave8CachedParts(r, 2))
+}
+
+func (r *usageLogRepository) getBatchAPIKeyUsageStatsSplitWithMode(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time, parallel bool) (map[int64]*BatchAPIKeyUsageStats, error) {
+	tz := resolveUsageStatsTimezone()
+	liveKey := usageStatsCacheKey{
+		Query:     "batch_api_key_usage_live",
+		APIKeyIDs: normalizedAPIKeyIDs,
+		Start:     today.UTC().Format(time.RFC3339Nano),
+		End:       endTime.UTC().Format(time.RFC3339Nano),
+		Timezone:  tz,
+	}
+	if !headStart.IsZero() {
+		// Rolling default keeps canonical key per local day (avoiding time.Now()
+		// nanoseconds in Redis keys) while SQL filters from exact rollingStart.
+		liveKey.Extra = "rolling30d:" + closedStart.UTC().Format(time.RFC3339Nano)
+	}
+
+	var (
+		closedCosts map[int64]float64
+		liveCosts   map[int64]batchAPIKeyLiveCost
+	)
+	if err := runWave8Tasks(ctx, parallel,
+		func(taskCtx context.Context) error {
+			var err error
+			closedCosts, err = loadUsageStatsCached(r.statsCache, taskCtx, usageStatsCacheKey{
+				Query:     "batch_api_key_usage_closed",
+				APIKeyIDs: normalizedAPIKeyIDs,
+				Start:     closedStart.UTC().Format(time.RFC3339Nano),
+				End:       today.UTC().Format(time.RFC3339Nano),
+				Timezone:  tz,
+				TTL:       usageStatsKeyClosedDaysTTL,
+			}, func(ctx context.Context) (map[int64]float64, error) {
+				return r.queryBatchAPIKeyActualCostRange(ctx, normalizedAPIKeyIDs, closedStart, today)
+			})
+			return err
+		},
+		func(taskCtx context.Context) error {
+			var err error
+			liveCosts, err = loadUsageStatsCached(r.statsCache, taskCtx, liveKey, func(ctx context.Context) (map[int64]batchAPIKeyLiveCost, error) {
+				return r.queryBatchAPIKeyLiveActualCost(ctx, normalizedAPIKeyIDs, headStart, closedStart, today, endTime)
+			})
+			return err
+		},
+	); err != nil {
+		return nil, err
+	}
+
+	result := make(map[int64]*BatchAPIKeyUsageStats, len(normalizedAPIKeyIDs))
+	for _, id := range normalizedAPIKeyIDs {
+		live := liveCosts[id]
+		result[id] = &BatchAPIKeyUsageStats{
+			APIKeyID:        id,
+			TotalActualCost: closedCosts[id] + live.RangeCost,
+			TodayActualCost: live.TodayCost,
+		}
+	}
+	return result, nil
+}
+
+func (r *usageLogRepository) queryBatchAPIKeyLiveActualCost(ctx context.Context, normalizedAPIKeyIDs []int64, headStart, closedStart, today, endTime time.Time) (map[int64]batchAPIKeyLiveCost, error) {
+	var (
+		query string
+		args  []any
+	)
+	switch {
+	case !headStart.IsZero():
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost) FILTER (WHERE (created_at >= $2 AND created_at < $3) OR created_at >= $4), 0) AS range_cost,
+				COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $4), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND ((created_at >= $2 AND created_at < $3) OR created_at >= $4)
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), headStart, closedStart, today}
+	case !endTime.IsZero():
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost) FILTER (WHERE created_at < $3), 0) AS range_cost,
+				COALESCE(SUM(actual_cost), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND created_at >= $2
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), today, endTime}
+	default:
+		query = `
+			SELECT
+				api_key_id,
+				COALESCE(SUM(actual_cost), 0) AS range_cost,
+				COALESCE(SUM(actual_cost), 0) AS today_cost
+			FROM usage_logs
+			WHERE api_key_id = ANY($1)
+			  AND created_at >= $2
+			GROUP BY api_key_id
+		`
+		args = []any{pq.Array(normalizedAPIKeyIDs), today}
+	}
+
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]batchAPIKeyLiveCost, len(normalizedAPIKeyIDs))
+	for rows.Next() {
+		var id int64
+		var item batchAPIKeyLiveCost
+		if err := rows.Scan(&id, &item.RangeCost, &item.TodayCost); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[id] = item
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *usageLogRepository) queryBatchAPIKeyActualCostRange(ctx context.Context, normalizedAPIKeyIDs []int64, start, end time.Time) (map[int64]float64, error) {
+	query := `
+		SELECT
+			api_key_id,
+			COALESCE(SUM(actual_cost), 0) AS cost
+		FROM usage_logs
+		WHERE api_key_id = ANY($1)
+		  AND created_at >= $2`
+	args := []any{pq.Array(normalizedAPIKeyIDs), start}
+	if !end.IsZero() {
+		query += " AND created_at < $3"
+		args = append(args, end)
+	}
+	query += " GROUP BY api_key_id"
+
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]float64, len(normalizedAPIKeyIDs))
+	for rows.Next() {
+		var id int64
+		var cost float64
+		if err := rows.Scan(&id, &cost); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		out[id] = cost
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *usageLogRepository) getBatchAPIKeyUsageStatsUncached(ctx context.Context, normalizedAPIKeyIDs []int64, startTime, endTime time.Time) (map[int64]*BatchAPIKeyUsageStats, error) {
+	result := make(map[int64]*BatchAPIKeyUsageStats, len(normalizedAPIKeyIDs))
+	// 默认最近 30 天
+	if startTime.IsZero() {
+		startTime = time.Now().AddDate(0, 0, -30)
+	}
+	if endTime.IsZero() {
+		endTime = time.Now()
+	}
+
+	for _, id := range normalizedAPIKeyIDs {
+		result[id] = &BatchAPIKeyUsageStats{APIKeyID: id}
+	}
+
+	query := `
+		SELECT
+			api_key_id,
+			COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $2 AND created_at < $3), 0) as total_cost,
+			COALESCE(SUM(actual_cost) FILTER (WHERE created_at >= $4), 0) as today_cost
+		FROM usage_logs
+		WHERE api_key_id = ANY($1)
+		  AND created_at >= LEAST($2, $4)
+		GROUP BY api_key_id
+	`
+	today := timezone.Today()
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array(normalizedAPIKeyIDs), startTime, endTime, today)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var apiKeyID int64
+		var total float64
+		var todayTotal float64
+		if err := rows.Scan(&apiKeyID, &total, &todayTotal); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		if stats, ok := result[apiKeyID]; ok {
+			stats.TotalActualCost = total
+			stats.TodayActualCost = todayTotal
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return result, nil
+}
+
+// resolveEndpointColumn maps endpoint type to the corresponding DB column name.
+func resolveEndpointColumn(endpointType string) string {
+	switch endpointType {
+	case "upstream":
+		return "ul.upstream_endpoint"
+	case "path":
+		return "ul.inbound_endpoint || ' -> ' || ul.upstream_endpoint"
+	default:
+		return "ul.inbound_endpoint"
+	}
+}
+
+// GetGlobalStats gets usage statistics for all users within a time range
+func (r *usageLogRepository) GetGlobalStats(ctx context.Context, startTime, endTime time.Time) (*UsageStats, error) {
+	query := `
+		SELECT
+			COUNT(*) as total_requests,
+			COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+			COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+			COALESCE(SUM(cache_creation_tokens + cache_read_tokens), 0) as total_cache_tokens,
+			COALESCE(SUM(total_cost), 0) as total_cost,
+			COALESCE(SUM(actual_cost), 0) as total_actual_cost,
+			COALESCE(AVG(duration_ms), 0) as avg_duration_ms
+		FROM usage_logs
+		WHERE created_at >= $1 AND created_at < $2
+	`
+
+	stats := &UsageStats{}
+	if err := scanSingleRow(
+		ctx,
+		r.sql,
+		query,
+		[]any{startTime, endTime},
+		&stats.TotalRequests,
+		&stats.TotalInputTokens,
+		&stats.TotalOutputTokens,
+		&stats.TotalCacheTokens,
+		&stats.TotalCost,
+		&stats.TotalActualCost,
+		&stats.AverageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return stats, nil
+}
+
+// GetStatsWithFilters gets usage statistics with optional filters.
+func (r *usageLogRepository) GetStatsWithFilters(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "stats_with_filters", Filters: usageFiltersFingerprintOf(filters),
+	}, func(ctx context.Context) (*UsageStats, error) {
+		if r.rollupReadEnabled.Load() {
+			if stats, covered, err := r.GetStatsWithRollups(ctx, filters); err == nil && covered {
+				return stats, nil
+			}
+		}
+		return r.getStatsWithFiltersRaw(ctx, filters)
+	})
+}
+
+// getStatsWithFiltersRaw gets usage statistics with optional filters.
+func (r *usageLogRepository) getStatsWithFiltersRaw(ctx context.Context, filters UsageLogFilters) (*UsageStats, error) {
+	conditions := make([]string, 0, 9)
+	args := make([]any, 0, 9)
+
+	if filters.UserID > 0 {
+		conditions = append(conditions, fmt.Sprintf("user_id = $%d", len(args)+1))
+		args = append(args, filters.UserID)
+	}
+	if filters.UserSubsiteID > 0 {
+		conditions = append(conditions, fmt.Sprintf("EXISTS (SELECT 1 FROM users u WHERE u.id = usage_logs.user_id AND u.subsite_id = $%d)", len(args)+1))
+		args = append(args, filters.UserSubsiteID)
+	}
+	if filters.TeamID != nil && *filters.TeamID > 0 {
+		conditions = append(conditions, fmt.Sprintf("team_id = $%d", len(args)+1))
+		args = append(args, *filters.TeamID)
+	} else if filters.PersonalOnly {
+		conditions = append(conditions, "team_id IS NULL")
+	}
+	if filters.APIKeyID > 0 {
+		conditions = append(conditions, fmt.Sprintf("api_key_id = $%d", len(args)+1))
+		args = append(args, filters.APIKeyID)
+	}
+	if filters.AccountID > 0 {
+		conditions = append(conditions, fmt.Sprintf("account_id = $%d", len(args)+1))
+		args = append(args, filters.AccountID)
+	}
+	if filters.GroupID > 0 {
+		conditions = append(conditions, fmt.Sprintf("group_id = $%d", len(args)+1))
+		args = append(args, filters.GroupID)
+	}
+	conditions, args = appendUsageLogModelWhereCondition(conditions, args, filters.Model, filters.ModelFilterSource)
+	conditions, args = appendRequestTypeOrStreamWhereCondition(conditions, args, filters.RequestType, filters.Stream)
+	conditions, args = appendNativeCompactionV2WhereCondition(conditions, args, filters.NativeCompactionV2, "")
+	if filters.BillingType != nil {
+		conditions = append(conditions, fmt.Sprintf("billing_type = $%d", len(args)+1))
+		args = append(args, int16(*filters.BillingType))
+	}
+	conditions, args = appendUsageLogBillingModeWhereCondition(conditions, args, filters.BillingMode)
+	if filters.UpstreamModelMismatch != nil {
+		conditions = append(conditions, upstreamModelMismatchCondition("upstream_model_mismatch", *filters.UpstreamModelMismatch))
+	}
+	if filters.StartTime != nil {
+		conditions = append(conditions, fmt.Sprintf("created_at >= $%d", len(args)+1))
+		args = append(args, *filters.StartTime)
+	}
+	if filters.EndTime != nil {
+		conditions = append(conditions, fmt.Sprintf("created_at < $%d", len(args)+1))
+		args = append(args, *filters.EndTime)
+	}
+
+	switch filters.StatsScope {
+	case usagestats.StatsScopeSummary:
+		return r.queryUsageStatsSummary(ctx, buildWhere(conditions), args, filters.OmitAccountCost)
+	case usagestats.StatsScopeEndpoints:
+		useAccountCost := filters.AccountID > 0 && filters.UserID == 0 && filters.APIKeyID == 0
+		return r.queryUsageStatsEndpoints(ctx, buildWhere(conditions), args, useAccountCost)
+	}
+
+	query := fmt.Sprintf(`
+		WITH scoped AS (
+			SELECT
+				COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown') AS inbound_endpoint,
+				COALESCE(NULLIF(TRIM(upstream_endpoint), ''), 'unknown') AS upstream_endpoint,
+				input_tokens,
+				output_tokens,
+				cache_creation_tokens,
+				cache_read_tokens,
+				total_cost,
+				actual_cost,
+				COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1) AS account_cost,
+				duration_ms
+			FROM usage_logs
+			%s
+		)
+		SELECT
+			GROUPING(inbound_endpoint) AS inbound_grouped,
+			GROUPING(upstream_endpoint) AS upstream_grouped,
+			inbound_endpoint,
+			upstream_endpoint,
+			COUNT(*) AS requests,
+			COALESCE(SUM(input_tokens), 0) AS input_tokens,
+			COALESCE(SUM(output_tokens), 0) AS output_tokens,
+			COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+			COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+			COALESCE(SUM(total_cost), 0) AS cost,
+			COALESCE(SUM(actual_cost), 0) AS actual_cost,
+			COALESCE(SUM(account_cost), 0) AS account_cost,
+			COALESCE(AVG(duration_ms), 0) AS avg_duration_ms
+		FROM scoped
+		GROUP BY GROUPING SETS (
+			(),
+			(inbound_endpoint),
+			(upstream_endpoint),
+			(inbound_endpoint, upstream_endpoint)
+		)
+	`, buildWhere(conditions))
+
+	stats := &UsageStats{}
+	var totalAccountCost float64
+	useAccountCostForEndpoint := filters.AccountID > 0 && filters.UserID == 0 && filters.APIKeyID == 0
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			inboundGrouped, upstreamGrouped                                      int
+			inboundEndpoint, upstreamEndpoint                                    sql.NullString
+			requests, inputTokens, outputTokens, cacheCreationTokens, cacheReads int64
+			cost, actualCost, accountCost, averageDurationMs                     float64
+		)
+		if err := rows.Scan(
+			&inboundGrouped,
+			&upstreamGrouped,
+			&inboundEndpoint,
+			&upstreamEndpoint,
+			&requests,
+			&inputTokens,
+			&outputTokens,
+			&cacheCreationTokens,
+			&cacheReads,
+			&cost,
+			&actualCost,
+			&accountCost,
+			&averageDurationMs,
+		); err != nil {
+			return nil, err
+		}
+
+		totalTokens := inputTokens + outputTokens + cacheCreationTokens + cacheReads
+		endpointActualCost := actualCost
+		if useAccountCostForEndpoint {
+			endpointActualCost = accountCost
+		}
+
+		switch {
+		case inboundGrouped == 1 && upstreamGrouped == 1:
+			stats.TotalRequests = requests
+			stats.TotalInputTokens = inputTokens
+			stats.TotalOutputTokens = outputTokens
+			stats.TotalCacheCreationTokens = cacheCreationTokens
+			stats.TotalCacheReadTokens = cacheReads
+			stats.TotalCacheTokens = cacheCreationTokens + cacheReads
+			stats.TotalCost = cost
+			stats.TotalActualCost = actualCost
+			totalAccountCost = accountCost
+			stats.AverageDurationMs = averageDurationMs
+		case inboundGrouped == 0 && upstreamGrouped == 1:
+			stats.Endpoints = append(stats.Endpoints, EndpointStat{
+				Endpoint: inboundEndpoint.String, Requests: requests, TotalTokens: totalTokens,
+				Cost: cost, ActualCost: endpointActualCost,
+			})
+		case inboundGrouped == 1 && upstreamGrouped == 0:
+			stats.UpstreamEndpoints = append(stats.UpstreamEndpoints, EndpointStat{
+				Endpoint: upstreamEndpoint.String, Requests: requests, TotalTokens: totalTokens,
+				Cost: cost, ActualCost: endpointActualCost,
+			})
+		case inboundGrouped == 0 && upstreamGrouped == 0:
+			stats.EndpointPaths = append(stats.EndpointPaths, EndpointStat{
+				Endpoint: inboundEndpoint.String + " -> " + upstreamEndpoint.String,
+				Requests: requests, TotalTokens: totalTokens, Cost: cost, ActualCost: endpointActualCost,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	sortEndpointStats := func(values []EndpointStat) {
+		sort.Slice(values, func(i, j int) bool {
+			if values[i].Requests != values[j].Requests {
+				return values[i].Requests > values[j].Requests
+			}
+			return values[i].Endpoint < values[j].Endpoint
+		})
+	}
+	sortEndpointStats(stats.Endpoints)
+	sortEndpointStats(stats.UpstreamEndpoints)
+	sortEndpointStats(stats.EndpointPaths)
+
+	stats.TotalAccountCost = &totalAccountCost
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+
+	return stats, nil
+}
+
+// queryUsageStatsSummary is the totals half of the usage stats. Everything it reads is a numeric column that
+// idx_usage_logs_user_created_dims carries (tokens, costs, duration), so for a user/group/time scope PostgreSQL
+// answers it from that index. omitAccountCost leaves the two columns that index does not carry out of the query.
+func (r *usageLogRepository) queryUsageStatsSummary(ctx context.Context, whereClause string, args []any, omitAccountCost bool) (*UsageStats, error) {
+	accountCostExpr := "COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0)"
+	if omitAccountCost {
+		accountCostExpr = "0::double precision"
+	}
+	query := fmt.Sprintf(`
+		SELECT
+			COUNT(*),
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cache_creation_tokens), 0),
+			COALESCE(SUM(cache_read_tokens), 0),
+			COALESCE(SUM(total_cost), 0),
+			COALESCE(SUM(actual_cost), 0),
+			%s,
+			COALESCE(AVG(duration_ms), 0)
+		FROM usage_logs
+		%s
+	`, accountCostExpr, whereClause)
+
+	var requests, inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens int64
+	var cost, actualCost, accountCost, averageDurationMs float64
+	if err := scanSingleRow(ctx, r.sql, query, args,
+		&requests, &inputTokens, &outputTokens, &cacheCreationTokens, &cacheReadTokens,
+		&cost, &actualCost, &accountCost, &averageDurationMs,
+	); err != nil {
+		return nil, err
+	}
+	stats := &UsageStats{
+		TotalRequests:            requests,
+		TotalInputTokens:         inputTokens,
+		TotalOutputTokens:        outputTokens,
+		TotalCacheCreationTokens: cacheCreationTokens,
+		TotalCacheReadTokens:     cacheReadTokens,
+		TotalCacheTokens:         cacheCreationTokens + cacheReadTokens,
+		TotalCost:                cost,
+		TotalActualCost:          actualCost,
+		TotalAccountCost:         &accountCost,
+		AverageDurationMs:        averageDurationMs,
+	}
+	stats.TotalTokens = stats.TotalInputTokens + stats.TotalOutputTokens + stats.TotalCacheTokens
+	return stats, nil
+}
+
+// queryUsageStatsEndpoints is the endpoint half of the usage stats: the inbound endpoint breakdown only (the
+// upstream endpoint and path breakdowns are admin-only and not computed). It needs the endpoint text of every row,
+// so it is the part that has to read the table.
+func (r *usageLogRepository) queryUsageStatsEndpoints(ctx context.Context, whereClause string, args []any, useAccountCost bool) (stats *UsageStats, err error) {
+	actualCostExpr := "COALESCE(SUM(actual_cost), 0)"
+	if useAccountCost {
+		actualCostExpr = "COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0)"
+	}
+	query := fmt.Sprintf(`
+		SELECT
+			COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown') AS endpoint,
+			COUNT(*) AS requests,
+			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS total_tokens,
+			COALESCE(SUM(total_cost), 0) AS cost,
+			%s AS actual_cost
+		FROM usage_logs
+		%s
+		GROUP BY 1
+	`, actualCostExpr, whereClause)
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			stats = nil
+		}
+	}()
+	stats = &UsageStats{}
+	for rows.Next() {
+		var row EndpointStat
+		if err := rows.Scan(&row.Endpoint, &row.Requests, &row.TotalTokens, &row.Cost, &row.ActualCost); err != nil {
+			return nil, err
+		}
+		stats.Endpoints = append(stats.Endpoints, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(stats.Endpoints, func(i, j int) bool {
+		if stats.Endpoints[i].Requests != stats.Endpoints[j].Requests {
+			return stats.Endpoints[i].Requests > stats.Endpoints[j].Requests
+		}
+		return stats.Endpoints[i].Endpoint < stats.Endpoints[j].Endpoint
+	})
+	return stats, nil
+}
+
+// AccountUsageHistory represents daily usage history for an account
+type AccountUsageHistory = usagestats.AccountUsageHistory
+
+// AccountUsageSummary represents summary statistics for an account
+type AccountUsageSummary = usagestats.AccountUsageSummary
+
+// AccountUsageStatsResponse represents the full usage statistics response for an account
+type AccountUsageStatsResponse = usagestats.AccountUsageStatsResponse
+
+// EndpointStat represents endpoint usage statistics row.
+type EndpointStat = usagestats.EndpointStat
+
+func (r *usageLogRepository) getEndpointStatsByColumnWithFilters(ctx context.Context, endpointColumn string, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string) (results []EndpointStat, err error) {
+	actualCostExpr := "COALESCE(SUM(actual_cost), 0) as actual_cost"
+	if accountID > 0 && userID == 0 && apiKeyID == 0 {
+		actualCostExpr = "COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as actual_cost"
+	}
+
+	query := fmt.Sprintf(`
+		SELECT
+			COALESCE(NULLIF(TRIM(%s), ''), 'unknown') AS endpoint,
+			COUNT(*) AS requests,
+			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS total_tokens,
+			COALESCE(SUM(total_cost), 0) as cost,
+			%s
+		FROM usage_logs
+		WHERE created_at >= $1 AND created_at < $2
+	`, endpointColumn, actualCostExpr)
+
+	args := []any{startTime, endTime}
+	if userID > 0 {
+		query += fmt.Sprintf(" AND user_id = $%d", len(args)+1)
+		args = append(args, userID)
+	}
+	if apiKeyID > 0 {
+		query += fmt.Sprintf(" AND api_key_id = $%d", len(args)+1)
+		args = append(args, apiKeyID)
+	}
+	if accountID > 0 {
+		query += fmt.Sprintf(" AND account_id = $%d", len(args)+1)
+		args = append(args, accountID)
+	}
+	if groupID > 0 {
+		query += fmt.Sprintf(" AND group_id = $%d", len(args)+1)
+		args = append(args, groupID)
+	}
+	query, args = appendUsageLogModelQueryFilter(query, args, model, modelSource)
+	query, args = appendRequestTypeOrStreamQueryFilter(query, args, requestType, stream)
+	if billingType != nil {
+		query += fmt.Sprintf(" AND billing_type = $%d", len(args)+1)
+		args = append(args, int16(*billingType))
+	}
+	query, args = appendUsageLogBillingModeQueryFilter(query, args, billingMode, "")
+	query += " GROUP BY endpoint ORDER BY requests DESC"
+
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			results = nil
+		}
+	}()
+
+	results = make([]EndpointStat, 0)
+	for rows.Next() {
+		var row EndpointStat
+		if err := rows.Scan(&row.Endpoint, &row.Requests, &row.TotalTokens, &row.Cost, &row.ActualCost); err != nil {
+			return nil, err
+		}
+		results = append(results, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// GetEndpointStatsWithFilters returns inbound endpoint statistics with optional filters.
+func (r *usageLogRepository) GetEndpointStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8) ([]EndpointStat, error) {
+	return r.getEndpointStatsByColumnWithFilters(ctx, "inbound_endpoint", startTime, endTime, userID, apiKeyID, accountID, groupID, model, "", requestType, stream, billingType, "")
+}
+
+// GetUpstreamEndpointStatsWithFilters returns upstream endpoint statistics with optional filters.
+func (r *usageLogRepository) GetUpstreamEndpointStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8) ([]EndpointStat, error) {
+	return r.getEndpointStatsByColumnWithFilters(ctx, "upstream_endpoint", startTime, endTime, userID, apiKeyID, accountID, groupID, model, "", requestType, stream, billingType, "")
+}
+
+const (
+	// accountUsageStatsDBTimeout bounds one database load of the admin account
+	// stats aggregate, all statements included. The daily series is covered by an
+	// index, but the model/endpoint breakdowns still read the heap: a cold load
+	// of an account with millions of rows in the window measured 49-60s on
+	// production, so the budget leaves room for the main aggregate on top while
+	// keeping the whole response under the ~100s edge (Cloudflare) request limit.
+	accountUsageStatsDBTimeout = 90 * time.Second
+	// accountUsageStatsStatementTimeoutSQL raises PostgreSQL's per-statement
+	// ceiling for that load. The cluster default is 30s, which aborts the
+	// breakdown scan before it can return; the merged scan measured 49s idle and
+	// 60.5s while a production billing repricing job saturated IO. Keeping this
+	// below the Go budget means the database, not the client, cancels a runaway
+	// statement; when even this is exceeded the handler answers STATS_TIMEOUT so
+	// the admin can narrow the window instead of reading a generic 500.
+	accountUsageStatsStatementTimeoutSQL = "SET LOCAL statement_timeout = '70s'"
+)
+
+// GetAccountUsageStats returns comprehensive usage statistics for an account
+// over a time range.
+//
+// The aggregate is served from the short-TTL stats cache in front of the
+// database and is built from one covering-index scan: duration is summed in the
+// same GROUP BY as tokens and cost instead of running a second AVG pass.
+func (r *usageLogRepository) GetAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*AccountUsageStatsResponse, error) {
+	return loadUsageStatsCachedWithTimeout(r.statsCache, ctx, usageStatsCacheKey{
+		Query:     "account_usage_stats",
+		AccountID: accountID,
+		Start:     startTime.UTC().Format(time.RFC3339Nano),
+		End:       endTime.UTC().Format(time.RFC3339Nano),
+	}, accountUsageStatsDBTimeout, func(loadCtx context.Context) (*AccountUsageStatsResponse, error) {
+		// The cache helper applies the budget only when a cache is configured;
+		// the direct path needs the same database deadline.
+		loadCtx, cancel := context.WithTimeout(loadCtx, accountUsageStatsDBTimeout)
+		defer cancel()
+		return r.loadAccountUsageStats(loadCtx, accountID, startTime, endTime)
+	})
+}
+
+// loadAccountUsageStats runs the aggregate statements inside a read-only
+// transaction that raises the PostgreSQL statement timeout. The transaction
+// scopes the setting to this load, so the cluster default stays in force for
+// every other query.
+func (r *usageLogRepository) loadAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*AccountUsageStatsResponse, error) {
+	return r.loadAccountUsageStatsWithMode(ctx, accountID, startTime, endTime, canParallelizeWave8SQLExecutor(r.sql))
+}
+
+func (r *usageLogRepository) runAccountStatsReadOnlyTx(ctx context.Context, db *sql.DB, fn func(*usageLogRepository) error) error {
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("begin account usage stats transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, accountUsageStatsStatementTimeoutSQL); err != nil {
+		return fmt.Errorf("set account usage stats statement timeout: %w", err)
+	}
+	return fn(&usageLogRepository{client: r.client, sql: tx})
+}
+
+func (r *usageLogRepository) loadAccountUsageStatsWithMode(ctx context.Context, accountID int64, startTime, endTime time.Time, parallel bool) (*AccountUsageStatsResponse, error) {
+	db, ok := r.sql.(*sql.DB)
+	if !ok {
+		// Transaction-scoped repositories (and tests) cannot open one here; they
+		// keep the caller's deadline and the cluster statement timeout.
+		return r.queryAccountUsageStats(ctx, accountID, startTime, endTime)
+	}
+	if !parallel {
+		var resp *AccountUsageStatsResponse
+		if err := r.runAccountStatsReadOnlyTx(ctx, db, func(scoped *usageLogRepository) error {
+			var qErr error
+			resp, qErr = scoped.queryAccountUsageStats(ctx, accountID, startTime, endTime)
+			return qErr
+		}); err != nil {
+			return nil, err
+		}
+		return resp, nil
+	}
+
+	var (
+		history   []AccountUsageHistory
+		summary   AccountUsageSummary
+		breakdown = accountStatsBreakdown{
+			models:            make([]ModelStat, 0),
+			endpoints:         make([]EndpointStat, 0),
+			upstreamEndpoints: make([]EndpointStat, 0),
+		}
+	)
+	if err := runWave8Tasks(ctx, true,
+		func(taskCtx context.Context) error {
+			return r.runAccountStatsReadOnlyTx(taskCtx, db, func(scoped *usageLogRepository) error {
+				var qErr error
+				history, summary, qErr = scoped.queryAccountUsageHistory(taskCtx, accountID, startTime, endTime)
+				return qErr
+			})
+		},
+		func(taskCtx context.Context) error {
+			var localBreakdown accountStatsBreakdown
+			breakdownErr := r.runAccountStatsReadOnlyTx(taskCtx, db, func(scoped *usageLogRepository) error {
+				var qErr error
+				localBreakdown, qErr = scoped.getAccountStatsBreakdown(taskCtx, accountID, startTime, endTime)
+				return qErr
+			})
+			if breakdownErr != nil {
+				// A timed-out breakdown is the one error the admin can act on (narrow the
+				// window), so it must surface instead of hiding behind an empty chart.
+				if usagestats.IsStatsTimeout(breakdownErr) {
+					return breakdownErr
+				}
+				// Other breakdown failures must not hide the history and summary.
+				if taskCtx.Err() == nil || !errors.Is(breakdownErr, context.Canceled) {
+					logger.LegacyPrintf("repository.usage_log", "getAccountStatsBreakdown failed in GetAccountUsageStats: %v", breakdownErr)
+				}
+				return nil
+			}
+			breakdown = localBreakdown
+			return nil
+		},
+	); err != nil {
+		return nil, err
+	}
+
+	return &AccountUsageStatsResponse{
+		History:           history,
+		Summary:           summary,
+		Models:            breakdown.models,
+		Endpoints:         breakdown.endpoints,
+		UpstreamEndpoints: breakdown.upstreamEndpoints,
+	}, nil
+}
+
+func (r *usageLogRepository) queryAccountUsageStats(ctx context.Context, accountID int64, startTime, endTime time.Time) (*AccountUsageStatsResponse, error) {
+	history, summary, err := r.queryAccountUsageHistory(ctx, accountID, startTime, endTime)
+	if err != nil {
+		return nil, err
+	}
+
+	breakdown, breakdownErr := r.getAccountStatsBreakdown(ctx, accountID, startTime, endTime)
+	if breakdownErr != nil {
+		// A timed-out breakdown is the one error the admin can act on (narrow the
+		// window), so it must surface instead of hiding behind an empty chart.
+		if usagestats.IsStatsTimeout(breakdownErr) {
+			return nil, breakdownErr
+		}
+		// Other breakdown failures must not hide the history and summary.
+		logger.LegacyPrintf("repository.usage_log", "getAccountStatsBreakdown failed in GetAccountUsageStats: %v", breakdownErr)
+	}
+
+	return &AccountUsageStatsResponse{
+		History:           history,
+		Summary:           summary,
+		Models:            breakdown.models,
+		Endpoints:         breakdown.endpoints,
+		UpstreamEndpoints: breakdown.upstreamEndpoints,
+	}, nil
+}
+
+func (r *usageLogRepository) queryAccountUsageHistory(ctx context.Context, accountID int64, startTime, endTime time.Time) (history []AccountUsageHistory, summary AccountUsageSummary, err error) {
+	daysCount := int(endTime.Sub(startTime).Hours()/24) + 1
+	if daysCount <= 0 {
+		daysCount = 30
+	}
+
+	// Grouping on created_at::date instead of TO_CHAR(created_at, ...) is the
+	// same calendar day (both honour the session TimeZone) but avoids formatting
+	// a date string per row: on a multi-million-row account it roughly halves the
+	// aggregate's CPU time.
+	query := `
+		SELECT
+			(created_at::date)::text as date,
+			COUNT(*) as requests,
+			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as tokens,
+			COALESCE(SUM(total_cost), 0) as cost,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as actual_cost,
+			COALESCE(SUM(actual_cost), 0) as user_cost,
+			COALESCE(SUM(COALESCE(duration_ms, 0)), 0) as duration_sum,
+			COUNT(duration_ms) as duration_count
+		FROM usage_logs
+		WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
+		GROUP BY created_at::date
+		ORDER BY created_at::date ASC
+	`
+
+	rows, err := r.sql.QueryContext(ctx, query, accountID, startTime, endTime)
+	if err != nil {
+		return nil, AccountUsageSummary{}, err
+	}
+	defer func() {
+		// 保持主错误优先；仅在无错误时回传 Close 失败。
+		// 同时清空返回值，避免误用不完整结果。
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			history = nil
+			summary = AccountUsageSummary{}
+		}
+	}()
+
+	history = make([]AccountUsageHistory, 0)
+	// Duration is aggregated in the same scan as the cost columns. The daily
+	// sums are folded into one window AVG below; COUNT(duration_ms) keeps NULL
+	// durations out of the denominator exactly like AVG(duration_ms) did.
+	var totalDurationMs, durationCount int64
+	for rows.Next() {
+		var date string
+		var requests int64
+		var tokens int64
+		var cost float64
+		var actualCost float64
+		var userCost float64
+		var durationSum int64
+		var dayDurationCount int64
+		if err = rows.Scan(&date, &requests, &tokens, &cost, &actualCost, &userCost, &durationSum, &dayDurationCount); err != nil {
+			return nil, AccountUsageSummary{}, err
+		}
+		totalDurationMs += durationSum
+		durationCount += dayDurationCount
+		t, _ := time.Parse("2006-01-02", date)
+		history = append(history, AccountUsageHistory{
+			Date:       date,
+			Label:      t.Format("01/02"),
+			Requests:   requests,
+			Tokens:     tokens,
+			Cost:       cost,
+			ActualCost: actualCost,
+			UserCost:   userCost,
+		})
+	}
+	if err = rows.Err(); err != nil {
+		return nil, AccountUsageSummary{}, err
+	}
+
+	var totalAccountCost, totalUserCost, totalStandardCost float64
+	var totalRequests, totalTokens int64
+	var highestCostDay, highestRequestDay *AccountUsageHistory
+
+	for i := range history {
+		h := &history[i]
+		totalAccountCost += h.ActualCost
+		totalUserCost += h.UserCost
+		totalStandardCost += h.Cost
+		totalRequests += h.Requests
+		totalTokens += h.Tokens
+
+		if highestCostDay == nil || h.ActualCost > highestCostDay.ActualCost {
+			highestCostDay = h
+		}
+		if highestRequestDay == nil || h.Requests > highestRequestDay.Requests {
+			highestRequestDay = h
+		}
+	}
+
+	actualDaysUsed := len(history)
+	if actualDaysUsed == 0 {
+		actualDaysUsed = 1
+	}
+
+	avgDuration := 0.0
+	if durationCount > 0 {
+		avgDuration = float64(totalDurationMs) / float64(durationCount)
+	}
+
+	summary = AccountUsageSummary{
+		Days:              daysCount,
+		ActualDaysUsed:    actualDaysUsed,
+		TotalCost:         totalAccountCost,
+		TotalUserCost:     totalUserCost,
+		TotalStandardCost: totalStandardCost,
+		TotalRequests:     totalRequests,
+		TotalTokens:       totalTokens,
+		AvgDailyCost:      totalAccountCost / float64(actualDaysUsed),
+		AvgDailyUserCost:  totalUserCost / float64(actualDaysUsed),
+		AvgDailyRequests:  float64(totalRequests) / float64(actualDaysUsed),
+		AvgDailyTokens:    float64(totalTokens) / float64(actualDaysUsed),
+		AvgDurationMs:     avgDuration,
+	}
+
+	todayStr := timezone.Now().Format("2006-01-02")
+	for i := range history {
+		if history[i].Date == todayStr {
+			summary.Today = &struct {
+				Date     string  `json:"date"`
+				Cost     float64 `json:"cost"`
+				UserCost float64 `json:"user_cost"`
+				Requests int64   `json:"requests"`
+				Tokens   int64   `json:"tokens"`
+			}{
+				Date:     history[i].Date,
+				Cost:     history[i].ActualCost,
+				UserCost: history[i].UserCost,
+				Requests: history[i].Requests,
+				Tokens:   history[i].Tokens,
+			}
+			break
+		}
+	}
+
+	if highestCostDay != nil {
+		summary.HighestCostDay = &struct {
+			Date     string  `json:"date"`
+			Label    string  `json:"label"`
+			Cost     float64 `json:"cost"`
+			UserCost float64 `json:"user_cost"`
+			Requests int64   `json:"requests"`
+		}{
+			Date:     highestCostDay.Date,
+			Label:    highestCostDay.Label,
+			Cost:     highestCostDay.ActualCost,
+			UserCost: highestCostDay.UserCost,
+			Requests: highestCostDay.Requests,
+		}
+	}
+
+	if highestRequestDay != nil {
+		summary.HighestRequestDay = &struct {
+			Date     string  `json:"date"`
+			Label    string  `json:"label"`
+			Requests int64   `json:"requests"`
+			Cost     float64 `json:"cost"`
+			UserCost float64 `json:"user_cost"`
+		}{
+			Date:     highestRequestDay.Date,
+			Label:    highestRequestDay.Label,
+			Requests: highestRequestDay.Requests,
+			Cost:     highestRequestDay.ActualCost,
+			UserCost: highestRequestDay.UserCost,
+		}
+	}
+
+	return history, summary, nil
+}
+
+const (
+	accountStatsDimModel = iota + 1
+	accountStatsDimInboundEndpoint
+	accountStatsDimUpstreamEndpoint
+)
+
+// accountStatsBreakdown is the model / inbound endpoint / upstream endpoint
+// breakdown shown on the admin account page. All three share the same filtered
+// row set, so they are aggregated by one GROUPING SETS scan.
+type accountStatsBreakdown struct {
+	models            []ModelStat
+	endpoints         []EndpointStat
+	upstreamEndpoints []EndpointStat
+}
+
+// accountStatsBreakdownQuery aggregates the three dimensions the account page
+// needs in a single pass over usage_logs. Running them as three statements read
+// the same rows three times; on a 152GB table that alone exceeded the
+// statement timeout for accounts with millions of rows in the window.
+//
+// The token columns are summed as bigint: a single row may hold more than
+// int4 can represent across the four cache buckets, which used to abort the
+// whole page with "integer out of range".
+const accountStatsBreakdownQuery = `
+	SELECT
+		CASE
+			WHEN GROUPING(COALESCE(NULLIF(TRIM(requested_model), ''), model)) = 0 THEN 1
+			WHEN GROUPING(COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown')) = 0 THEN 2
+			ELSE 3
+		END AS dim,
+		CASE
+			WHEN GROUPING(COALESCE(NULLIF(TRIM(requested_model), ''), model)) = 0
+				THEN COALESCE(NULLIF(TRIM(requested_model), ''), model)
+			WHEN GROUPING(COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown')) = 0
+				THEN COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown')
+			ELSE COALESCE(NULLIF(TRIM(upstream_endpoint), ''), 'unknown')
+		END AS dim_key,
+		COUNT(*) AS requests,
+		COALESCE(SUM(input_tokens), 0) AS input_tokens,
+		COALESCE(SUM(output_tokens), 0) AS output_tokens,
+		COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+		COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+		COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS total_tokens,
+		COALESCE(SUM(total_cost), 0) AS cost,
+		COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) AS actual_cost
+	FROM usage_logs
+	WHERE account_id = $1 AND created_at >= $2 AND created_at < $3
+	GROUP BY GROUPING SETS (
+		(COALESCE(NULLIF(TRIM(requested_model), ''), model)),
+		(COALESCE(NULLIF(TRIM(inbound_endpoint), ''), 'unknown')),
+		(COALESCE(NULLIF(TRIM(upstream_endpoint), ''), 'unknown'))
+	)
+`
+
+func (r *usageLogRepository) getAccountStatsBreakdown(ctx context.Context, accountID int64, startTime, endTime time.Time) (out accountStatsBreakdown, err error) {
+	out = accountStatsBreakdown{
+		models:            make([]ModelStat, 0),
+		endpoints:         make([]EndpointStat, 0),
+		upstreamEndpoints: make([]EndpointStat, 0),
+	}
+	rows, err := r.sql.QueryContext(ctx, accountStatsBreakdownQuery, accountID, startTime, endTime)
+	if err != nil {
+		return out, err
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	for rows.Next() {
+		var (
+			dim          int64
+			key          string
+			requests     int64
+			inputTokens  int64
+			outputTokens int64
+			cacheCreate  int64
+			cacheRead    int64
+			totalTokens  int64
+			cost         float64
+			actualCost   float64
+		)
+		if err = rows.Scan(&dim, &key, &requests, &inputTokens, &outputTokens, &cacheCreate, &cacheRead, &totalTokens, &cost, &actualCost); err != nil {
+			return out, err
+		}
+		switch dim {
+		case accountStatsDimModel:
+			out.models = append(out.models, ModelStat{
+				Model:               key,
+				Requests:            requests,
+				InputTokens:         inputTokens,
+				OutputTokens:        outputTokens,
+				CacheCreationTokens: cacheCreate,
+				CacheReadTokens:     cacheRead,
+				TotalTokens:         totalTokens,
+				Cost:                cost,
+				ActualCost:          actualCost,
+				AccountCost:         actualCost,
+			})
+		case accountStatsDimInboundEndpoint:
+			out.endpoints = append(out.endpoints, EndpointStat{
+				Endpoint:    key,
+				Requests:    requests,
+				TotalTokens: totalTokens,
+				Cost:        cost,
+				ActualCost:  actualCost,
+			})
+		case accountStatsDimUpstreamEndpoint:
+			out.upstreamEndpoints = append(out.upstreamEndpoints, EndpointStat{
+				Endpoint:    key,
+				Requests:    requests,
+				TotalTokens: totalTokens,
+				Cost:        cost,
+				ActualCost:  actualCost,
+			})
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return out, err
+	}
+
+	// Keep the ordering the three former statements produced: models by tokens
+	// (the SQL ordered them that way) and endpoints by request count.
+	sort.Slice(out.models, func(i, j int) bool {
+		if out.models[i].TotalTokens != out.models[j].TotalTokens {
+			return out.models[i].TotalTokens > out.models[j].TotalTokens
+		}
+		return out.models[i].Model < out.models[j].Model
+	})
+	sortEndpointStats := func(items []EndpointStat) {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].Requests != items[j].Requests {
+				return items[i].Requests > items[j].Requests
+			}
+			return items[i].Endpoint < items[j].Endpoint
+		})
+	}
+	sortEndpointStats(out.endpoints)
+	sortEndpointStats(out.upstreamEndpoints)
+
+	return out, nil
+}
+
+// GetAPIKeysUsage24h returns a rolling-window overview (request count and the
+// user-billed actual cost) for several API keys in one grouped query.
+//
+// Callers must verify ownership of every id first: the query is keyed by
+// api_key_id only. The single statement is what keeps a page of keys from
+// turning into one aggregate query per row (N+1).
+//
+// The window start is aligned down to the minute and the result is shared through the stats cache, like the
+// other usage aggregates: every visit to the key list used to scan 24 hours of each listed key's rows, and
+// since `since` carried the call's own nanoseconds, no two visits could ever share an answer. The shared
+// window can start up to a minute earlier than the caller asked and lags by at most the cache TTL.
+func (r *usageLogRepository) GetAPIKeysUsage24h(ctx context.Context, apiKeyIDs []int64, since time.Time) (map[int64]usagestats.APIKeyUsage24h, error) {
+	ids := normalizePositiveInt64IDs(apiKeyIDs)
+	if len(ids) == 0 {
+		return map[int64]usagestats.APIKeyUsage24h{}, nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	since = since.Truncate(time.Minute)
+	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
+		Query: "api_keys_usage_24h", APIKeyIDs: ids, Start: since.UTC().Format(time.RFC3339Nano),
+	}, func(ctx context.Context) (map[int64]usagestats.APIKeyUsage24h, error) {
+		return r.getAPIKeysUsage24hUncached(ctx, ids, since)
+	})
+}
+
+func (r *usageLogRepository) getAPIKeysUsage24hUncached(ctx context.Context, ids []int64, since time.Time) (map[int64]usagestats.APIKeyUsage24h, error) {
+	out := make(map[int64]usagestats.APIKeyUsage24h, len(ids))
+	for _, id := range ids {
+		out[id] = usagestats.APIKeyUsage24h{}
+	}
+	const query = `
+		SELECT
+			api_key_id,
+			COUNT(*) as requests,
+			COALESCE(SUM(actual_cost), 0) as actual_cost
+		FROM usage_logs
+		WHERE api_key_id = ANY($1)
+		  AND created_at >= $2
+		GROUP BY api_key_id
+	`
+	rows, err := r.sql.QueryContext(ctx, query, pq.Array(ids), since)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var apiKeyID int64
+		var item usagestats.APIKeyUsage24h
+		if err := rows.Scan(&apiKeyID, &item.Requests, &item.Cost); err != nil {
+			return nil, err
+		}
+		if _, ok := out[apiKeyID]; ok {
+			out[apiKeyID] = item
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

@@ -1,23 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { PROJECT_GITHUB_URL } from '../project'
+import keyUsage from '../../views/KeyUsageView.vue?raw'
+import userMenu from '../../components/layout/UserMenu.vue?raw'
 
-// Every user-facing "GitHub" link must lead to the fork we run, not to upstream.
-const userFacingSources = import.meta.glob(
-  ['../../views/KeyUsageView.vue', '../../components/layout/UserMenu.vue'],
-  { query: '?raw', import: 'default', eager: true }
-) as Record<string, string>
+const entryPoints = [
+  ['account menu', userMenu],
+  ['API key usage', keyUsage],
+]
 
-describe('project GitHub link', () => {
-  it('points at our own repository over https', () => {
-    expect(PROJECT_GITHUB_URL).toBe('https://github.com/kiss-kedaya/sub2api')
-  })
-
-  it('is the only GitHub project URL used by the key usage and user menu entries', () => {
-    const entries = Object.entries(userFacingSources)
-    expect(entries).toHaveLength(2)
-    for (const [path, source] of entries) {
-      expect(source, path).not.toContain('github.com/Wei-Shaw/sub2api')
-      expect(source, path).toContain('PROJECT_GITHUB_URL')
-    }
+describe('project navigation', () => {
+  it.each(entryPoints)('omits the repository shortcut from %s', (_name, source) => {
+    expect(source).not.toMatch(/github\.com|PROJECT_GITHUB_URL|nav\.github|>GitHub</i)
   })
 })

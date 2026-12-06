@@ -1,0 +1,2908 @@
+//go:build unit
+
+package service
+
+import (
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"entgo.io/ent/dialect"
+	entsql "entgo.io/ent/dialect/sql"
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
+	"github.com/Wei-Shaw/sub2api/internal/payment"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/stretchr/testify/require"
+)
+
+func TestValidateRefundRequestRejectsLegacyGuessedProviderInstance(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-legacy@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-legacy-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	_, err = client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeAlipay).
+		SetName("alipay-refund-instance").
+		SetConfig("{}").
+		SetSupportedTypes("alipay").
+		SetEnabled(true).
+		SetAllowUserRefund(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-LEGACY-ORDER").
+		SetOutTradeNo("sub2_refund_legacy_order").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade-legacy-refund").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient: client,
+	}
+
+	_, err = svc.validateRefundRequest(ctx, order.ID, user.ID)
+	require.Error(t, err)
+	require.Equal(t, "USER_REFUND_DISABLED", infraerrors.Reason(err))
+}
+
+func TestPrepareRefundRejectsLegacyGuessedProviderInstance(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-legacy-admin@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-legacy-admin-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	_, err = client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeAlipay).
+		SetName("alipay-refund-admin-instance").
+		SetConfig("{}").
+		SetSupportedTypes("alipay").
+		SetEnabled(true).
+		SetAllowUserRefund(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(188).
+		SetPayAmount(188).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-LEGACY-ADMIN-ORDER").
+		SetOutTradeNo("sub2_refund_legacy_admin_order").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade-legacy-admin-refund").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient: client,
+	}
+
+	plan, result, err := svc.PrepareRefund(ctx, order.ID, 0, "", false, false)
+	require.Nil(t, plan)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_DISABLED", infraerrors.Reason(err))
+}
+
+func TestPrepDeductBalanceRequiresForceWhenBalanceIsInsufficient(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		balance     float64
+		force       bool
+		wantDeduct  float64
+		wantWarning bool
+	}{
+		{name: "insufficient balance", balance: 40, wantWarning: true},
+		{name: "forced insufficient balance", balance: 40, force: true, wantDeduct: 40},
+		{name: "equal balance", balance: 100, wantDeduct: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := &RefundPlan{RefundAmount: 100}
+			svc := &PaymentService{userRepo: &mockUserRepo{getByIDUser: &User{Balance: tc.balance}}}
+
+			result, err := svc.prepDeduct(context.Background(), &dbent.PaymentOrder{
+				UserID:    1,
+				OrderType: payment.OrderTypeBalance,
+			}, plan, tc.force)
+			require.NoError(t, err)
+
+			if tc.wantWarning {
+				require.NotNil(t, result)
+				require.False(t, result.Success)
+				require.True(t, result.RequireForce)
+				require.Equal(t, "user balance is insufficient for deduction, use force", result.Warning)
+				require.Zero(t, plan.BalanceToDeduct)
+				return
+			}
+			require.Nil(t, result)
+			require.Equal(t, payment.DeductionTypeBalance, plan.DeductionType)
+			require.Equal(t, tc.wantDeduct, plan.BalanceToDeduct)
+		})
+	}
+}
+
+func TestExecuteRefundUsesActualAvailableBalanceDeduction(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	user, err := client.User.Create().
+		SetEmail("refund-execute-clamp@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-execute-clamp").
+		Save(ctx)
+	require.NoError(t, err)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-EXECUTE-CLAMP").
+		SetOutTradeNo("refund_execute_clamp").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	repo := &mockUserRepo{deductAvailableBalanceFn: func(_ context.Context, id int64, amount float64) (float64, error) {
+		require.Equal(t, user.ID, id)
+		require.Equal(t, 100.0, amount)
+		return 25, nil
+	}}
+	plan := &RefundPlan{
+		OrderID: order.ID, Order: order, RefundAmount: 100, GatewayAmount: 100,
+		Reason: "concurrent spend", Force: true, DeductionType: payment.DeductionTypeBalance, BalanceToDeduct: 100,
+	}
+
+	result, err := (&PaymentService{entClient: client, userRepo: repo}).ExecuteRefund(ctx, plan)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.Equal(t, 25.0, plan.BalanceToDeduct)
+	require.Equal(t, 25.0, result.BalanceDeducted)
+	audit, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+		Only(ctx)
+	require.NoError(t, err)
+	require.Contains(t, audit.Detail, `"balanceDeducted":25`)
+}
+
+func TestGwRefundRejectsAlipayMerchantIdentitySnapshotMismatch(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-snapshot-mismatch@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-snapshot-mismatch-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeAlipay).
+		SetName("alipay-refund-mismatch-instance").
+		SetConfig(encryptWebhookProviderConfig(t, map[string]string{
+			"appId":      "runtime-alipay-app",
+			"privateKey": "runtime-private-key",
+		})).
+		SetSupportedTypes("alipay").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	instID := strconv.FormatInt(inst.ID, 10)
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(88).
+		SetPayAmount(88).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-SNAPSHOT-MISMATCH-ORDER").
+		SetOutTradeNo("sub2_refund_snapshot_mismatch_order").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade-refund-snapshot-mismatch").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(instID).
+		SetProviderKey(payment.TypeAlipay).
+		SetProviderSnapshot(map[string]any{
+			"schema_version":       2,
+			"provider_instance_id": instID,
+			"provider_key":         payment.TypeAlipay,
+			"merchant_app_id":      "expected-alipay-app",
+		}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient:    client,
+		loadBalancer: newWebhookProviderTestLoadBalancer(client),
+	}
+
+	_, err = svc.gwRefund(ctx, &RefundPlan{
+		OrderID:       order.ID,
+		Order:         order,
+		RefundAmount:  order.Amount,
+		GatewayAmount: order.Amount,
+		Reason:        "snapshot mismatch",
+	})
+	require.ErrorContains(t, err, "alipay app_id mismatch")
+}
+
+func TestCalculateGatewayRefundAmountUsesCurrencyPrecision(t *testing.T) {
+	require.InDelta(t, 6.173, calculateGatewayRefundAmount(100, 12.345, 50, "KWD"), 1e-12)
+	require.InDelta(t, 12.345, calculateGatewayRefundAmount(100, 12.345, 100, "KWD"), 1e-12)
+	require.InDelta(t, 52, calculateGatewayRefundAmount(100, 103, 50, "JPY"), 1e-12)
+}
+
+func TestFormatGatewayRefundAmountUsesOrderCurrency(t *testing.T) {
+	order := &dbent.PaymentOrder{
+		ProviderSnapshot: map[string]any{
+			"currency": "KWD",
+		},
+	}
+
+	require.Equal(t, "12.345", formatGatewayRefundAmount(12.345, order))
+}
+
+func TestValidateRefundProviderResponseAcceptsPending(t *testing.T) {
+	require.NoError(t, validateRefundProviderResponse(&payment.RefundResponse{Status: payment.ProviderStatusPending}))
+	require.NoError(t, validateRefundProviderResponse(&payment.RefundResponse{Status: payment.ProviderStatusSuccess}))
+	require.Error(t, validateRefundProviderResponse(&payment.RefundResponse{Status: payment.ProviderStatusFailed}))
+	require.Error(t, validateRefundProviderResponse(nil))
+}
+
+func TestFinishRefundPendingMarksOrderPendingAndRetainsDeduction(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+
+	user, err := client.User.Create().
+		SetEmail("refund-pending@example.com").
+		SetPasswordHash("hash").
+		SetUsername("refund-pending-user").
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-PENDING-ORDER").
+		SetOutTradeNo("sub2_refund_pending_order").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_refund_pending").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusRefunding).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	var rolledBack float64
+	userRepo := &mockUserRepo{}
+	userRepo.updateBalanceFn = func(ctx context.Context, id int64, amount float64) error {
+		require.Equal(t, user.ID, id)
+		rolledBack += amount
+		return nil
+	}
+	svc := &PaymentService{
+		entClient: client,
+		userRepo:  userRepo,
+	}
+	plan := &RefundPlan{
+		OrderID:         order.ID,
+		Order:           order,
+		RefundAmount:    40,
+		GatewayAmount:   40,
+		Reason:          "gateway accepted but not final",
+		Force:           true,
+		DeductionType:   payment.DeductionTypeBalance,
+		BalanceToDeduct: 40,
+	}
+
+	result, err := svc.finishRefund(ctx, plan, &payment.RefundResponse{Status: payment.ProviderStatusPending})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.False(t, result.Success)
+	require.Contains(t, result.Warning, "pending confirmation")
+	require.Zero(t, rolledBack)
+	require.Equal(t, 40.0, plan.BalanceToDeduct)
+
+	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundPending, reloaded.Status)
+	require.Equal(t, 40.0, reloaded.RefundAmount)
+	require.NotNil(t, reloaded.RefundReason)
+	require.Equal(t, "gateway accepted but not final", *reloaded.RefundReason)
+	require.Nil(t, reloaded.RefundAt)
+
+	pendingAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_PENDING")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, pendingAudits)
+	pendingAudit, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_PENDING")).
+		Only(ctx)
+	require.NoError(t, err)
+	require.Contains(t, pendingAudit.Detail, `"deductionState":"retained"`)
+	require.Contains(t, pendingAudit.Detail, `"balanceDeducted":40`)
+	successAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, successAudits)
+}
+
+func TestFinishRefundSuccessStatusesFinalize(t *testing.T) {
+	for _, status := range []string{payment.ProviderStatusSuccess, payment.ProviderStatusRefunded} {
+		t.Run(status, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+
+			user, err := client.User.Create().
+				SetEmail("refund-success-" + status + "@example.com").
+				SetPasswordHash("hash").
+				SetUsername("refund-success-" + status).
+				Save(ctx)
+			require.NoError(t, err)
+
+			order, err := client.PaymentOrder.Create().
+				SetUserID(user.ID).
+				SetUserEmail(user.Email).
+				SetUserName(user.Username).
+				SetAmount(100).
+				SetPayAmount(100).
+				SetFeeRate(0).
+				SetRechargeCode("REFUND-SUCCESS-" + status).
+				SetOutTradeNo("sub2_refund_success_" + status).
+				SetPaymentType(payment.TypeStripe).
+				SetPaymentTradeNo("pi_refund_success_" + status).
+				SetOrderType(payment.OrderTypeBalance).
+				SetStatus(OrderStatusRefunding).
+				SetExpiresAt(time.Now().Add(time.Hour)).
+				SetPaidAt(time.Now()).
+				SetClientIP("127.0.0.1").
+				SetSrcHost("api.example.com").
+				Save(ctx)
+			require.NoError(t, err)
+
+			svc := &PaymentService{entClient: client}
+			plan := &RefundPlan{
+				OrderID:         order.ID,
+				Order:           order,
+				RefundAmount:    100,
+				GatewayAmount:   100,
+				Reason:          "final success",
+				DeductionType:   payment.DeductionTypeBalance,
+				BalanceToDeduct: 100,
+			}
+
+			result, err := svc.finishRefund(ctx, plan, &payment.RefundResponse{Status: status})
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, result.Success)
+			require.Equal(t, 100.0, result.BalanceDeducted)
+
+			reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, OrderStatusRefunded, reloaded.Status)
+			require.NotNil(t, reloaded.RefundAt)
+
+			successAudits, err := client.PaymentAuditLog.Query().
+				Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+				Count(ctx)
+			require.NoError(t, err)
+			require.Equal(t, 1, successAudits)
+			pendingAudits, err := client.PaymentAuditLog.Query().
+				Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_PENDING")).
+				Count(ctx)
+			require.NoError(t, err)
+			require.Zero(t, pendingAudits)
+		})
+	}
+}
+
+func TestQueryAndFinalizeRefundFinalizesProviderStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     string
+		wantStatus string
+		wantDeduct float64
+		available  float64
+	}{
+		{name: "success", status: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded, wantDeduct: 100, available: 100},
+		{name: "success clamps current balance", status: payment.ProviderStatusSuccess, wantStatus: OrderStatusRefunded, wantDeduct: 35, available: 35},
+		{name: "failed", status: payment.ProviderStatusFailed, wantStatus: OrderStatusRefundFailed},
+		{name: "pending", status: payment.ProviderStatusPending, wantStatus: OrderStatusRefundPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := newPaymentConfigServiceTestClient(t)
+			order := createPendingRefundOrderForTest(t, ctx, client, "query-finalize-"+tc.name)
+
+			var deducted float64
+			svc := &PaymentService{
+				entClient:    client,
+				loadBalancer: &captureLoadBalancer{},
+				userRepo: &mockUserRepo{deductAvailableBalanceFn: func(ctx context.Context, id int64, amount float64) (float64, error) {
+					deducted += tc.available
+					return tc.available, nil
+				}},
+			}
+			restore := replacePaymentProviderFactoryForTest(t, &refundQueryProviderTestDouble{
+				refundResponse: &payment.RefundResponse{RefundID: "rf_test", Status: tc.status},
+			})
+			defer restore()
+
+			result, err := svc.QueryAndFinalizeRefund(ctx, order.ID)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, tc.status == payment.ProviderStatusSuccess, result.Success)
+			require.Equal(t, tc.wantDeduct, deducted)
+			if tc.status == payment.ProviderStatusSuccess {
+				require.Equal(t, tc.wantDeduct, result.BalanceDeducted)
+				audit, err := client.PaymentAuditLog.Query().
+					Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+					Only(ctx)
+				require.NoError(t, err)
+				require.Contains(t, audit.Detail, fmt.Sprintf(`"balanceDeducted":%v`, tc.wantDeduct))
+			} else if tc.status == payment.ProviderStatusFailed {
+				audit, err := client.PaymentAuditLog.Query().
+					Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_FAILED")).
+					Only(ctx)
+				require.NoError(t, err)
+				require.Contains(t, audit.Detail, `"balanceReleased":0`)
+			}
+
+			reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, reloaded.Status)
+		})
+	}
+}
+
+func TestFinalizePendingRefundSuccessRejectsStaleCallerBeforeSecondDeduction(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	order := createPendingRefundOrderForTest(t, ctx, client, "finalize-stale")
+
+	deductions := 0
+	svc := &PaymentService{
+		entClient: client,
+		userRepo: &mockUserRepo{deductAvailableBalanceFn: func(ctx context.Context, id int64, amount float64) (float64, error) {
+			require.NotNil(t, dbent.TxFromContext(ctx))
+			deductions++
+			return amount, nil
+		}},
+	}
+
+	first, err := svc.finalizePendingRefundSuccessWithDeduction(ctx, svc.refundFinalizePlan(order), true)
+	require.NoError(t, err)
+	require.True(t, first.Success)
+
+	second, err := svc.finalizePendingRefundSuccessWithDeduction(ctx, svc.refundFinalizePlan(order), true)
+	require.Nil(t, second)
+	require.Error(t, err)
+	require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+	require.Equal(t, 1, deductions)
+
+	successAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1, successAudits)
+}
+
+func TestFinalizePendingRefundSuccessRollsBackPostDeductionFailure(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	order := createPendingRefundOrderForTest(t, ctx, client, "finalize-rollback")
+	_, err := client.User.UpdateOneID(order.UserID).SetBalance(100).Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient: client,
+		userRepo: &mockUserRepo{deductAvailableBalanceFn: func(ctx context.Context, id int64, amount float64) (float64, error) {
+			tx := dbent.TxFromContext(ctx)
+			require.NotNil(t, tx)
+			if _, updateErr := tx.Client().User.UpdateOneID(id).AddBalance(-amount).Save(ctx); updateErr != nil {
+				return 0, updateErr
+			}
+			return 0, errors.New("injected failure after deduction")
+		}},
+	}
+
+	result, err := svc.finalizePendingRefundSuccessWithDeduction(ctx, svc.refundFinalizePlan(order), true)
+	require.Nil(t, result)
+	require.ErrorContains(t, err, "injected failure after deduction")
+
+	user, err := client.User.Get(ctx, order.UserID)
+	require.NoError(t, err)
+	require.Equal(t, 100.0, user.Balance)
+	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundPending, reloaded.Status)
+	successAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("REFUND_SUCCESS")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, successAudits)
+}
+
+func TestQueryAndFinalizeRefundUnsupportedProviderReturnsClearError(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	order := createPendingRefundOrderForTest(t, ctx, client, "query-finalize-unsupported")
+	svc := &PaymentService{entClient: client, loadBalancer: &captureLoadBalancer{}}
+	restore := replacePaymentProviderFactoryForTest(t, refundProviderTestDouble{})
+	defer restore()
+
+	result, err := svc.QueryAndFinalizeRefund(ctx, order.ID)
+	require.Nil(t, result)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_QUERY_UNSUPPORTED", infraerrors.Reason(err))
+}
+
+func createPendingRefundOrderForTest(t *testing.T, ctx context.Context, client *dbent.Client, suffix string) *dbent.PaymentOrder {
+	t.Helper()
+
+	user, err := client.User.Create().
+		SetEmail(suffix + "@example.com").
+		SetPasswordHash("hash").
+		SetUsername(suffix).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName(suffix + "-provider").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("REFUND-" + suffix).
+		SetOutTradeNo("sub2_" + suffix).
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_" + suffix).
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusRefundPending).
+		SetRefundAmount(100).
+		SetRefundReason("pending refund").
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	_, err = client.PaymentAuditLog.Create().
+		SetOrderID(strconv.FormatInt(order.ID, 10)).
+		SetAction("REFUND_PENDING").
+		SetOperator("admin").
+		SetDetail(`{"refundID":"rf_test","deductionRollbackOK":true,"balanceRolledBack":100}`).
+		Save(ctx)
+	require.NoError(t, err)
+	return order
+}
+
+func replacePaymentProviderFactoryForTest(t *testing.T, prov payment.Provider) func() {
+	t.Helper()
+	original := createPaymentProviderFromInstance
+	createPaymentProviderFromInstance = func(providerKey, instanceID string, config map[string]string) (payment.Provider, error) {
+		return prov, nil
+	}
+	return func() { createPaymentProviderFromInstance = original }
+}
+
+type refundProviderTestDouble struct{}
+
+func (refundProviderTestDouble) Name() string { return "refund-test" }
+func (refundProviderTestDouble) ProviderKey() string {
+	return payment.TypeStripe
+}
+func (refundProviderTestDouble) SupportedTypes() []payment.PaymentType {
+	return []payment.PaymentType{payment.TypeStripe}
+}
+func (refundProviderTestDouble) CreatePayment(context.Context, payment.CreatePaymentRequest) (*payment.CreatePaymentResponse, error) {
+	return nil, nil
+}
+func (refundProviderTestDouble) QueryOrder(context.Context, string) (*payment.QueryOrderResponse, error) {
+	return nil, nil
+}
+func (refundProviderTestDouble) VerifyNotification(context.Context, string, map[string]string) (*payment.PaymentNotification, error) {
+	return nil, nil
+}
+func (refundProviderTestDouble) Refund(context.Context, payment.RefundRequest) (*payment.RefundResponse, error) {
+	return nil, nil
+}
+
+type refundQueryProviderTestDouble struct {
+	refundProviderTestDouble
+	refundResponse *payment.RefundResponse
+}
+
+func (p *refundQueryProviderTestDouble) QueryRefund(context.Context, payment.RefundQueryRequest) (*payment.RefundResponse, error) {
+	return p.refundResponse, nil
+}
+
+type cumulativeAffiliateReversalStub struct {
+	*paymentFulfillmentAffiliateRepoStub
+	inviterID       int64
+	accrued         float64
+	alreadyReversed float64
+	ratios          []float64
+	forceZero       bool
+}
+
+func (r *cumulativeAffiliateReversalStub) ReverseQuotaForOrderDetailed(_ context.Context, _ int64, ratio float64) (AffiliateRebateReversalDetail, error) {
+	r.ratios = append(r.ratios, ratio)
+	detail := AffiliateRebateReversalDetail{
+		InviterID:       r.inviterID,
+		Accrued:         r.accrued,
+		AlreadyReversed: r.alreadyReversed,
+	}
+	if r.forceZero {
+		return detail, nil
+	}
+	target := r.accrued * ratio
+	if target > r.accrued {
+		target = r.accrued
+	}
+	delta := roundTo(target-r.alreadyReversed, 8)
+	if delta <= 0 {
+		return detail, nil
+	}
+	r.alreadyReversed = roundTo(r.alreadyReversed+delta, 8)
+	detail.TotalReversed = delta
+	detail.BalanceDeducted = delta
+	return detail, nil
+}
+
+func TestPaymentRefund_MultiPartialRefundsPassCumulativeAffiliateRatioAndAccumulateRefundAmount(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	u, err := client.User.Create().
+		SetEmail("partial-aff@example.com").
+		SetPasswordHash("hash").
+		SetUsername("partial-aff").
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(u.ID).
+		SetUserEmail(u.Email).
+		SetUserName(u.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("PARTIAL-AFF-100").
+		SetOutTradeNo("sub2_partial_aff_100").
+		SetPaymentType(payment.TypeAlipay).
+		SetPaymentTradeNo("trade_partial_aff_100").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusRefunding).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		Save(ctx)
+	require.NoError(t, err)
+
+	affRepo := &cumulativeAffiliateReversalStub{
+		paymentFulfillmentAffiliateRepoStub: &paymentFulfillmentAffiliateRepoStub{},
+		inviterID:                           99,
+		accrued:                             2.0,
+	}
+	authInvalidator := &fakeAuthCacheInvalidator{}
+	billingCacheStub := &recordingAffiliateBillingCache{}
+	affSvc := NewAffiliateService(affRepo, nil, authInvalidator, &BillingCacheService{cache: billingCacheStub})
+	svc := &PaymentService{entClient: client, affiliateService: affSvc}
+
+	// Partial refund 1: 50 of 100 -> cumulative ratio = 0.5, status PARTIALLY_REFUNDED, refund_amount = 50.
+	_, err = svc.markRefundOk(ctx, &RefundPlan{
+		OrderID:             order.ID,
+		Order:               order,
+		RefundAmount:        50,
+		PriorRefundedAmount: 0,
+		Reason:              "partial 1",
+	})
+	require.NoError(t, err)
+	reloaded1, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPartiallyRefunded, reloaded1.Status)
+	require.InDelta(t, 50.0, reloaded1.RefundAmount, 1e-9)
+	require.Len(t, affRepo.ratios, 1)
+	require.InDelta(t, 0.5, affRepo.ratios[0], 1e-9)
+	require.InDelta(t, 1.0, affRepo.alreadyReversed, 1e-9)
+
+	// Partial refund 2: remaining 50 of 100 (using pre-update reloaded1 with Status=PARTIALLY_REFUNDED, RefundAmount=50)
+	// -> cumulative ratio = 1.0, status REFUNDED, refund_amount = 100, total reversed = 2.0 (100%)!
+	_, err = svc.markRefundOk(ctx, &RefundPlan{
+		OrderID:      order.ID,
+		Order:        reloaded1,
+		RefundAmount: 50,
+		Reason:       "partial 2",
+	})
+	require.NoError(t, err)
+	reloaded2, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefunded, reloaded2.Status)
+	require.InDelta(t, 100.0, reloaded2.RefundAmount, 1e-9)
+	require.Len(t, affRepo.ratios, 2)
+	require.InDelta(t, 1.0, affRepo.ratios[1], 1e-9)
+	require.InDelta(t, 2.0, affRepo.alreadyReversed, 1e-9)
+	require.Equal(t, []int64{99, 99}, authInvalidator.invalidatedUserIDs)
+	require.Equal(t, []int64{99, 99}, billingCacheStub.invalidatedUsers)
+
+	// Verify BOTH REFUND_SUCCESS and BOTH AFFILIATE_REBATE_REVERSED audit logs persisted cleanly under migration 131 unique index.
+	refundSuccessAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("REFUND_SUCCESS")).
+		All(ctx)
+	require.NoError(t, err)
+	require.Len(t, refundSuccessAudits, 2)
+
+	audits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("AFFILIATE_REBATE_REVERSED")).
+		All(ctx)
+	require.NoError(t, err)
+	require.Len(t, audits, 2)
+	require.Equal(t, "AFFILIATE_REBATE_REVERSED", audits[0].Action)
+	require.Contains(t, audits[0].Detail, `"balanceDeducted":1`)
+	require.Contains(t, audits[0].Detail, `"inviterID":99`)
+	require.LessOrEqual(t, len(audits[1].Action), maxPaymentAuditActionLen)
+	require.Contains(t, audits[1].Detail, `"balanceDeducted":1`)
+
+	// Repeat reversal when already 100% reversed writes AFFILIATE_REBATE_REVERSAL_SKIPPED (never silent).
+	svc.reverseAffiliateRebateForRefund(ctx, &RefundPlan{
+		OrderID:             order.ID,
+		Order:               reloaded2,
+		RefundAmount:        50,
+		PriorRefundedAmount: 50,
+	})
+	skippedAudits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionEQ("AFFILIATE_REBATE_REVERSAL_SKIPPED")).
+		All(ctx)
+	require.NoError(t, err)
+	require.Len(t, skippedAudits, 1)
+	require.Contains(t, skippedAudits[0].Detail, `"reason":"already_reversed"`)
+}
+
+func TestPaymentRefund_4x25PartialRefundsReverse100PercentAffiliateRebate(t *testing.T) {
+	ctx := context.Background()
+	affRepo := &cumulativeAffiliateReversalStub{
+		paymentFulfillmentAffiliateRepoStub: &paymentFulfillmentAffiliateRepoStub{},
+		inviterID:                           55,
+		accrued:                             4.0,
+	}
+	affSvc := NewAffiliateService(affRepo, nil, nil, nil)
+	svc := &PaymentService{affiliateService: affSvc}
+
+	for i := 0; i < 4; i++ {
+		svc.reverseAffiliateRebateForRefund(ctx, &RefundPlan{
+			OrderID:             7001,
+			Order:               &dbent.PaymentOrder{ID: 7001, Amount: 200},
+			RefundAmount:        50,
+			PriorRefundedAmount: float64(i * 50),
+		})
+	}
+	require.Equal(t, []float64{0.25, 0.5, 0.75, 1.0}, affRepo.ratios)
+	require.InDelta(t, 4.0, affRepo.alreadyReversed, 1e-9)
+}
+
+type multiPartialRefundProvider struct {
+	refundProviderTestDouble
+	responses []*payment.RefundResponse
+	errs      []error
+	requests  []payment.RefundRequest
+	calls     int
+}
+
+func (p *multiPartialRefundProvider) Refund(_ context.Context, req payment.RefundRequest) (*payment.RefundResponse, error) {
+	p.requests = append(p.requests, req)
+	idx := p.calls
+	p.calls++
+	var resp *payment.RefundResponse
+	var err error
+	if idx < len(p.responses) {
+		resp = p.responses[idx]
+	}
+	if idx < len(p.errs) {
+		err = p.errs[idx]
+	}
+	return resp, err
+}
+
+func TestPaymentRefund_EndToEndMultiPartialPrepareExecuteGuardsAndPending(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	u, err := client.User.Create().
+		SetEmail("e2e-partial@example.com").
+		SetPasswordHash("hash").
+		SetUsername("e2e-partial").
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-partial-e2e").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(u.ID).
+		SetUserEmail(u.Email).
+		SetUserName(u.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("E2E-PARTIAL-100").
+		SetOutTradeNo("sub2_e2e_partial_100").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_e2e_partial_100").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	affRepo := &cumulativeAffiliateReversalStub{
+		paymentFulfillmentAffiliateRepoStub: &paymentFulfillmentAffiliateRepoStub{},
+		inviterID:                           88,
+		accrued:                             2.0,
+	}
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_part_1"},
+			nil,
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_part_2"},
+		},
+		errs: []error{
+			nil,
+			errors.New("transient gateway error"),
+			nil,
+		},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+
+	userRepo := &transactionalBalanceUserRepo{client: client}
+	svc := &PaymentService{
+		entClient:        client,
+		userRepo:         userRepo,
+		loadBalancer:     &captureLoadBalancer{},
+		affiliateService: NewAffiliateService(affRepo, nil, nil, nil),
+	}
+
+	// 1. Prepare & Execute partial refund #1 (50 of 100).
+	plan1, early, err := svc.PrepareRefund(ctx, order.ID, 50, "part 1", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.Zero(t, plan1.PriorRefundedAmount)
+	res1, err := svc.ExecuteRefund(ctx, plan1)
+	require.NoError(t, err)
+	require.True(t, res1.Success)
+	o1, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPartiallyRefunded, o1.Status)
+	require.InDelta(t, 50.0, o1.RefundAmount, 1e-9)
+
+	// 2. Over-refunding remaining amount (51 > 50) MUST be rejected.
+	_, _, err = svc.PrepareRefund(ctx, order.ID, 51, "over-refund", false, true)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDED", infraerrors.Reason(err))
+
+	// 3. Default amt=0 on PARTIALLY_REFUNDED defaults to remaining refundable (50), not full 100.
+	plan2, early, err := svc.PrepareRefund(ctx, order.ID, 0, "part 2", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.InDelta(t, 50.0, plan2.RefundAmount, 1e-9)
+	require.InDelta(t, 50.0, plan2.PriorRefundedAmount, 1e-9)
+
+	// 4. Stale plan prepared before partial #1 (Status=COMPLETED) MUST be rejected by ExecuteRefund.
+	_, err = svc.ExecuteRefund(ctx, plan1)
+	require.Error(t, err)
+	require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+
+	// 5. Gateway failure on partial #2 rolls back balance and restores PARTIALLY_REFUNDED (NOT COMPLETED).
+	resFail, err := svc.ExecuteRefund(ctx, plan2)
+	require.NoError(t, err)
+	require.False(t, resFail.Success)
+	oAfterFail, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPartiallyRefunded, oAfterFail.Status)
+	require.InDelta(t, 50.0, oAfterFail.RefundAmount, 1e-9)
+
+	// 6. Retry partial #2 succeeds -> REFUNDED, RefundAmount=100, affiliate 100% reversed, unique audit rows preserved.
+	plan2Retry, early, err := svc.PrepareRefund(ctx, order.ID, 50, "part 2 retry", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res2, err := svc.ExecuteRefund(ctx, plan2Retry)
+	require.NoError(t, err)
+	require.True(t, res2.Success)
+	o2, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefunded, o2.Status)
+	require.InDelta(t, 100.0, o2.RefundAmount, 1e-9)
+	require.Equal(t, []float64{0.5, 1.0}, affRepo.ratios)
+	require.InDelta(t, 2.0, affRepo.alreadyReversed, 1e-9)
+	require.Len(t, prov.requests, 3)
+	require.NotEmpty(t, prov.requests[0].IdempotencyKey)
+	require.NotEmpty(t, prov.requests[1].IdempotencyKey)
+	require.NotEqual(t, prov.requests[0].IdempotencyKey, prov.requests[1].IdempotencyKey, "equal-amount 2nd installment must get a new idempotency key")
+	require.Equal(t, prov.requests[1].IdempotencyKey, prov.requests[2].IdempotencyKey, "retry of failed 2nd installment must reuse its persisted idempotency key")
+
+	// 7. Pending 2nd partial refund preserves PriorRefundedAmount through QueryAndFinalizeRefund under unique audit index.
+	orderPending, err := client.PaymentOrder.Create().
+		SetUserID(u.ID).
+		SetUserEmail(u.Email).
+		SetUserName(u.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("E2E-PARTIAL-PENDING").
+		SetOutTradeNo("sub2_e2e_partial_pending").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_e2e_partial_pending").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPartiallyRefunded).
+		SetRefundAmount(40).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+	// Seed first refund's canonical audit rows so the 2nd pending refund MUST handle unique-index collision cleanly.
+	svc.writeAuditLog(ctx, orderPending.ID, "REFUND_PENDING", "admin", map[string]any{"refundID": "re_p1"})
+	svc.writeAuditLog(ctx, orderPending.ID, "REFUND_SUCCESS", "admin", map[string]any{"refundAmount": 40})
+	svc.writeAuditLog(ctx, orderPending.ID, "AFFILIATE_REBATE_REVERSED", "system", map[string]any{"amount": 0.8})
+
+	affRepoPending := &cumulativeAffiliateReversalStub{
+		paymentFulfillmentAffiliateRepoStub: &paymentFulfillmentAffiliateRepoStub{},
+		inviterID:                           91,
+		accrued:                             2.0,
+		alreadyReversed:                     0.8,
+	}
+	svcPending := &PaymentService{
+		entClient:        client,
+		userRepo:         userRepo,
+		loadBalancer:     &captureLoadBalancer{},
+		affiliateService: NewAffiliateService(affRepoPending, nil, nil, nil),
+	}
+	_, err = svcPending.markRefundPending(ctx, &RefundPlan{
+		OrderID:             orderPending.ID,
+		Order:               orderPending,
+		RefundAmount:        60,
+		PriorRefundedAmount: 40,
+		Reason:              "part 2 pending",
+		DeductionType:       payment.DeductionTypeBalance,
+		BalanceToDeduct:     0,
+	}, &payment.RefundResponse{Status: payment.ProviderStatusPending, RefundID: "re_p2"})
+	require.NoError(t, err)
+
+	restoreQuery := replacePaymentProviderFactoryForTest(t, &refundQueryProviderTestDouble{
+		refundResponse: &payment.RefundResponse{Status: payment.ProviderStatusSuccess, RefundID: "re_p2"},
+	})
+	defer restoreQuery()
+
+	finalRes, err := svcPending.QueryAndFinalizeRefund(ctx, orderPending.ID)
+	require.NoError(t, err)
+	require.True(t, finalRes.Success)
+	reloadedPending, err := client.PaymentOrder.Get(ctx, orderPending.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefunded, reloadedPending.Status)
+	require.InDelta(t, 100.0, reloadedPending.RefundAmount, 1e-9)
+	require.Equal(t, []float64{1.0}, affRepoPending.ratios)
+	require.InDelta(t, 2.0, affRepoPending.alreadyReversed, 1e-9)
+
+	// 8. Pending 2nd partial refund that FAILS at gateway restores PARTIALLY_REFUNDED and PriorRefundedAmount.
+	orderPendingFail, err := client.PaymentOrder.Create().
+		SetUserID(u.ID).
+		SetUserEmail(u.Email).
+		SetUserName(u.Username).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("E2E-PARTIAL-PENDING-FAIL").
+		SetOutTradeNo("sub2_e2e_partial_pending_fail").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_e2e_partial_pending_fail").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusPartiallyRefunded).
+		SetRefundAmount(40).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+	_, err = svcPending.markRefundPending(ctx, &RefundPlan{
+		OrderID:             orderPendingFail.ID,
+		Order:               orderPendingFail,
+		RefundAmount:        60,
+		PriorRefundedAmount: 40,
+		Reason:              "part 2 pending fail",
+		DeductionType:       payment.DeductionTypeBalance,
+		BalanceToDeduct:     0,
+	}, &payment.RefundResponse{Status: payment.ProviderStatusPending, RefundID: "re_p2_fail"})
+	require.NoError(t, err)
+	restoreFailQuery := replacePaymentProviderFactoryForTest(t, &refundQueryProviderTestDouble{
+		refundResponse: &payment.RefundResponse{Status: payment.ProviderStatusFailed, RefundID: "re_p2_fail"},
+	})
+	defer restoreFailQuery()
+	failRes, err := svcPending.QueryAndFinalizeRefund(ctx, orderPendingFail.ID)
+	require.NoError(t, err)
+	require.False(t, failRes.Success)
+	reloadedFail, err := client.PaymentOrder.Get(ctx, orderPendingFail.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusPartiallyRefunded, reloadedFail.Status)
+	require.InDelta(t, 40.0, reloadedFail.RefundAmount, 1e-9)
+}
+
+func TestPaymentRefund_ReverseAffiliateRebateSurvivesCanceledParentContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	client := newPaymentConfigServiceTestClient(t)
+	affRepo := &cumulativeAffiliateReversalStub{
+		paymentFulfillmentAffiliateRepoStub: &paymentFulfillmentAffiliateRepoStub{},
+		inviterID:                           66,
+		accrued:                             2.0,
+	}
+	svc := &PaymentService{
+		entClient:        client,
+		affiliateService: NewAffiliateService(affRepo, nil, nil, nil),
+	}
+	svc.reverseAffiliateRebateForRefund(ctx, &RefundPlan{
+		OrderID:      8801,
+		Order:        &dbent.PaymentOrder{ID: 8801, Amount: 100},
+		RefundAmount: 100,
+	})
+	require.InDelta(t, 2.0, affRepo.alreadyReversed, 1e-9)
+	audits, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ("8801"), paymentauditlog.ActionEQ("AFFILIATE_REBATE_REVERSED")).
+		All(context.Background())
+	require.NoError(t, err)
+	require.Len(t, audits, 1)
+}
+
+type failOnceUpdateBalanceUserRepo struct {
+	*transactionalBalanceUserRepo
+	failUpdateBalance bool
+}
+
+func (r *failOnceUpdateBalanceUserRepo) UpdateBalance(ctx context.Context, id int64, delta float64) error {
+	if r.failUpdateBalance {
+		return errors.New("simulated rollback db failure")
+	}
+	return r.transactionalBalanceUserRepo.UpdateBalance(ctx, id, delta)
+}
+
+func (r *failOnceUpdateBalanceUserRepo) DeductAvailableBalance(ctx context.Context, id int64, amount float64) (float64, error) {
+	u, err := r.client.User.Get(ctx, id)
+	if err != nil {
+		return 0, err
+	}
+	deducted := math.Min(u.Balance, amount)
+	if deducted <= 0 {
+		return 0, nil
+	}
+	if _, err := r.client.User.UpdateOneID(id).SetBalance(u.Balance - deducted).Save(ctx); err != nil {
+		return 0, err
+	}
+	return deducted, nil
+}
+
+type stubRefundSubscriptionRepo struct {
+	UserSubscriptionRepository
+	sub          *UserSubscription
+	extendDeltas []int
+}
+
+func (r *stubRefundSubscriptionRepo) GetActiveByUserIDAndGroupID(_ context.Context, userID, groupID int64) (*UserSubscription, error) {
+	if r.sub != nil && r.sub.UserID == userID && r.sub.GroupID == groupID {
+		cp := *r.sub
+		return &cp, nil
+	}
+	return nil, ErrSubscriptionNotFound
+}
+
+func (r *stubRefundSubscriptionRepo) GetByID(_ context.Context, id int64) (*UserSubscription, error) {
+	if r.sub != nil && r.sub.ID == id {
+		cp := *r.sub
+		return &cp, nil
+	}
+	return nil, ErrSubscriptionNotFound
+}
+
+func (r *stubRefundSubscriptionRepo) ExtendExpiry(_ context.Context, id int64, newExpiresAt time.Time) error {
+	if r.sub != nil && r.sub.ID == id {
+		delta := int(math.Round(newExpiresAt.Sub(r.sub.ExpiresAt).Hours() / 24))
+		r.extendDeltas = append(r.extendDeltas, delta)
+		r.sub.ExpiresAt = newExpiresAt
+	}
+	return nil
+}
+
+func TestPaymentRefund_CodeRabbitMajorRegressions(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-cr-reg").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	t.Run("subscription partial refunds cap total deducted days to original grant", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("sub-partial@example.com").
+			SetPasswordHash("hash").
+			SetUsername("sub-partial").
+			Save(ctx)
+		require.NoError(t, err)
+		grpID := int64(9001)
+		subDays := 30
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("SUB-PARTIAL-1").
+			SetOutTradeNo("sub2_sub_partial_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_sub_partial_1").
+			SetOrderType(payment.OrderTypeSubscription).
+			SetSubscriptionGroupID(grpID).
+			SetSubscriptionDays(subDays).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		subRepo := &stubRefundSubscriptionRepo{
+			sub: &UserSubscription{
+				ID:        77,
+				UserID:    u.ID,
+				GroupID:   grpID,
+				Status:    SubscriptionStatusActive,
+				ExpiresAt: time.Now().Add(90 * 24 * time.Hour),
+			},
+		}
+		subSvc := NewSubscriptionService(nil, subRepo, nil, nil, nil)
+		prov := &multiPartialRefundProvider{
+			responses: []*payment.RefundResponse{
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_sub_1"},
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_sub_2"},
+			},
+		}
+		restore := replacePaymentProviderFactoryForTest(t, prov)
+		defer restore()
+
+		svc := &PaymentService{
+			entClient:       client,
+			subscriptionSvc: subSvc,
+			loadBalancer:    &captureLoadBalancer{},
+		}
+
+		p1, early, err := svc.PrepareRefund(ctx, order.ID, 50, "sub part 1", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.Equal(t, 15, p1.SubDaysToDeduct)
+		res1, err := svc.ExecuteRefund(ctx, p1)
+		require.NoError(t, err)
+		require.True(t, res1.Success)
+
+		p2, early, err := svc.PrepareRefund(ctx, order.ID, 50, "sub part 2", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.Equal(t, 15, p2.SubDaysToDeduct)
+		res2, err := svc.ExecuteRefund(ctx, p2)
+		require.NoError(t, err)
+		require.True(t, res2.Success)
+		require.Equal(t, []int{-15, -15}, subRepo.extendDeltas, "two 50% refunds of a 30-day sub must deduct 30 days total, never 60")
+	})
+
+	t.Run("preserve settled total across rollback failure and consume rollback marker on retry", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("rb-marker@example.com").
+			SetPasswordHash("hash").
+			SetUsername("rb-marker").
+			SetBalance(100).
+			Save(ctx)
+		require.NoError(t, err)
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("RB-MARKER-1").
+			SetOutTradeNo("sub2_rb_marker_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_rb_marker_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		userRepo := &failOnceUpdateBalanceUserRepo{
+			transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client},
+		}
+		prov := &multiPartialRefundProvider{
+			responses: []*payment.RefundResponse{
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_rb_40"},
+				nil,
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_rb_20"},
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_rb_20_next"},
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_rb_20_final"},
+			},
+			errs: []error{
+				nil,
+				errors.New("gw timeout"),
+				nil,
+				nil,
+				nil,
+			},
+		}
+		restore := replacePaymentProviderFactoryForTest(t, prov)
+		defer restore()
+
+		svc := &PaymentService{
+			entClient:    client,
+			userRepo:     userRepo,
+			loadBalancer: &captureLoadBalancer{},
+		}
+
+		// 1. Settle 40 -> balance becomes 60, order PARTIALLY_REFUNDED(40).
+		p1, _, err := svc.PrepareRefund(ctx, order.ID, 40, "part 40", false, true)
+		require.NoError(t, err)
+		res1, err := svc.ExecuteRefund(ctx, p1)
+		require.NoError(t, err)
+		require.True(t, res1.Success)
+
+		// 2. Attempt 20 with gateway failure AND rollback failure -> balance becomes 40, order REFUND_FAILED.
+		userRepo.failUpdateBalance = true
+		p2, _, err := svc.PrepareRefund(ctx, order.ID, 20, "part 20 fail", false, true)
+		require.NoError(t, err)
+		_, err = svc.ExecuteRefund(ctx, p2)
+		require.Error(t, err)
+		oFailed, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefundFailed, oFailed.Status)
+
+		// 3. Retry 20 on REFUND_FAILED MUST preserve prior settled 40, reuse retained 20 deduction,
+		// reuse installment key, and settle cumulative 60 (NOT 20).
+		userRepo.failUpdateBalance = false
+		p2Retry, early, err := svc.PrepareRefund(ctx, order.ID, 20, "part 20 retry", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.InDelta(t, 40.0, p2Retry.PriorRefundedAmount, 1e-9)
+		res2, err := svc.ExecuteRefund(ctx, p2Retry)
+		require.NoError(t, err)
+		require.True(t, res2.Success)
+		require.Equal(t, prov.requests[1].IdempotencyKey, prov.requests[2].IdempotencyKey)
+		o60, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, o60.Status)
+		require.InDelta(t, 60.0, o60.RefundAmount, 1e-9)
+		uAfter60, err := client.User.Get(ctx, u.ID)
+		require.NoError(t, err)
+		require.InDelta(t, 40.0, uAfter60.Balance, 1e-9, "retry must not double-deduct retained 20")
+
+		// 4. Subsequent 20 installment MUST NOT reuse consumed rollback marker -> MUST deduct its own 20 (balance 40 -> 20).
+		p3, _, err := svc.PrepareRefund(ctx, order.ID, 20, "part 20 next", false, true)
+		require.NoError(t, err)
+		res3, err := svc.ExecuteRefund(ctx, p3)
+		require.NoError(t, err)
+		require.True(t, res3.Success)
+		uAfter80, err := client.User.Get(ctx, u.ID)
+		require.NoError(t, err)
+		require.InDelta(t, 20.0, uAfter80.Balance, 1e-9, "next equal-amount installment must deduct its own balance")
+
+		// 5. Subsequent different-amount installment (remaining 20 -> or test 15 + 5) is NOT rejected by stale marker.
+		p4, _, err := svc.PrepareRefund(ctx, order.ID, 15, "part 15 diff", false, true)
+		require.NoError(t, err)
+		res4, err := svc.ExecuteRefund(ctx, p4)
+		require.NoError(t, err)
+		require.True(t, res4.Success)
+		uAfter95, err := client.User.Get(ctx, u.ID)
+		require.NoError(t, err)
+		require.InDelta(t, 5.0, uAfter95.Balance, 1e-9)
+	})
+
+	t.Run("failed first pending refund does not count attempted amount as prior settled", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("first-pending-fail@example.com").
+			SetPasswordHash("hash").
+			SetUsername("first-pending-fail").
+			SetBalance(100).
+			Save(ctx)
+		require.NoError(t, err)
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("FIRST-PEND-FAIL").
+			SetOutTradeNo("sub2_first_pend_fail").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_first_pend_fail").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusRefundFailed).
+			SetRefundAmount(50). // legacy stale attempted amount with zero REFUND_SUCCESS
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		svc := &PaymentService{
+			entClient: client,
+			userRepo:  &transactionalBalanceUserRepo{client: client},
+		}
+		plan, early, err := svc.PrepareRefund(ctx, order.ID, 0, "retry full", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.Zero(t, plan.PriorRefundedAmount)
+		require.InDelta(t, 100.0, plan.RefundAmount, 1e-9)
+	})
+
+	t.Run("QueryAndFinalizeRefund fails closed when pending audit read fails", func(t *testing.T) {
+		isolatedClient := newPaymentConfigServiceTestClient(t)
+		order := createPendingRefundOrderForTest(t, ctx, isolatedClient, "audit-read-err")
+		// Drop payment_audit_logs in this isolated test SQLite DB so the audit lookup fails
+		// while PaymentOrder and PaymentProviderInstance reads still succeed.
+		_, err := isolatedClient.ExecContext(ctx, "DROP TABLE payment_audit_logs")
+		require.NoError(t, err)
+
+		called := false
+		restoreCheck := replacePaymentProviderFactoryForTest(t, &queryCallDetectorProvider{
+			onQuery: func() { called = true },
+		})
+		defer restoreCheck()
+
+		svc := &PaymentService{
+			entClient:    isolatedClient,
+			loadBalancer: &captureLoadBalancer{},
+		}
+		res, err := svc.QueryAndFinalizeRefund(ctx, order.ID)
+		require.Error(t, err)
+		require.Nil(t, res)
+		require.False(t, called, "must not query provider or finalize when pending audit lookup fails")
+		stillPending, err := isolatedClient.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefundPending, stillPending.Status)
+	})
+
+	t.Run("forced partial-balance retry matches original refund amount and deduct=false is rejected", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("forced-rb@example.com").
+			SetPasswordHash("hash").
+			SetUsername("forced-rb").
+			SetBalance(10). // only 10 available for a 20 forced refund
+			Save(ctx)
+		require.NoError(t, err)
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("FORCED-RB-1").
+			SetOutTradeNo("sub2_forced_rb_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_forced_rb_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		userRepo := &failOnceUpdateBalanceUserRepo{
+			transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client},
+			failUpdateBalance:            true,
+		}
+		prov := &multiPartialRefundProvider{
+			responses: []*payment.RefundResponse{
+				nil,
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_forced_20"},
+			},
+			errs: []error{
+				errors.New("gw timeout"),
+				nil,
+			},
+		}
+		restore := replacePaymentProviderFactoryForTest(t, prov)
+		defer restore()
+
+		svc := &PaymentService{
+			entClient:    client,
+			userRepo:     userRepo,
+			loadBalancer: &captureLoadBalancer{},
+		}
+
+		// Forced 20 deducts 10 -> gateway fails + rollback fails -> REFUND_FAILED with retained 10.
+		p1, early, err := svc.PrepareRefund(ctx, order.ID, 20, "forced 20", true, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		_, err = svc.ExecuteRefund(ctx, p1)
+		require.Error(t, err)
+
+		// Retry with deduct=false MUST be rejected while retained 10 is still held.
+		_, _, err = svc.PrepareRefund(ctx, order.ID, 20, "forced 20 no deduct", true, false)
+		require.Error(t, err)
+		require.Equal(t, "REFUND_RETRY_DEDUCTION_REQUIRED", infraerrors.Reason(err))
+
+		// Retry with a different amount (15) MUST still be rejected.
+		_, _, err = svc.PrepareRefund(ctx, order.ID, 15, "forced 15 diff", true, true)
+		require.Error(t, err)
+		require.Equal(t, "REFUND_RETRY_AMOUNT_MISMATCH", infraerrors.Reason(err))
+
+		// Exact forced retry (20, deduct=true) MUST succeed, reuse retained 10, and report 10 deducted.
+		userRepo.failUpdateBalance = false
+		pRetry, early, err := svc.PrepareRefund(ctx, order.ID, 20, "forced 20 retry", true, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		res, err := svc.ExecuteRefund(ctx, pRetry)
+		require.NoError(t, err)
+		require.True(t, res.Success)
+		require.InDelta(t, 10.0, res.BalanceDeducted, 1e-9)
+	})
+
+	t.Run("unresolved gateway timeout blocks different-amount refund before calling provider", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("unresolved-attempt@example.com").
+			SetPasswordHash("hash").
+			SetUsername("unresolved-attempt").
+			SetBalance(100).
+			Save(ctx)
+		require.NoError(t, err)
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("UNRES-ATTEMPT-1").
+			SetOutTradeNo("sub2_unres_attempt_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_unres_attempt_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		prov := &multiPartialRefundProvider{
+			responses: []*payment.RefundResponse{
+				nil,
+				{Status: payment.ProviderStatusSuccess, RefundID: "re_unres_40"},
+			},
+			errs: []error{
+				errors.New("network timeout after send"),
+				nil,
+			},
+		}
+		restore := replacePaymentProviderFactoryForTest(t, prov)
+		defer restore()
+
+		svc := &PaymentService{
+			entClient:    client,
+			userRepo:     &transactionalBalanceUserRepo{client: client},
+			loadBalancer: &captureLoadBalancer{},
+		}
+
+		// 1. 40 times out and rolls back locally -> attempt remains unresolved.
+		p40, _, err := svc.PrepareRefund(ctx, order.ID, 40, "part 40", false, true)
+		require.NoError(t, err)
+		resFail, err := svc.ExecuteRefund(ctx, p40)
+		require.NoError(t, err)
+		require.False(t, resFail.Success)
+		require.Len(t, prov.requests, 1)
+
+		// 2. Different amount (30) MUST be rejected before touching gateway or user balance.
+		p30, _, err := svc.PrepareRefund(ctx, order.ID, 30, "part 30 diff", false, true)
+		require.NoError(t, err)
+		_, err = svc.ExecuteRefund(ctx, p30)
+		require.Error(t, err)
+		require.Equal(t, "REFUND_UNRESOLVED_ATTEMPT_MISMATCH", infraerrors.Reason(err))
+		require.Len(t, prov.requests, 1, "must not call provider with a fresh key while prior attempt is unresolved")
+		uStill100, err := client.User.Get(ctx, u.ID)
+		require.NoError(t, err)
+		require.InDelta(t, 100.0, uStill100.Balance, 1e-9)
+
+		// 3. Replaying the original 40 reuses the exact same installment key and succeeds.
+		p40Retry, _, err := svc.PrepareRefund(ctx, order.ID, 40, "part 40 retry", false, true)
+		require.NoError(t, err)
+		resOK, err := svc.ExecuteRefund(ctx, p40Retry)
+		require.NoError(t, err)
+		require.True(t, resOK.Success)
+		require.Len(t, prov.requests, 2)
+		require.Equal(t, prov.requests[0].IdempotencyKey, prov.requests[1].IdempotencyKey)
+	})
+
+	t.Run("pending-refund finalization rejects stale claim after installment replacement", func(t *testing.T) {
+		u, err := client.User.Create().
+			SetEmail("stale-pending-claim@example.com").
+			SetPasswordHash("hash").
+			SetUsername("stale-pending-claim").
+			SetBalance(100).
+			Save(ctx)
+		require.NoError(t, err)
+		order, err := client.PaymentOrder.Create().
+			SetUserID(u.ID).
+			SetUserEmail(u.Email).
+			SetUserName(u.Username).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("STALE-PEND-CLAIM").
+			SetOutTradeNo("sub2_stale_pend_claim").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_stale_pend_claim").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("api.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		svc := &PaymentService{
+			entClient:    client,
+			userRepo:     &transactionalBalanceUserRepo{client: client},
+			loadBalancer: &captureLoadBalancer{},
+		}
+		// Create pending installment A (30).
+		_, err = svc.markRefundPending(ctx, &RefundPlan{
+			OrderID:         order.ID,
+			Order:           order,
+			RefundAmount:    30,
+			InstallmentID:   "inst-A",
+			Reason:          "pending A",
+			DeductionType:   payment.DeductionTypeBalance,
+			BalanceToDeduct: 0,
+		}, &payment.RefundResponse{Status: payment.ProviderStatusPending, RefundID: "re_A"})
+		require.NoError(t, err)
+
+		// Capture installment A's pending detail and order snapshot, then replace it with pending installment B (also 30!).
+		orderA, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		detailA, err := svc.latestRefundPendingDetail(ctx, order.ID)
+		require.NoError(t, err)
+		require.Positive(t, detailA.AuditID)
+
+		_, err = svc.markRefundPending(ctx, &RefundPlan{
+			OrderID:             order.ID,
+			Order:               orderA,
+			RefundAmount:        30,
+			PriorRefundedAmount: 30,
+			InstallmentID:       "inst-B",
+			Reason:              "pending B",
+			DeductionType:       payment.DeductionTypeBalance,
+			BalanceToDeduct:     0,
+		}, &payment.RefundResponse{Status: payment.ProviderStatusPending, RefundID: "re_B"})
+		require.NoError(t, err)
+
+		// Stale success finalizer for A MUST fail with CONFLICT even though B has the same amount and status!
+		planA := svc.refundFinalizePlan(orderA)
+		planA.PendingAuditID = detailA.AuditID
+		planA.RequirePendingAuditMatch = true
+		planA.InstallmentID = detailA.AttemptID
+		_, err = svc.finalizePendingRefundSuccessWithDeduction(ctx, planA, false)
+		require.Error(t, err)
+		require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+
+		// Stale failure finalizer for A MUST ALSO fail with CONFLICT and leave B pending!
+		_, err = svc.finalizeRefundFailed(ctx, orderA, detailA, errors.New("stale A failed"))
+		require.Error(t, err)
+		require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+
+		stillB, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefundPending, stillB.Status)
+	})
+}
+
+type queryCallDetectorProvider struct {
+	refundProviderTestDouble
+	onQuery func()
+}
+
+func (p *queryCallDetectorProvider) QueryRefund(context.Context, payment.RefundQueryRequest) (*payment.RefundResponse, error) {
+	if p.onQuery != nil {
+		p.onQuery()
+	}
+	return &payment.RefundResponse{Status: payment.ProviderStatusSuccess}, nil
+}
+
+func TestPaymentRefund_SubsiteRequestApproveAndRejectPartialLifecycle(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("req-reject-lifecycle@example.com").
+		SetPasswordHash("hash").
+		SetUsername("req-reject-lifecycle").
+		SetSubsiteID(7).
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-req-reject").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_req_1"},
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_req_2"},
+		},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &transactionalBalanceUserRepo{client: client},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	t.Run("RejectRefundRequest validation and COMPLETED restoration", func(t *testing.T) {
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).
+			SetUserEmail(user.Email).
+			SetUserName(user.Username).
+			SetSubsiteID(7).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("REQ-REJ-1").
+			SetOutTradeNo("sub2_req_rej_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_req_rej_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("sub7.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Non-REFUND_REQUESTED cannot be rejected.
+		_, err = svc.RejectRefundRequest(ctx, order.ID, "nope", 1)
+		require.Error(t, err)
+		require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+
+		// Submit request for 30.
+		out, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "first request", "key-c-1")
+		require.NoError(t, err)
+		require.False(t, out.IdempotentReplay)
+		require.Equal(t, OrderStatusRefundRequested, out.Order.Status)
+		require.InDelta(t, 30.0, out.Order.RefundAmount, 1e-9)
+
+		// Blank reason fails 400.
+		_, err = svc.RejectRefundRequest(ctx, order.ID, "   \x00  ", 1)
+		require.Error(t, err)
+		require.Equal(t, "INVALID_REQUEST", infraerrors.Reason(err))
+
+		// Reject restores COMPLETED + 0 refund_amount.
+		rejRes, err := svc.RejectRefundRequest(ctx, order.ID, "insufficient evidence", 1)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusCompleted, rejRes.RestoredStatus)
+		require.InDelta(t, 0.0, rejRes.RestoredRefundAmount, 1e-9)
+
+		reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusCompleted, reloaded.Status)
+		require.InDelta(t, 0.0, reloaded.RefundAmount, 1e-9)
+	})
+
+	t.Run("PARTIALLY_REFUNDED -> REFUND_REQUESTED -> Reject & Approve accumulate settled correctly", func(t *testing.T) {
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).
+			SetUserEmail(user.Email).
+			SetUserName(user.Username).
+			SetSubsiteID(7).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("REQ-PART-1").
+			SetOutTradeNo("sub2_req_part_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_req_part_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("sub7.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// 1. Subsite requests 40 -> Admin approves 40 -> PARTIALLY_REFUNDED(40).
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "part 40", "key-part-1")
+		require.NoError(t, err)
+		p1, early, err := svc.PrepareRefund(ctx, order.ID, 40, "approve 40", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.InDelta(t, 0.0, p1.PriorRefundedAmount, 1e-9)
+		res1, err := svc.ExecuteRefund(ctx, p1)
+		require.NoError(t, err)
+		require.True(t, res1.Success)
+
+		mid, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, mid.Status)
+		require.InDelta(t, 40.0, mid.RefundAmount, 1e-9)
+
+		// 2. Subsite requests 70 (exceeds remaining 60) -> 400 REFUND_AMOUNT_EXCEEDS_REMAINING.
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 70, "too much", "key-part-bad")
+		require.Error(t, err)
+		require.Equal(t, "REFUND_AMOUNT_EXCEEDS_REMAINING", infraerrors.Reason(err))
+
+		// 3. Subsite requests 30 -> Admin rejects -> restores PARTIALLY_REFUNDED(40).
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "part 30", "key-part-2")
+		require.NoError(t, err)
+		rej2, err := svc.RejectRefundRequest(ctx, order.ID, "rejected second", 99)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, rej2.RestoredStatus)
+		require.InDelta(t, 40.0, rej2.RestoredRefundAmount, 1e-9)
+
+		afterRej2, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, afterRej2.Status)
+		require.InDelta(t, 40.0, afterRej2.RefundAmount, 1e-9)
+
+		// 4. Subsite requests remaining 60 -> Admin approves 60 -> PrepareRefund reads prior=40 -> REFUNDED(100)!
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 60, "final 60", "key-part-3")
+		require.NoError(t, err)
+		p2, early, err := svc.PrepareRefund(ctx, order.ID, 60, "approve final 60", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.InDelta(t, 40.0, p2.PriorRefundedAmount, 1e-9)
+		res2, err := svc.ExecuteRefund(ctx, p2)
+		require.NoError(t, err)
+		require.True(t, res2.Success)
+
+		done, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefunded, done.Status)
+		require.InDelta(t, 100.0, done.RefundAmount, 1e-9)
+
+		// Repeatable REFUND_REJECTED* entries recorded without unique index collision.
+		rejCount, err := client.PaymentAuditLog.Query().
+			Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("REFUND_REJECTED")).
+			Count(ctx)
+		require.NoError(t, err)
+		require.Equal(t, 1, rejCount)
+	})
+
+	t.Run("Finding 1: stale rejected key A cannot replay active request B", func(t *testing.T) {
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).
+			SetUserEmail(user.Email).
+			SetUserName(user.Username).
+			SetSubsiteID(7).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("REQ-STALE-KEY-1").
+			SetOutTradeNo("sub2_req_stale_key_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_req_stale_key_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("sub7.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Submit A -> Reject A -> Submit B
+		outA, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "req A", "key-A")
+		require.NoError(t, err)
+		require.False(t, outA.IdempotentReplay)
+
+		_, err = svc.RejectRefundRequest(ctx, order.ID, "reject A", 1)
+		require.NoError(t, err)
+
+		outB, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "req B", "key-B")
+		require.NoError(t, err)
+		require.False(t, outB.IdempotentReplay)
+		require.InDelta(t, 40.0, outB.Order.RefundAmount, 1e-9)
+
+		// Retrying A while B owns REFUND_REQUESTED MUST return conflict (NOT replay B!).
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "req A", "key-A")
+		require.Error(t, err)
+		require.Equal(t, "REFUND_REQUEST_IDEMPOTENCY_CONFLICT", infraerrors.Reason(err))
+
+		// Retrying active key B still succeeds as idempotent replay.
+		replayB, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "req B", "key-B")
+		require.NoError(t, err)
+		require.True(t, replayB.IdempotentReplay)
+		require.InDelta(t, 40.0, replayB.Order.RefundAmount, 1e-9)
+	})
+
+	t.Run("Finding 2: preserve legacy PARTIALLY_REFUNDED baseline across reject and approve without REFUND_SUCCESS audit", func(t *testing.T) {
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).
+			SetUserEmail(user.Email).
+			SetUserName(user.Username).
+			SetSubsiteID(7).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("REQ-LEGACY-PART-1").
+			SetOutTradeNo("sub2_req_legacy_part_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_req_legacy_part_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusPartiallyRefunded).
+			SetRefundAmount(40).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("sub7.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Submit request for $30 (order row refund_amount becomes 30, audit records priorRefundedAmount=40).
+		req1, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "need 30 more", "key-legacy-1")
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefundRequested, req1.Order.Status)
+		require.InDelta(t, 30.0, req1.Order.RefundAmount, 1e-9)
+
+		// BuildOrderRefundMetaFromAuditLogs reflects baseline 40 while pending.
+		metaMap, err := svc.GetOrdersRefundMeta(ctx, []*dbent.PaymentOrder{req1.Order})
+		require.NoError(t, err)
+		require.InDelta(t, 40.0, metaMap[order.ID].SettledRefundAmount, 1e-9)
+
+		// Reject restores PARTIALLY_REFUNDED with $40 (NOT COMPLETED with $0).
+		rej, err := svc.RejectRefundRequest(ctx, order.ID, "reject first", 1)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, rej.RestoredStatus)
+		require.InDelta(t, 40.0, rej.RestoredRefundAmount, 1e-9)
+
+		reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, reloaded.Status)
+		require.InDelta(t, 40.0, reloaded.RefundAmount, 1e-9)
+
+		// Resubmit $30 and approve -> cumulative refunded MUST be $70 ($40 + $30), NOT $30.
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "retry 30 more", "key-legacy-2")
+		require.NoError(t, err)
+		prov.responses = append(prov.responses, &payment.RefundResponse{Status: payment.ProviderStatusSuccess, RefundID: "re_legacy_70"})
+		plan, early, err := svc.PrepareRefund(ctx, order.ID, 30, "approve 30", false, false)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.InDelta(t, 40.0, plan.PriorRefundedAmount, 1e-9)
+
+		execRes, err := svc.ExecuteRefund(ctx, plan)
+		require.NoError(t, err)
+		require.True(t, execRes.Success)
+
+		afterApprove, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusPartiallyRefunded, afterApprove.Status)
+		require.InDelta(t, 70.0, afterApprove.RefundAmount, 1e-9)
+	})
+
+	t.Run("Finding 3: stale RefundPlan for rejected request A cannot claim replacement request B of same amount", func(t *testing.T) {
+		require.NoError(t, client.User.UpdateOneID(user.ID).SetBalance(100).Exec(ctx))
+		order, err := client.PaymentOrder.Create().
+			SetUserID(user.ID).
+			SetUserEmail(user.Email).
+			SetUserName(user.Username).
+			SetSubsiteID(7).
+			SetAmount(100).
+			SetPayAmount(100).
+			SetFeeRate(0).
+			SetRechargeCode("REQ-STALE-PLAN-1").
+			SetOutTradeNo("sub2_req_stale_plan_1").
+			SetPaymentType(payment.TypeStripe).
+			SetPaymentTradeNo("pi_req_stale_plan_1").
+			SetOrderType(payment.OrderTypeBalance).
+			SetStatus(OrderStatusCompleted).
+			SetExpiresAt(time.Now().Add(time.Hour)).
+			SetPaidAt(time.Now()).
+			SetClientIP("127.0.0.1").
+			SetSrcHost("sub7.example.com").
+			SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// Submit A ($30) and prepare plan A.
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "same reason", "key-plan-A")
+		require.NoError(t, err)
+		planA, early, err := svc.PrepareRefund(ctx, order.ID, 30, "approve A", false, true)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.True(t, planA.RequireRequestAuditMatch)
+		require.Greater(t, planA.ActiveRequestAuditID, int64(0))
+
+		// While plan A waits: reject A and submit B with the SAME amount ($30) and reason!
+		_, err = svc.RejectRefundRequest(ctx, order.ID, "reject A before exec", 1)
+		require.NoError(t, err)
+		_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "same reason", "key-plan-B")
+		require.NoError(t, err)
+
+		balBefore, err := client.User.Get(ctx, user.ID)
+		require.NoError(t, err)
+		callsBefore := len(prov.requests)
+
+		// Executing stale plan A MUST fail with CONFLICT and cause ZERO side effects!
+		_, err = svc.ExecuteRefund(ctx, planA)
+		require.Error(t, err)
+		require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+		require.Equal(t, callsBefore, len(prov.requests), "stale plan must not call payment gateway")
+
+		balAfterStale, err := client.User.Get(ctx, user.ID)
+		require.NoError(t, err)
+		require.InDelta(t, balBefore.Balance, balAfterStale.Balance, 1e-9, "stale plan must not deduct balance")
+
+		stillB, err := client.PaymentOrder.Get(ctx, order.ID)
+		require.NoError(t, err)
+		require.Equal(t, OrderStatusRefundRequested, stillB.Status)
+
+		// Fresh plan for B succeeds cleanly.
+		prov.responses = append(prov.responses, &payment.RefundResponse{Status: payment.ProviderStatusSuccess, RefundID: "re_plan_B"})
+		planB, early, err := svc.PrepareRefund(ctx, order.ID, 30, "approve B", false, false)
+		require.NoError(t, err)
+		require.Nil(t, early)
+		require.Greater(t, planB.ActiveRequestAuditID, planA.ActiveRequestAuditID)
+
+		resB, err := svc.ExecuteRefund(ctx, planB)
+		require.NoError(t, err)
+		require.True(t, resB.Success)
+	})
+}
+
+func TestPaymentRefund_RequestRefundAtomicWithAudit(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("cust-req-atomic@example.com").
+		SetPasswordHash("hash").
+		SetUsername("cust-req-atomic").
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-cust-req").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetAllowUserRefund(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetAmount(50).
+		SetPayAmount(50).
+		SetFeeRate(0).
+		SetRechargeCode("CUST-ATOMIC-1").
+		SetOutTradeNo("sub2_cust_atomic_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_cust_atomic_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("api.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	// 1. If audit insert fails, the PaymentOrder transition MUST roll back cleanly.
+	_, err = client.ExecContext(ctx, `
+		CREATE TRIGGER trg_fail_refund_request_audit
+		BEFORE INSERT ON payment_audit_logs
+		WHEN NEW.action LIKE 'REFUND_REQUESTED%'
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated audit insert failure');
+		END;
+	`)
+	require.NoError(t, err)
+
+	err = svc.RequestRefund(ctx, order.ID, user.ID, "please refund")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "simulated audit insert failure")
+
+	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, reloaded.Status, "order status must roll back when audit insert fails")
+	require.InDelta(t, 0.0, reloaded.RefundAmount, 1e-9)
+
+	_, err = client.ExecContext(ctx, `DROP TRIGGER trg_fail_refund_request_audit;`)
+	require.NoError(t, err)
+
+	// 2. When commit succeeds, order and REFUND_REQUESTED audit commit together with monotonic audit ordering.
+	require.NoError(t, svc.RequestRefund(ctx, order.ID, user.ID, "first customer request"))
+	req1, err := latestActiveRefundRequestAuditWithClient(ctx, client, order.ID)
+	require.NoError(t, err)
+	require.NotNil(t, req1)
+	require.InDelta(t, 50.0, req1.RequestedAmount, 1e-9)
+
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "reject customer request", 1)
+	require.NoError(t, err)
+
+	require.NoError(t, svc.RequestRefund(ctx, order.ID, user.ID, "second customer request"))
+	req2, err := latestActiveRefundRequestAuditWithClient(ctx, client, order.ID)
+	require.NoError(t, err)
+	require.NotNil(t, req2)
+	require.Greater(t, req2.AuditID, req1.AuditID)
+}
+
+type recordedBeginTx struct {
+	opts    *stdsql.TxOptions
+	queries []string
+}
+
+type txAuditSpyDriver struct {
+	dialect.Driver
+	mu  sync.Mutex
+	txs []*recordedBeginTx
+}
+
+func (d *txAuditSpyDriver) BeginTx(ctx context.Context, opts *stdsql.TxOptions) (dialect.Tx, error) {
+	txStarter, ok := d.Driver.(interface {
+		BeginTx(context.Context, *stdsql.TxOptions) (dialect.Tx, error)
+	})
+	if !ok {
+		return nil, errors.New("underlying driver does not implement BeginTx")
+	}
+	tx, err := txStarter.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	rec := &recordedBeginTx{}
+	if opts != nil {
+		cp := *opts
+		rec.opts = &cp
+	}
+	d.mu.Lock()
+	d.txs = append(d.txs, rec)
+	d.mu.Unlock()
+	return &txAuditSpyTx{Tx: tx, mu: &d.mu, rec: rec}, nil
+}
+
+type txAuditSpyTx struct {
+	dialect.Tx
+	mu  *sync.Mutex
+	rec *recordedBeginTx
+}
+
+func (t *txAuditSpyTx) Query(ctx context.Context, query string, args, v any) error {
+	t.mu.Lock()
+	t.rec.queries = append(t.rec.queries, query)
+	t.mu.Unlock()
+	return t.Tx.Query(ctx, query, args, v)
+}
+
+func TestPaymentRefund_PrepareRefundUsesSingleRepeatableReadSnapshot(t *testing.T) {
+	ctx := context.Background()
+	dbName := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()))
+	sqlDB, err := stdsql.Open("sqlite", dbName)
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	_, err = sqlDB.Exec("PRAGMA foreign_keys = ON")
+	require.NoError(t, err)
+
+	spyDrv := &txAuditSpyDriver{Driver: entsql.OpenDB(dialect.SQLite, sqlDB)}
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(spyDrv)))
+	t.Cleanup(func() { _ = client.Close() })
+	_, err = sqlDB.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("snap-prep@example.com").
+		SetPasswordHash("hash").
+		SetUsername("snap-prep").
+		SetSubsiteID(7).
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-snap-prep").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("SNAP-PREP-1").
+		SetOutTradeNo("sub2_snap_prep_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_snap_prep_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "need 40", "snap-key-1")
+	require.NoError(t, err)
+
+	spyDrv.mu.Lock()
+	spyDrv.txs = nil
+	spyDrv.mu.Unlock()
+
+	plan, early, err := svc.PrepareRefund(ctx, order.ID, 40, "approve 40", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.True(t, plan.RequireRequestAuditMatch)
+	require.Greater(t, plan.ActiveRequestAuditID, int64(0))
+
+	spyDrv.mu.Lock()
+	defer spyDrv.mu.Unlock()
+	require.Len(t, spyDrv.txs, 1, "PrepareRefund must read order + audits in a single snapshot transaction")
+	require.NotNil(t, spyDrv.txs[0].opts)
+	require.Equal(t, stdsql.LevelRepeatableRead, spyDrv.txs[0].opts.Isolation)
+	require.True(t, spyDrv.txs[0].opts.ReadOnly)
+
+	var sawOrderQuery int
+	var sawAuditQueries int
+	for _, q := range spyDrv.txs[0].queries {
+		if strings.Contains(q, "`payment_orders`") || strings.Contains(q, `"payment_orders"`) {
+			sawOrderQuery++
+		}
+		if strings.Contains(q, "`payment_audit_logs`") || strings.Contains(q, `"payment_audit_logs"`) {
+			sawAuditQueries++
+		}
+	}
+	require.Equal(t, 1, sawOrderQuery)
+	require.GreaterOrEqual(t, sawAuditQueries, 2, "settled history and active request audit must both run inside the same REPEATABLE READ snapshot")
+}
+
+var errStopAfterLockProbe = errors.New("stop after capturing lock query")
+
+type postgresLockSpyDriver struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (d *postgresLockSpyDriver) Exec(context.Context, string, any, any) error {
+	return errStopAfterLockProbe
+}
+
+func (d *postgresLockSpyDriver) Query(_ context.Context, query string, _, _ any) error {
+	d.mu.Lock()
+	d.queries = append(d.queries, query)
+	d.mu.Unlock()
+	return errStopAfterLockProbe
+}
+
+func (d *postgresLockSpyDriver) Tx(context.Context) (dialect.Tx, error) {
+	return &postgresLockSpyTx{drv: d}, nil
+}
+
+func (d *postgresLockSpyDriver) Close() error { return nil }
+
+func (d *postgresLockSpyDriver) Dialect() string { return dialect.Postgres }
+
+type postgresLockSpyTx struct {
+	drv *postgresLockSpyDriver
+}
+
+func (t *postgresLockSpyTx) Exec(context.Context, string, any, any) error {
+	return errStopAfterLockProbe
+}
+
+func (t *postgresLockSpyTx) Query(_ context.Context, query string, _, _ any) error {
+	t.drv.mu.Lock()
+	t.drv.queries = append(t.drv.queries, query)
+	t.drv.mu.Unlock()
+	return errStopAfterLockProbe
+}
+
+func (t *postgresLockSpyTx) Commit() error   { return nil }
+func (t *postgresLockSpyTx) Rollback() error { return nil }
+
+func TestPaymentRefund_RejectAndSubsiteRequestLockOrderForUpdateOnPostgres(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SubmitSubsiteRefundRequest locks payment_orders FOR UPDATE", func(t *testing.T) {
+		drv := &postgresLockSpyDriver{}
+		svc := &PaymentService{entClient: dbent.NewClient(dbent.Driver(drv))}
+		_, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, 42, 20, "reason", "key-lock-1")
+		require.ErrorIs(t, err, errStopAfterLockProbe)
+		require.Len(t, drv.queries, 1)
+		require.Contains(t, drv.queries[0], `"payment_orders"`)
+		require.Contains(t, strings.ToUpper(drv.queries[0]), "FOR UPDATE")
+	})
+
+	t.Run("RejectRefundRequest locks payment_orders FOR UPDATE", func(t *testing.T) {
+		drv := &postgresLockSpyDriver{}
+		svc := &PaymentService{entClient: dbent.NewClient(dbent.Driver(drv))}
+		_, err := svc.RejectRefundRequest(ctx, 42, "reject reason", 1)
+		require.ErrorIs(t, err, errStopAfterLockProbe)
+		require.Len(t, drv.queries, 1)
+		require.Contains(t, drv.queries[0], `"payment_orders"`)
+		require.Contains(t, strings.ToUpper(drv.queries[0]), "FOR UPDATE")
+	})
+}
+
+func TestPaymentRefund_RejectRefundRequestBindsToActiveRequestAudit(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("rej-bind@example.com").
+		SetPasswordHash("hash").
+		SetUsername("rej-bind").
+		SetSubsiteID(7).
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-rej-bind").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("REJ-BIND-1").
+		SetOutTradeNo("sub2_rej_bind_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_rej_bind_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &transactionalBalanceUserRepo{client: client},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "req A", "key-bind-A")
+	require.NoError(t, err)
+
+	// Simulate a replacement request B arriving before RejectRefundRequest's update commits.
+	_, err = client.ExecContext(ctx, fmt.Sprintf(`
+		CREATE TRIGGER trg_inject_replacement_request_on_reject
+		AFTER UPDATE ON payment_orders
+		WHEN NEW.id = %d AND OLD.status = 'REFUND_REQUESTED' AND NEW.status = 'COMPLETED'
+		BEGIN
+			INSERT INTO payment_audit_logs (order_id, action, detail, operator, created_at)
+			VALUES ('%d', 'REFUND_REQUESTED_raceB', '{"requestedAmount":30,"priorRefundedAmount":30,"reason":"req B","idempotencyKey":"key-bind-B","subsiteId":7}', 'subsite_owner:10', CURRENT_TIMESTAMP);
+		END;
+	`, order.ID, order.ID))
+	require.NoError(t, err)
+
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "stale reject A", 1)
+	require.Error(t, err)
+	require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+
+	// Transaction must have rolled back completely: order stays REFUND_REQUESTED and no REFUND_REJECTED exists.
+	reloaded, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundRequested, reloaded.Status)
+	require.InDelta(t, 30.0, reloaded.RefundAmount, 1e-9)
+
+	rejCount, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("REFUND_REJECTED")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, rejCount)
+}
+
+func TestPaymentRefund_RejectBlockedByUnresolvedAmbiguousGatewayAttempt(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("rej-ambig@example.com").
+		SetPasswordHash("hash").
+		SetUsername("rej-ambig").
+		SetSubsiteID(7).
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-rej-ambig").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("REJ-AMBIG-1").
+		SetOutTradeNo("sub2_rej_ambig_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_rej_ambig_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{
+			nil,
+			{Status: payment.ProviderStatusFailed},
+			{Status: payment.ProviderStatusPending, RefundID: "re_pend_guard"},
+		},
+		errs: []error{
+			errors.New("context deadline exceeded after send"),
+			nil,
+			nil,
+		},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	// 1. Subsite submits refund request for 40 -> REFUND_REQUESTED.
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "ambiguous test", "key-ambig-1")
+	require.NoError(t, err)
+
+	// 2. Admin approves -> provider returns ambiguous transport error; local compensation succeeds
+	//    and restores order back to REFUND_REQUESTED, leaving an unresolved REFUND_ATTEMPT.
+	p1, early, err := svc.PrepareRefund(ctx, order.ID, 40, "approve 40", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res1, err := svc.ExecuteRefund(ctx, p1)
+	require.NoError(t, err)
+	require.False(t, res1.Success)
+
+	afterAmbig, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundRequested, afterAmbig.Status)
+
+	// 3. RejectRefundRequest MUST refuse rejection until the unresolved gateway attempt is reconciled!
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "trying to reject unresolved attempt", 1)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_UNRESOLVED_GATEWAY_ATTEMPT", infraerrors.Reason(err))
+
+	stillPending, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusRefundRequested, stillPending.Status)
+	rejCount, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("REFUND_REJECTED")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, rejCount)
+
+	// 4. Retrying with the same amount reuses the installment idempotency key; once provider
+	//    confirms FAILED (providerFailed=true), RejectRefundRequest is allowed again!
+	p2, early, err := svc.PrepareRefund(ctx, order.ID, 40, "retry 40", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res2, err := svc.ExecuteRefund(ctx, p2)
+	require.NoError(t, err)
+	require.False(t, res2.Success)
+	require.Len(t, prov.requests, 2)
+	require.Equal(t, prov.requests[0].IdempotencyKey, prov.requests[1].IdempotencyKey)
+
+	rejOK, err := svc.RejectRefundRequest(ctx, order.ID, "provider confirmed failure, reject now", 1)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, rejOK.RestoredStatus)
+	require.InDelta(t, 0.0, rejOK.RestoredRefundAmount, 1e-9)
+
+	// 5. Explicitly PENDING response keeps order in REFUND_PENDING and remains protected from RejectRefundRequest.
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "pending guard", "key-ambig-2")
+	require.NoError(t, err)
+	p3, early, err := svc.PrepareRefund(ctx, order.ID, 40, "approve pending", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res3, err := svc.ExecuteRefund(ctx, p3)
+	require.NoError(t, err)
+	require.False(t, res3.Success)
+
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "cannot reject pending", 1)
+	require.Error(t, err)
+	require.Equal(t, "CONFLICT", infraerrors.Reason(err))
+}
+
+func TestPaymentRefund_SubmitSubsiteRefundRequestBlockedByUnresolvedGatewayAttempt(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("sub-req-ambig@example.com").
+		SetPasswordHash("hash").
+		SetUsername("sub-req-ambig").
+		SetSubsiteID(7).
+		SetBalance(100).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-sub-req-ambig").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("SUB-REQ-AMBIG-1").
+		SetOutTradeNo("sub2_sub_req_ambig_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_sub_req_ambig_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{
+			nil,
+			{Status: payment.ProviderStatusFailed},
+		},
+		errs: []error{
+			errors.New("context deadline exceeded after send"),
+			nil,
+		},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	// 1. Standalone admin refund hits an ambiguous transport error; local rollback
+	//    restores COMPLETED, leaving an unresolved REFUND_ATTEMPT audit row.
+	p1, early, err := svc.PrepareRefund(ctx, order.ID, 40, "standalone ambig", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res1, err := svc.ExecuteRefund(ctx, p1)
+	require.NoError(t, err)
+	require.False(t, res1.Success)
+
+	afterAmbig, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, afterAmbig.Status)
+
+	// 2. Replacement subsite refund request MUST be blocked with 409 REFUND_UNRESOLVED_GATEWAY_ATTEMPT!
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "replacement request", "key-ambig-rep-1")
+	require.Error(t, err)
+	require.Equal(t, "REFUND_UNRESOLVED_GATEWAY_ATTEMPT", infraerrors.Reason(err))
+
+	stillCompleted, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	require.Equal(t, OrderStatusCompleted, stillCompleted.Status)
+	reqCount, err := client.PaymentAuditLog.Query().
+		Where(paymentauditlog.OrderIDEQ(strconv.FormatInt(order.ID, 10)), paymentauditlog.ActionHasPrefix("REFUND_REQUESTED")).
+		Count(ctx)
+	require.NoError(t, err)
+	require.Zero(t, reqCount)
+
+	// 3. Reconcile the unresolved attempt: provider confirms FAILED (providerFailed=true).
+	p2, early, err := svc.PrepareRefund(ctx, order.ID, 40, "retry ambig", false, true)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	res2, err := svc.ExecuteRefund(ctx, p2)
+	require.NoError(t, err)
+	require.False(t, res2.Success)
+	require.Len(t, prov.requests, 2)
+	require.Equal(t, prov.requests[0].IdempotencyKey, prov.requests[1].IdempotencyKey)
+
+	// 4. Clean rollback with confirmed provider failure MUST allow a new subsite refund request!
+	outOK, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 40, "fresh request after confirmed failure", "key-ambig-rep-2")
+	require.NoError(t, err)
+	require.False(t, outOK.IdempotentReplay)
+	require.Equal(t, OrderStatusRefundRequested, outOK.Order.Status)
+	require.Greater(t, outOK.RequestAuditID, int64(0))
+
+	// 5. Unconsumed REFUND_ROLLBACK_FAILED marker on a COMPLETED order also blocks new requests.
+	order2, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(80).
+		SetPayAmount(80).
+		SetFeeRate(0).
+		SetRechargeCode("SUB-REQ-RB-1").
+		SetOutTradeNo("sub2_sub_req_rb_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_sub_req_rb_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+	_, err = client.PaymentAuditLog.Create().
+		SetOrderID(strconv.FormatInt(order2.ID, 10)).
+		SetAction("REFUND_ROLLBACK_FAILED_1").
+		SetDetail(`{"attemptID":"rf-rb-1","refundAmount":20,"gatewayAmount":20,"balanceDeducted":20}`).
+		SetOperator("admin").
+		Save(ctx)
+	require.NoError(t, err)
+
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order2.ID, 20, "blocked by rollback marker", "key-rb-1")
+	require.Error(t, err)
+	require.Equal(t, "REFUND_UNRESOLVED_GATEWAY_ATTEMPT", infraerrors.Reason(err))
+}
+
+func TestPaymentRefund_ExpectedRequestAuditIDBinding(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	_, err := client.ExecContext(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_audit_logs_order_action_uniq ON payment_audit_logs(order_id, action)")
+	require.NoError(t, err)
+
+	user, err := client.User.Create().
+		SetEmail("exp-audit-bind@example.com").
+		SetPasswordHash("hash").
+		SetUsername("exp-audit-bind").
+		SetSubsiteID(7).
+		SetBalance(200).
+		Save(ctx)
+	require.NoError(t, err)
+
+	inst, err := client.PaymentProviderInstance.Create().
+		SetProviderKey(payment.TypeStripe).
+		SetName("stripe-exp-audit").
+		SetConfig("{}").
+		SetSupportedTypes("stripe").
+		SetEnabled(true).
+		SetRefundEnabled(true).
+		Save(ctx)
+	require.NoError(t, err)
+
+	order, err := client.PaymentOrder.Create().
+		SetUserID(user.ID).
+		SetUserEmail(user.Email).
+		SetUserName(user.Username).
+		SetSubsiteID(7).
+		SetAmount(100).
+		SetPayAmount(100).
+		SetFeeRate(0).
+		SetRechargeCode("EXP-AUDIT-1").
+		SetOutTradeNo("sub2_exp_audit_1").
+		SetPaymentType(payment.TypeStripe).
+		SetPaymentTradeNo("pi_exp_audit_1").
+		SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusCompleted).
+		SetExpiresAt(time.Now().Add(time.Hour)).
+		SetPaidAt(time.Now()).
+		SetClientIP("127.0.0.1").
+		SetSrcHost("sub7.example.com").
+		SetProviderInstanceID(strconv.FormatInt(inst.ID, 10)).
+		Save(ctx)
+	require.NoError(t, err)
+
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_exp_B"},
+			{Status: payment.ProviderStatusSuccess, RefundID: "re_exp_standalone"},
+		},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	// 1. Submit request A ($30) and verify OrderRefundMeta exposes active_refund_request_audit_id == auditA.
+	outA, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "same reason", "key-exp-A")
+	require.NoError(t, err)
+	require.Greater(t, outA.RequestAuditID, int64(0))
+	auditA := outA.RequestAuditID
+
+	metaMapA, err := svc.GetOrdersRefundMeta(ctx, []*dbent.PaymentOrder{outA.Order})
+	require.NoError(t, err)
+	require.Equal(t, auditA, metaMapA[order.ID].ActiveRequestAuditID)
+
+	// 2. Reject request A using its exact audit ID, then submit replacement request B with identical amount & reason.
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "reject A cleanly", 1, auditA)
+	require.NoError(t, err)
+
+	afterRejA, err := client.PaymentOrder.Get(ctx, order.ID)
+	require.NoError(t, err)
+	metaMapAfterRej, err := svc.GetOrdersRefundMeta(ctx, []*dbent.PaymentOrder{afterRejA})
+	require.NoError(t, err)
+	require.Zero(t, metaMapAfterRej[order.ID].ActiveRequestAuditID, "non-pending order must not expose active_refund_request_audit_id")
+
+	// Stale expected_request_audit_id when order is COMPLETED (no longer REFUND_REQUESTED) -> 409 REFUND_REQUEST_CHANGED.
+	_, _, err = svc.PrepareRefund(ctx, order.ID, 30, "stale approve on completed", false, true, auditA)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_REQUEST_CHANGED", infraerrors.Reason(err))
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "stale reject on completed", 1, auditA)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_REQUEST_CHANGED", infraerrors.Reason(err))
+
+	outB, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 30, "same reason", "key-exp-B")
+	require.NoError(t, err)
+	auditB := outB.RequestAuditID
+	require.Greater(t, auditB, auditA)
+
+	// 3. Stale approval & rejection dialogs targeting replaced request A MUST fail with 409 REFUND_REQUEST_CHANGED!
+	_, _, err = svc.PrepareRefund(ctx, order.ID, 30, "stale approve A", false, true, auditA)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_REQUEST_CHANGED", infraerrors.Reason(err))
+
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "stale reject A", 1, auditA)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_REQUEST_CHANGED", infraerrors.Reason(err))
+
+	// Negative expected audit ID is rejected with 400 INVALID_REQUEST.
+	_, _, err = svc.PrepareRefund(ctx, order.ID, 30, "negative audit", false, true, -1)
+	require.Error(t, err)
+	require.Equal(t, "INVALID_REQUEST", infraerrors.Reason(err))
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "negative audit", 1, -1)
+	require.Error(t, err)
+	require.Equal(t, "INVALID_REQUEST", infraerrors.Reason(err))
+
+	// 4. Targeting active request B succeeds end-to-end!
+	planB, early, err := svc.PrepareRefund(ctx, order.ID, 30, "approve active B", false, true, auditB)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.Equal(t, auditB, planB.ActiveRequestAuditID)
+	require.Equal(t, auditB, planB.ExpectedRequestAuditID)
+	require.True(t, planB.RequireRequestAuditMatch)
+
+	execB, err := svc.ExecuteRefund(ctx, planB)
+	require.NoError(t, err)
+	require.True(t, execB.Success)
+
+	// 5. Standalone admin refund on PARTIALLY_REFUNDED with expected_request_audit_id == 0 still works!
+	planStandalone, early, err := svc.PrepareRefund(ctx, order.ID, 20, "standalone partial", false, true, 0)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	execStandalone, err := svc.ExecuteRefund(ctx, planStandalone)
+	require.NoError(t, err)
+	require.True(t, execStandalone.Success)
+
+	// 6. Mid-flight replacement between PrepareRefund(..., auditC) and ExecuteRefund returns 409 REFUND_REQUEST_CHANGED.
+	outC, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 20, "req C", "key-exp-C")
+	require.NoError(t, err)
+	planC, early, err := svc.PrepareRefund(ctx, order.ID, 20, "approve C", false, false, outC.RequestAuditID)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	_, err = svc.RejectRefundRequest(ctx, order.ID, "reject C before exec", 1, outC.RequestAuditID)
+	require.NoError(t, err)
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, order.ID, 20, "req C", "key-exp-D")
+	require.NoError(t, err)
+
+	_, err = svc.ExecuteRefund(ctx, planC)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_REQUEST_CHANGED", infraerrors.Reason(err))
+}

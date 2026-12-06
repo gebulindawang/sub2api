@@ -480,32 +480,32 @@ export default {
         claudeNote:
           '二选一：终端环境变量仅当前会话；~/.claude/settings.json 可持久化。请勿把含 API Key 的文件提交到仓库。',
         codexNote:
-          '导出 SUB2API_API_KEY，将 config.toml 保存到 ~/.codex（可用 mkdir -p ~/.codex）。优先 env_key，勿提交密钥。',
+          '导出 {envKey}，将 config.toml 保存到 ~/.codex（可用 mkdir -p ~/.codex）。优先 env_key，勿提交密钥。',
         codexNoteWindows:
-          '设置 $env:SUB2API_API_KEY，将 config.toml 保存到 %USERPROFILE%\\.codex。优先 env_key，勿提交密钥。'
+          '设置 $env:{envKey}，将 config.toml 保存到 %USERPROFILE%\\.codex。优先 env_key，勿提交密钥。'
       },
       deepseek: {
         description: '通过当前 DeepSeek 分组配置 Claude Code、Codex 或 OpenCode。',
         codexDescription: '使用 API Key 配置 Codex，并通过当前 DeepSeek 分组发送请求。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        codexNote: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       minimax: {
         description: '通过当前 MiniMax 分组配置 Claude Code、Codex 或 OpenCode。',
         codexDescription: '使用 API Key 配置 Codex，并通过当前 MiniMax 分组发送请求。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        codexNote: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       composite: {
         description: '通过当前 Composite 路由分组配置受支持的客户端。',
         codexDescription: '使用 API Key 和当前 Composite 分组的完整模型目录配置 Codex。',
         codexConfigTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        codexNote: '启动 Codex 前先导出 SUB2API_API_KEY；分组会根据目录中选中的模型路由请求。'
+        codexNote: '启动 Codex 前先导出 {envKey}；分组会根据目录中选中的模型路由请求。'
       },
       routedCodex: {
         description: '使用当前路由分组的完整模型目录配置 Codex。',
         configTomlHint: '保存 config.toml 后重启 Codex，客户端会加载远程目录。使用本地文件模式时，还需下载目录并保存到配置中的路径。',
-        note: '启动 Codex 前先导出 SUB2API_API_KEY。下载的目录只包含模型元数据，不包含 API Key。'
+        note: '启动 Codex 前先导出 {envKey}。下载的目录只包含模型元数据，不包含 API Key。'
       },
       codexModelCatalog: {
         mode: '目录来源',
@@ -672,10 +672,6 @@ export default {
     description: '查看和分析您的 API 使用历史',
     costDetails: '费用明细',
     costDetailsStandard: '费用明细（标准价）',
-    requestFailed: '关联错误',
-    failedMetered: '关联错误（已计量）',
-    failedMeteredHint: '该账单关联到同一请求标识、相近结束时间的流错误；已观测到的真实用量仍按现有规则计费，错误码不代表流已开始后的 HTTP 响应状态。',
-    failureCode: '错误码',
     toolBilling: '工具计费',
     fixedPerCall: '固定按次',
     tokenDetails: 'Token 明细',
@@ -760,7 +756,7 @@ export default {
     latencyFirstToken: '首字',
     latencyDuration: '总耗时',
     outputRate: '输出速率',
-    outputRateHint: '平均每秒输出 Token 数',
+    outputRateHint: '首字后每秒输出 Token 数（输出 Token / (总耗时 - 首字)）',
     time: '时间',
     ws: 'WS',
     stream: '流式',
@@ -851,10 +847,13 @@ export default {
       keyName: 'Key 名称', keyDeleted: '已删除', allKeys: '全部 Key',
       modelPlaceholder: '搜索模型', allCategories: '全部分类', allStatuses: '全部状态码',
       empty: '暂无错误请求', failedToLoad: '加载错误请求失败',
+      status499Badge: '499 · 用户主动断开或用户网络问题',
+      status499Label: '用户主动断开或用户网络问题',
       categories: {
         auth: '认证失败', rate_limit: '限流', quota: '余额/订阅',
         invalid_request: '参数错误', service_unavailable: '服务暂时不可用',
         upstream: '上游错误', internal: '平台错误', other: '其他', cyber: '安全策略',
+        client_disconnected: '用户主动断开',
       },
       detail: {
         title: '错误请求详情',
@@ -1108,6 +1107,12 @@ export default {
       perImage: '按图片计费',
       perVideo: '按秒计费',
       perTool: '工具计费',
+      billingLabel: '账单标识',
+      toolSearch: '网页搜索',
+      toolFetch: '网页抓取',
+      toolOcr: '文档识别 OCR',
+      toolTts: '语音合成 TTS',
+      toolAsr: '语音识别 ASR',
       contextLabel: '上下文',
       contextHint: '模型单次请求可容纳的上下文长度（tokens）',
       maxOutputLabel: '输出',
@@ -1264,6 +1269,8 @@ export default {
     balanceAddedAdmin: '余额充值（管理员）',
     balanceDeductedAdmin: '余额扣除（管理员）',
     balanceRevokedCrypto: '余额扣回（链上充值回滚）',
+    invoiceFeeDeducted: '发票服务费扣除',
+    invoiceFeeRefunded: '发票服务费退回',
     // 负余额是「临时入账被链上回滚 + 已消费」的结果，必须说清楚，避免用户以为系统乱扣。
     negativeBalanceTitle: '当前余额为负',
     negativeBalanceNotice: '此前有一笔链上充值被临时入账，随后因交易未被最终确认而自动回滚；你已经使用的部分会记成负余额，下次充值到账时会优先抵扣。',
@@ -1504,12 +1511,12 @@ export default {
       scopeBadgeReadWrite: '含 API Key 管理',
       scopeLabel: '当前权限范围',
       scopeReadOnlyDesc: '仅允许只读查询（账户余额、分组倍率、用量统计与 API Key 列表）；如需通过脚本创建、编辑、轮换或删除 API Key，可点击右侧验证后开启。',
-      scopeReadWriteDesc: '已允许调用本人 /api/v1/keys 写接口（创建、编辑、轮换、拉黑机房 IP、删除）；密码、2FA、封存密文、提现、支付、工单、团队管理与网站管理始终禁止。',
+      scopeReadWriteDesc: '已允许调用本人 /api/v1/keys 写接口（创建、编辑、轮换、拉黑机房 IP、删除）；密码、2FA、封存密文、提现、支付、工单、团队与站点管理始终禁止。',
       enableWriteAction: '开启 API Key 管理',
       disableWriteAction: '收回为仅只读',
       writeOptionLabel: '允许管理推理 API Key（/api/v1/keys 写权限）',
       writeOptionHint: '默认不勾选（仅只读）。勾选后允许使用此密钥自动创建、修改、轮换与删除你的推理 API Key。',
-      writeRiskNotice: '开启写权限后，若该密钥泄露，攻击者可创建新的推理 API Key 并消耗你的账户余额。请仅在受信任服务器或上游渠道管理场景开启；密码、2FA、封存密文、提现、支付、工单、团队管理与网站管理始终禁止。',
+      writeRiskNotice: '开启写权限后，若该密钥泄露，攻击者可创建新的推理 API Key 并消耗你的账户余额。请仅在受信任服务器或上游渠道管理场景开启；密码、2FA、封存密文、提现、支付、工单、团队与站点管理始终禁止。',
       loadFailed: '读取个人接口密钥状态失败，请刷新重试。',
       emptyTitle: '尚未创建个人接口密钥',
       emptyHint: '创建后可在远程服务器中直接通过 Authorization: Bearer 或 X-API-Key 调用用户端接口，无需同步浏览器会话或刷新 RT。',

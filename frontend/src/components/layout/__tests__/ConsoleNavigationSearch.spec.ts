@@ -17,7 +17,7 @@ const ModalStub = {
 
 let wrapper: VueWrapper | undefined
 
-async function render(role: 'user' | 'admin', simpleMode = false, userId = role === 'admin' ? 1 : 900001) {
+async function render(role: 'user' | 'admin' | 'observer', simpleMode = false, userId = role === 'admin' ? 1 : 900001) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const auth = useAuthStore()
@@ -67,8 +67,8 @@ afterEach(() => {
 })
 
 describe('console navigation search', () => {
-  it('limits secondary administrators to anonymous usage and personal navigation', async () => {
-    const { wrapper, push } = await render('admin', false, 2)
+  it('limits observers to anonymous usage and personal navigation', async () => {
+    const { wrapper, push } = await render('observer', false, 2)
     expect(wrapper.text()).toContain('admin.usage.title')
     expect(wrapper.text()).not.toContain('admin.users.title')
     expect(wrapper.text()).not.toContain('admin.accounts.title')
@@ -77,6 +77,13 @@ describe('console navigation search', () => {
     await vi.waitFor(() => expect(wrapper.findAll('.console-search-result')).toHaveLength(0))
     await wrapper.get('input').trigger('keydown.enter')
     expect(push).not.toHaveBeenCalled()
+  })
+
+  it('shows delegated management destinations and excludes primary-only settings', async () => {
+    const { wrapper } = await render('admin', false, 2)
+    expect(wrapper.text()).toContain('admin.users.title')
+    expect(wrapper.text()).toContain('tickets.adminTitle')
+    expect(wrapper.text()).not.toContain('admin.settings.title')
   })
 
   it('matches the sidebar by hiding users and retaining groups in simple admin mode', async () => {
@@ -212,5 +219,25 @@ describe('console navigation search', () => {
     expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
     expect(wrapper.text()).not.toContain('nav.subsiteAdmin')
     expect(wrapper.text()).not.toContain('nav.openSubsite')
+  })
+
+  it('hides /connect/cc-switch when hide_ccs_import_button is true while keeping /connect/magpie', async () => {
+    const { wrapper } = await render('user')
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      hide_ccs_import_button: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+
+    await search('/connect/')
+    expect(wrapper.text()).not.toContain('nav.connectCcSwitch')
+    expect(wrapper.text()).toContain('nav.connectMagpie')
+  })
+
+  it('hides /billing in simple mode and hides personal navigation for simple-mode admin observers', async () => {
+    const { wrapper } = await render('admin', true, 2)
+    expect(wrapper.text()).toContain('admin.usage.title')
+    expect(wrapper.text()).not.toContain('nav.billing')
+    expect(wrapper.text()).not.toContain('nav.apiKeys')
   })
 })

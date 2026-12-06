@@ -1,0 +1,279 @@
+package service
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// 国产供应商（kimi/zhipu/deepseek）的响应式冷却辅助。
+//
+// 与 openai/anthropic 不同：
+//   - 余额不足是「可恢复」状态（充值/检测恢复后自动重新调度），不能走 handleAuthError
+//     永久置 status=error。这里改为 SetTempUnschedulable，由 CN 余额检测周期任务
+//     （cn_provider_balance_check_service.go）在余额恢复后 ClearTempUnschedulable。
+//   - Coding Plan 滚动窗口耗尽（429）的冷却终点应是真实的窗口重置时间（已由
+//     CNProviderQuotaService 落入 account.Extra 快照），而非默认的秒级兜底。
+
+// cnBalanceExtraSuffixLow 标记账号响应过「余额不足」，供余额检测任务区分
+// 「确属余额不足」与「尚未探测」。
+const cnBalanceExtraSuffixLow = "balance_low"
+
+// cnBalanceLowReasonPrefix 是余额不足临时停调 reason 的稳定前缀。
+// 周期余额检测任务据此识别「是我们停调的」并在余额恢复后安全清除——不会误清
+// 其他子系统（阈值/限流/401）写入的临时停调。
+const cnBalanceLowReasonPrefix = "cn_balance_low"
+
+const kimiConcurrentRequestLimitMessage = "You've reached your concurrent request limit. Please wait for your ongoing requests to finish and try again."
+
+const cnConcurrencyLimitReasonPrefix = "cn_concurrency_limit"
+
+func isCNProviderConcurrencyLimit403(account *Account, upstreamMsg string) bool {
+	return account != nil && account.Platform == PlatformKimi &&
+		strings.TrimSpace(upstreamMsg) == kimiConcurrentRequestLimitMessage
+}
+
+func (s *RateLimitService) handleCNProviderConcurrencyLimit403(
+	ctx context.Context,
+	account *Account,
+) {
+	until := time.Now().Add(time.Duration(openAI403CooldownMinutesDefault) * time.Minute)
+	reason := cnConcurrencyLimitReasonPrefix + ": " + kimiConcurrentRequestLimitMessage
+	s.notifyAccountSchedulingBlocked(account, until, cnConcurrencyLimitReasonPrefix)
+	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, reason); err != nil {
+		slog.Warn("cn_concurrency_limit_set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	slog.Info("cn_provider_concurrency_limited",
+		"account_id", account.ID,
+		"platform", account.Platform,
+		"until", until.UTC(),
+	)
+}
+
+// cnBalanceLowReason 构造余额不足临时停调的 reason（带稳定前缀）。
+func cnBalanceLowReason(upstreamMsg string) string {
+	if upstreamMsg = strings.TrimSpace(upstreamMsg); upstreamMsg != "" {
+		return cnBalanceLowReasonPrefix + ": " + upstreamMsg
+	}
+	return cnBalanceLowReasonPrefix + ": 余额不足，账号临时停调"
+}
+
+// cnProviderResponseIndicatesInsufficientBalance 通过响应体文案识别余额不足
+// （智谱 payg 无独立余额端点，仅能靠响应文案识别）。
+func cnProviderResponseIndicatesInsufficientBalance(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	s := strings.ToLower(string(body))
+	return strings.Contains(s, "余额不足") ||
+		strings.Contains(s, "insufficient balance") ||
+		strings.Contains(s, "insufficient_credit") ||
+		strings.Contains(s, "balance is not enough") ||
+		strings.Contains(s, "no enough balance")
+}
+
+// cnFrequencyLimitQuotaGuardPercent 是「频率型 429」降级前必须通过的额度护栏：
+// 快照里任一窗口用量达到该百分比，就不再按频控处理，仍冷却到窗口重置点。
+// 快照最多滞后一个额度探测周期（默认 10 分钟），因此真实耗尽在极端情况下可能
+// 被短暂降级成秒级冷却；5 秒后重试仍会拿到 429，下一轮探测刷新快照后自动纠正。
+const cnFrequencyLimitQuotaGuardPercent = 90
+
+// cnFrequencyLimitMarkers 是「请求频率/速率限制」类 429 的文案特征（小写比较）。
+// 智谱实测文案：「您的账户已达到速率限制，请您控制请求频率」（错误码 1302）。
+// 智谱平台过载（错误码 1305）的实测文案「该模型当前访问量过大，请您稍后再试」
+// 与账号额度无关，同样按秒级冷却处理。
+var cnFrequencyLimitMarkers = []string{
+	"速率限制",
+	"请求频率",
+	"访问频率",
+	"请求过于频繁",
+	"请求太频繁",
+	"too many requests",
+	"rate limit exceeded",
+	"rate_limit_exceeded",
+	"ratelimit exceeded",
+	"访问量过大",
+}
+
+// cnQuotaExhaustionMarkers 是额度耗尽类文案；命中任一即认为 429 与额度有关，
+// 绝不降级为短冷却（宁可多停调，也不要把真耗尽当成限频反复重试）。
+var cnQuotaExhaustionMarkers = []string{
+	"额度",
+	"已用尽",
+	"用完",
+	"quota",
+	"usage limit",
+	"insufficient",
+	"balance",
+}
+
+// cnProviderResponseIndicatesFrequencyLimit 通过响应体文案识别「请求频率/速率
+// 限制/瞬态过载」类 429 —— 它与滚动窗口的额度消耗无关，重试即可能成功，不该按
+// 额度耗尽冷却到窗口结束。命中频控/过载文案且不含任何额度类文案才算频控。
+func cnProviderResponseIndicatesFrequencyLimit(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	s := strings.ToLower(string(body))
+	matched := false
+	for _, marker := range cnFrequencyLimitMarkers {
+		if strings.Contains(s, marker) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	for _, marker := range cnQuotaExhaustionMarkers {
+		if strings.Contains(s, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+// cnProviderQuotaSnapshotNearExhausted 判断 Coding Plan 账号的滚动窗口用量快照
+// 是否已接近耗尽（任一窗口 >= percent）。快照完全缺失（额度探测还没跑过或
+// 解析失败）时返回 true：此时无法证明 429 与额度无关，保守沿用窗口冷却。
+func cnProviderQuotaSnapshotNearExhausted(account *Account, percent float64) bool {
+	if account == nil || len(account.Extra) == 0 {
+		return true
+	}
+	provider := account.Platform
+	seen := false
+	for _, suffix := range []string{cnExtraSuffix5hUsed, cnExtraSuffixWeeklyUsed} {
+		raw, ok := account.Extra[cnExtraKey(provider, suffix)]
+		if !ok {
+			continue
+		}
+		seen = true
+		if schedulingPercentValue(raw) >= percent {
+			return true
+		}
+	}
+	return !seen
+}
+
+// handleCNProviderInsufficientBalance 把余额不足标记为可恢复的临时停调：
+// 写入 balance_low 快照 + SetTempUnschedulable 一个余额检测周期，
+// 由周期任务在余额恢复后清除。返回前已通知调度阻塞。
+func (s *RateLimitService) handleCNProviderInsufficientBalance(
+	ctx context.Context,
+	account *Account,
+	upstreamMsg string,
+) {
+	msg := cnBalanceLowReason(upstreamMsg)
+
+	if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{
+		cnExtraKey(account.Platform, cnBalanceExtraSuffixLow): true,
+	}); err != nil {
+		slog.Warn("cn_balance_low_mark_failed", "account_id", account.ID, "error", err)
+	}
+
+	until := time.Now().Add(s.cnBalanceCooldownDuration())
+	s.notifyAccountSchedulingBlocked(account, until, "cn_insufficient_balance")
+	if err := s.accountRepo.SetTempUnschedulable(ctx, account.ID, until, msg); err != nil {
+		slog.Warn("cn_balance_set_temp_unschedulable_failed", "account_id", account.ID, "error", err)
+		return
+	}
+	slog.Info("cn_provider_insufficient_balance",
+		"account_id", account.ID,
+		"platform", account.Platform,
+		"until", until.UTC(),
+	)
+}
+
+// cnBalanceCooldownDuration 返回余额不足临时停调的持续时长（= 2× 余额检测周期，
+// 默认 20 分钟）。周期任务会在余额恢复后提前清除，故此处只需保证冷却覆盖到下一次
+// 周期检测即可。
+func (s *RateLimitService) cnBalanceCooldownDuration() time.Duration {
+	minutes := 10
+	if s != nil && s.cfg != nil {
+		if cfgMin := s.cfg.Gateway.CNProviders.BalanceCheckIntervalMinutes; cfgMin > 0 {
+			minutes = cfgMin
+		}
+	}
+	cooldown := time.Duration(minutes) * time.Minute * 2
+	if cooldown < time.Minute {
+		cooldown = 10 * time.Minute
+	}
+	return cooldown
+}
+
+// cnProviderQuotaSnapshotReset 读取 Coding Plan 账号快照中最早一个仍在未来的窗口
+// 重置时间（5h / weekly）。429 多数由 5h 滚动窗口触发，取较早的重置点可避免
+// 把账号冷却到 weekly 重置（可达数天）的过度停调；如果确是 weekly 窗口耗尽，
+// 周期额度探测刷新快照后阈值评估会再次停调到正确的时间点。
+// 无快照或均已过期返回 nil。
+func cnProviderQuotaSnapshotReset(account *Account, now time.Time) *time.Time {
+	if account == nil || !account.IsCNProvider() || !account.IsCodingPlan() || len(account.Extra) == 0 {
+		return nil
+	}
+	provider := account.Platform
+	var earliest *time.Time
+	for _, suffix := range []string{cnExtraSuffix5hReset, cnExtraSuffixWeeklyReset} {
+		t := parseSchedulingResetAt(account.Extra[cnExtraKey(provider, suffix)])
+		if t == nil || !t.After(now) {
+			continue
+		}
+		if earliest == nil || t.Before(*earliest) {
+			earliest = t
+		}
+	}
+	return earliest
+}
+
+// applyCNProviderReactive429 处理国产供应商的 429 响应。
+// 返回 true 表示已处理（调用方应 return），false 表示未命中、继续走默认 429 逻辑。
+func (s *RateLimitService) applyCNProviderReactive429(
+	ctx context.Context,
+	account *Account,
+	headers http.Header,
+	responseBody []byte,
+) bool {
+	if !account.IsCNProvider() {
+		return false
+	}
+	// 1) 余额不足文案：可恢复临时停调（含智谱 payg 这类无余额端点的场景）。
+	if cnProviderResponseIndicatesInsufficientBalance(responseBody) {
+		s.handleCNProviderInsufficientBalance(ctx, account, extractUpstreamErrorMessage(responseBody))
+		return true
+	}
+	// 2) 频率型/平台过载 429（智谱 1302 速率限制、1305 访问量过大等）：与滚动窗口
+	// 额度无关，交给默认 429 兜底使用秒级冷却（管理端可配，默认 5s）。否则一次并发
+	// 突发或平台瞬态过载会把账号冷却到 5h 窗口结束（实测 1.5~4.8 小时），把「限频/过载」
+	// 误伤成「额度耗尽」。
+	// 护栏：快照显示窗口用量已接近耗尽（或缺失快照）时不降级，仍按窗口冷却。
+	if account.IsCodingPlan() &&
+		cnProviderResponseIndicatesFrequencyLimit(responseBody) &&
+		!cnProviderQuotaSnapshotNearExhausted(account, cnFrequencyLimitQuotaGuardPercent) {
+		slog.Info("cn_coding_plan_frequency_429",
+			"account_id", account.ID,
+			"platform", account.Platform,
+			"handling", "short_429_cooldown",
+		)
+		return false
+	}
+	// 3) Coding Plan 窗口耗尽：冷却到快照中最早的窗口重置点（见
+	// cnProviderQuotaSnapshotReset：429 多由 5h 窗口触发，取较早点避免过度停调）。
+	if account.IsCodingPlan() {
+		if until := cnProviderQuotaSnapshotReset(account, time.Now()); until != nil {
+			s.notifyAccountSchedulingBlocked(account, *until, "429")
+			if err := s.accountRepo.SetRateLimited(ctx, account.ID, *until); err != nil {
+				slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
+				return true
+			}
+			slog.Info("cn_coding_plan_rate_limited",
+				"account_id", account.ID,
+				"platform", account.Platform,
+				"reset_at", *until,
+			)
+			return true
+		}
+	}
+	return false
+}

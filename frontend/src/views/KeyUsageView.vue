@@ -441,13 +441,6 @@
             :to="docUrl"
             class="inline-flex min-h-11 items-center rounded-md px-1 text-sm text-muted transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0"
           >{{ t('home.docs') }}</router-link>
-          <a
-            v-if="!isSubsite"
-            :href="githubUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="inline-flex min-h-11 items-center rounded-md px-1 text-sm text-muted transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:min-h-0"
-          >GitHub</a>
         </div>
       </div>
     </footer>
@@ -466,14 +459,13 @@ import { formatDateLocalInput } from '@/utils/format'
 import { sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
 import { INTERNAL_DOCS_URL, isExternalDocsUrl, resolveDocsUrl } from '@/utils/docsUrl'
 import { resolveSiteDisplayName } from '@/utils/siteBrand'
-import { PROJECT_GITHUB_URL } from '@/constants/project'
 
 const { t, locale } = useI18n()
 const appStore = useAppStore()
 
 // ==================== Site Settings (same as HomeView) ====================
 
-const isSubsite = computed(() => appStore.subsiteId > 0)
+const isSubsite = computed(() => appStore.isSubsite)
 const siteName = computed(() =>
   resolveSiteDisplayName(appStore.cachedPublicSettings?.site_name || appStore.siteName, {
     isSubsite: isSubsite.value,
@@ -489,7 +481,6 @@ const docUrl = computed(() =>
 const docUrlExternal = computed(() => isExternalDocsUrl(docUrl.value))
 const subsiteFooterText = computed(() => (appStore.subsiteFooterText || '').trim())
 const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContactUrl))
-const githubUrl = PROJECT_GITHUB_URL
 
 // ==================== Theme (same as HomeView) ====================
 

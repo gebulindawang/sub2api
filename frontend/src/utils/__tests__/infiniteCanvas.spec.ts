@@ -68,11 +68,28 @@ describe('buildInfiniteCanvasImportUrl', () => {
     const url = new URL(href)
     expect(url.origin).toBe('https://kedaya.ai')
     expect(url.pathname).toBe('/canvas/')
-    expect(url.searchParams.get('bootstrap')).toBe('external-v1')
-    expect(url.searchParams.get('apiKey')).toBe('sk-test')
-    expect(url.searchParams.get('baseUrl')).toBe('https://kedaya.ai')
+    expect(url.searchParams.get('bootstrap')).toBe('fragment-v1')
+    expect(url.searchParams.has('apiKey')).toBe(false)
+    expect(url.searchParams.has('baseUrl')).toBe(false)
+    const fragment = new URLSearchParams(url.hash.slice(1))
+    expect(fragment.get('apiKey')).toBe('sk-test')
+    expect(fragment.get('baseUrl')).toBe('https://kedaya.ai')
     expect(url.searchParams.get('theme')).toBe('dark')
     expect(url.searchParams.get('lang')).toBe('zh-CN')
+  })
+
+  it.each([
+    { canvasBaseUrl: 'https://different.example/canvas/' },
+    { openaiBaseUrl: 'https://different.example' },
+    { canvasBaseUrl: '/login' },
+  ])('rejects a canvas or API target outside the expected route and origin', (invalid) => {
+    expect(() => buildInfiniteCanvasImportUrl({
+      canvasBaseUrl: '/canvas/',
+      openaiBaseUrl: 'https://kedaya.ai',
+      apiKey: 'sk-test',
+      pageOrigin: 'https://kedaya.ai',
+      ...invalid,
+    })).toThrow('same-origin')
   })
 })
 

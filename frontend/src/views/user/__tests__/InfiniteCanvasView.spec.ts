@@ -101,8 +101,10 @@ describe('InfiniteCanvasView', () => {
     const src = wrapper.get('iframe').attributes('src') || ''
     const url = new URL(src)
     expect(url.pathname).toBe('/canvas/')
-    expect(url.searchParams.get('apiKey')).toBe('sk-canvas')
-    expect(url.searchParams.get('baseUrl')).toBe(window.location.origin)
+    expect(url.searchParams.has('apiKey')).toBe(false)
+    const fragment = new URLSearchParams(url.hash.slice(1))
+    expect(fragment.get('apiKey')).toBe('sk-canvas')
+    expect(fragment.get('baseUrl')).toBe(window.location.origin)
     expect(url.searchParams.get('lang')).toBe('zh-CN')
     expect(wrapper.find('a[target="_blank"]').exists()).toBe(false)
     expect(showSuccess).not.toHaveBeenCalled()
@@ -134,7 +136,7 @@ describe('InfiniteCanvasView', () => {
       await wrapper.get('[data-testid="canvas-confirm-submit"]').trigger('click')
       await flushPromises()
       expect(ensureInfiniteCanvasApiKey).toHaveBeenLastCalledWith(undefined, { createIfMissing: true, allowRotate: false })
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-new-canvas')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-new-canvas')
       expect(showSuccess).toHaveBeenCalledTimes(1)
     })
 
@@ -200,7 +202,7 @@ describe('InfiniteCanvasView', () => {
 
       expect(ensureInfiniteCanvasApiKey).toHaveBeenCalledTimes(2)
       expect(ensureInfiniteCanvasApiKey).toHaveBeenLastCalledWith(undefined, { createIfMissing: false, allowRotate: true })
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-rotated')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-rotated')
       expect(showSuccess).toHaveBeenCalledWith('infiniteCanvas.keyRotated')
     })
 
@@ -331,7 +333,7 @@ describe('InfiniteCanvasView', () => {
         undefined,
         expectedOptions({ createIfMissing: true, allowRotate: false }),
       )
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-new-canvas')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-new-canvas')
     })
 
     it('rotates the canvas key', async () => {
@@ -351,7 +353,7 @@ describe('InfiniteCanvasView', () => {
         undefined,
         expectedOptions({ createIfMissing: false, allowRotate: true }),
       )
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-rotated')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-rotated')
       expect(showSuccess).toHaveBeenCalledWith('infiniteCanvas.keyRotated')
     })
 

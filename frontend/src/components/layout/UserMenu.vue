@@ -83,7 +83,6 @@ import { useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
 import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
 import { THEME_MODE_OPTIONS, useSiteColorMode, type ThemeMode } from '@/composables/useSiteTheme'
 import { availableLocales, setLocale } from '@/i18n'
-import { PROJECT_GITHUB_URL } from '@/constants/project'
 import { sanitizeHttpsUrl } from '@/utils/url'
 
 // One menu for the signed-in user: the sidebar footer on desktop, the navbar on phones.
@@ -115,14 +114,14 @@ const avatar = computed(() => ({
 }))
 const availableBalance = computed(() => Number(user.value?.balance || 0))
 const frozenBalance = computed(() => Number(user.value?.frozen_balance || 0))
-const isSubsite = computed(() => appStore.subsiteId > 0)
+const isSubsite = computed(() => appStore.isSubsite)
 const contactInfo = computed(() => (appStore.contactInfo || '').trim())
 const contactUrl = computed(() =>
   sanitizeHttpsUrl(appStore.subsiteContactUrl) || sanitizeHttpsUrl(contactInfo.value)
 )
 const contactDisplayLabel = computed(() => contactInfo.value || contactUrl.value)
 // The onboarding tour exists for admins in standard mode only.
-const showOnboardingButton = computed(() => !authStore.isSimpleMode && user.value?.role === 'admin')
+const showOnboardingButton = computed(() => !authStore.isSimpleMode && user.value?.role === 'admin' && !authStore.isDelegatedAdmin)
 
 const MODE_ICONS: Record<ThemeMode, string> = {
   system: 'i-lucide-monitor',
@@ -180,9 +179,6 @@ const items = computed<DropdownMenuItem[][]>(() => {
   ]
 
   const extras: DropdownMenuItem[] = []
-  if (authStore.isAdmin && !isSubsite.value) {
-    extras.push({ label: t('nav.github'), icon: 'i-lucide-github', to: PROJECT_GITHUB_URL, target: '_blank' })
-  }
   if (contactUrl.value || contactInfo.value) extras.push({ type: 'label', slot: 'contact' })
   if (showOnboardingButton.value) {
     extras.push({ label: t('onboarding.restartTour'), icon: 'i-lucide-circle-help', onSelect: () => onboardingStore.replay() })

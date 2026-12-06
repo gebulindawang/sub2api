@@ -819,6 +819,7 @@ export default {
       totalRecharged: 'Total Recharged',
       roles: {
         admin: 'Admin',
+        observer: 'Read-only observer',
         user: 'User'
       },
       // Settings Dropdowns

@@ -22,15 +22,6 @@
             <p class="text-xs text-muted">{{ t('adminCompliance.version') }}</p>
             <p class="mt-1 wrap-anywhere font-mono tabular-nums text-highlighted">{{ complianceStore.status?.version || 'v2026.06.10' }}</p>
           </div>
-          <ULink
-            :to="documentUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="inline-flex items-center gap-1.5 font-medium text-primary hover:underline"
-          >
-            <UIcon name="i-lucide-external-link" class="size-4" />
-            {{ t('adminCompliance.openDocument') }}
-          </ULink>
           <p class="leading-6 text-muted">{{ t('adminCompliance.documentSource') }}</p>
         </aside>
       </div>
@@ -107,12 +98,6 @@ const visible = computed(() => authStore.isAuthenticated && authStore.isAdmin &&
 const expectedPhrase = computed(() => complianceStore.expectedPhrase)
 const canSubmit = computed(() => typedPhrase.value.trim() === expectedPhrase.value)
 const currentDocument = computed(() => getLocale() === 'zh' ? zhDocument : enDocument)
-const documentUrl = computed(() => {
-  if (getLocale() === 'zh') {
-    return complianceStore.status?.document_url_zh || 'https://github.com/Wei-Shaw/sub2api/blob/main/docs/legal/admin-compliance.zh.md'
-  }
-  return complianceStore.status?.document_url_en || 'https://github.com/Wei-Shaw/sub2api/blob/main/docs/legal/admin-compliance.en.md'
-})
 const inputError = computed(() => {
   if (!attemptedSubmit.value || canSubmit.value) {
     return ''

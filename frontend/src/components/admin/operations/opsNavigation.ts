@@ -1,5 +1,6 @@
 import { computed } from 'vue'
 import { useAuthStore } from '@/stores/auth'
+import { isDelegatedAdminPage } from '@/router/delegatedAdmin'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { FeatureFlags, makeSidebarFlag } from '@/utils/featureFlags'
 
@@ -105,7 +106,10 @@ export function useOperationsNavigation() {
     return operationsAreas.map(area => ({
       ...area,
       items: applyFeatureFlags<OperationsItem>(area.items.map(item => ({ ...item, featureFlag: item.feature ? flags[item.feature] : undefined })))
-        .filter(item => !auth.isSimpleMode || !item.hideInSimpleMode),
+        .filter(item => (!auth.isSimpleMode || !item.hideInSimpleMode) && (!auth.isDelegatedAdmin || isDelegatedAdminPage(item.path)))
+        .map(item => auth.isDelegatedAdmin && item.children
+          ? { ...item, children: item.children.filter(child => isDelegatedAdminPage(child.path)) }
+          : item),
     })).filter(area => area.items.length)
   })
 }

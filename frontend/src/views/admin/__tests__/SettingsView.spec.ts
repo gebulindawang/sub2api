@@ -97,6 +97,13 @@ const {
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
 
+const affiliateAPI = vi.hoisted(() => ({
+  listUsers: vi.fn().mockResolvedValue({ items: [], total: 0 }),
+  lookupUsers: vi.fn(),
+  updateUserSettings: vi.fn(),
+}));
+vi.mock("@/api/admin/affiliates", () => ({ default: affiliateAPI, affiliatesAPI: affiliateAPI }));
+
 vi.mock("@/api", () => ({
   totpAPI: { stepUp: verifyStepUp },
   adminAPI: {
@@ -229,8 +236,8 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.paymentVisibleMethods.sourceLabel": "支付来源",
     "admin.settings.paymentVisibleMethods.sourceHint": "启用后必须明确选择一个来源；未配置状态不会对外展示该支付方式。",
     "admin.settings.paymentVisibleMethods.sourceRequiredError": "{title} 已启用，请先选择支付来源。",
-    "admin.settings.payment.configGuide": "查看支付配置说明",
-    "admin.settings.payment.findProvider": "查看支持的支付方式",
+    "admin.settings.payment.description": "配置支付系统选项",
+    "admin.settings.payment.enabledPaymentTypesHint": "禁用服务商将同时禁用对应的实例。",
     "admin.settings.openaiExperimentalScheduler.title": "OpenAI 实验调度策略",
     "admin.settings.openaiExperimentalScheduler.description": "默认关闭。开启后仅影响本网关在 OpenAI 账号间的实验性调度选择逻辑，不代表上游 OpenAI 官方能力。",
     "admin.settings.openaiExperimentalScheduler.lowRatePriorityTitle": "低倍率优先",
@@ -1323,28 +1330,15 @@ describe("admin SettingsView payment visible method controls", () => {
     );
   });
 
-  it("links payment guidance to README sections instead of removed payment docs", async () => {
+  it("shows payment guidance without linking out to the project repository", async () => {
     const wrapper = mountView();
 
     await flushPromises();
     await openPaymentTab(wrapper);
 
-    const paymentLinks = wrapper
-      .findAll("a")
-      .filter((node) =>
-        ["查看支付配置说明", "查看支持的支付方式"].includes(node.text()),
-      );
-
-    expect(paymentLinks).toHaveLength(2);
-    expect(paymentLinks[0]?.attributes("href")).toBe(
-      "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md",
-    );
-    expect(paymentLinks[1]?.attributes("href")).toBe(
-      "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md#支持的支付方式",
-    );
-    for (const link of paymentLinks) {
-      expect(link.attributes("href")).toContain("docs/PAYMENT");
-    }
+    const paymentSection = wrapper.get("#settings-payment");
+    expect(paymentSection.text()).toContain("配置支付系统选项");
+    expect(paymentSection.find('a[href*="github.com"]').exists()).toBe(false);
   });
 
   it("does not submit legacy visible payment method settings", async () => {
@@ -1362,6 +1356,49 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(payload).not.toHaveProperty("payment_visible_method_wxpay_source");
     expect(payload).not.toHaveProperty("payment_visible_method_alipay_enabled");
     expect(payload).not.toHaveProperty("payment_visible_method_wxpay_enabled");
+  });
+
+  it("looks up a pasted email and saves the selected affiliate user after step-up", async () => {
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, affiliate_enabled: true });
+    const email = "affiliate@example.test";
+    affiliateAPI.lookupUsers.mockReset().mockResolvedValue([{ id: 42, email, username: "partner" }]);
+    affiliateAPI.updateUserSettings.mockReset()
+      .mockRejectedValueOnce({ status: 403, reason: "STEP_UP_REQUIRED" })
+      .mockResolvedValueOnce({ user_id: 42 });
+
+    const wrapper = mountView();
+    try {
+      await flushPromises();
+      const addButton = wrapper.findAll("button").find((button) =>
+        button.text().includes("admin.settings.features.affiliate.customUsers.addButton"),
+      );
+      expect(addButton).toBeDefined();
+      await addButton!.trigger("click");
+      await wrapper.get("#affiliate-user-invite-code").setValue("partner_vip");
+      await wrapper.get("#affiliate-user-rebate-rate").setValue("10");
+      await wrapper.get("#affiliate-user-search").setValue(email);
+      const save = wrapper.get<HTMLButtonElement>("#affiliate-user-save");
+      expect(save.element.disabled).toBe(true);
+      expect(wrapper.text()).toContain("admin.settings.features.affiliate.modal.selectUser");
+
+      await vi.waitFor(() => expect(affiliateAPI.lookupUsers).toHaveBeenCalledWith(email));
+      await flushPromises();
+      const result = wrapper.findAll("button").find((button) => button.text() === email + " (partner)");
+      expect(result).toBeDefined();
+      await result!.trigger("click");
+      expect(save.element.disabled).toBe(false);
+      await save.trigger("click");
+      await flushPromises();
+      const payload = { aff_code: "PARTNER_VIP", aff_rebate_rate_percent: 10 };
+      expect(affiliateAPI.updateUserSettings).toHaveBeenNthCalledWith(1, 42, payload);
+      await openTotpStepUpDialog(wrapper).get('input[autocomplete="one-time-code"]').setValue("123456");
+      await flushPromises();
+      expect(verifyStepUp).toHaveBeenCalledWith("123456");
+      expect(affiliateAPI.updateUserSettings).toHaveBeenNthCalledWith(2, 42, payload);
+      expect(showSuccess).toHaveBeenCalledWith("common.saved");
+    } finally {
+      wrapper.unmount();
+    }
   });
 
   it("submits the admin recharge affiliate rebate setting", async () => {

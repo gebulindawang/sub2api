@@ -103,6 +103,8 @@
           ref="usageFiltersRef"
           flat
           :observer="isObserver"
+          :show-cleanup="!authStore.isDelegatedAdmin"
+          :show-account-filter="!isObserver"
           :mode="activeTab"
           :column-menu-items="columnMenuItems"
           class="usage-filter-panel"
@@ -714,7 +716,7 @@ const handleIpGeoBatchFailed = () => {
   appStore.showError(t('usage.ipGeo.batchFailed'))
 }
 const cancelExport = () => exportAbortController?.abort()
-const openCleanupDialog = () => { if (!isObserver.value) cleanupDialogVisible.value = true }
+const openCleanupDialog = () => { if (!isObserver.value && !authStore.isDelegatedAdmin) cleanupDialogVisible.value = true }
 const getRequestTypeLabel = (log: AdminUsageLog): string => {
   const requestType = resolveUsageRequestType(log)
   if (requestType === 'cyber') return t('usage.cyber')
@@ -976,7 +978,7 @@ const detailTabs = computed(() => [
   { key: 'usage' as const, label: t('usage.tabs.usage'), icon: 'document' as const },
   { key: 'errors' as const, label: t('usage.tabs.errors'), icon: 'exclamationTriangle' as const },
   { key: 'ranking' as const, label: t('usage.tabs.ranking'), icon: 'chart' as const },
-].filter(tab => !isObserver.value || tab.key === 'usage'))
+].filter(tab => tab.key === 'usage' || !isObserver.value))
 const usageFiltersRef = ref<InstanceType<typeof UsageFilters> | null>(null)
 const rangeToolbarRef = ref<InstanceType<typeof DateRangePicker> | null>(null)
 const rankingMounted = ref(false)

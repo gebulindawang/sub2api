@@ -113,22 +113,6 @@
 
               <!-- Priority 3: Update available for source build - show git pull hint -->
               <div v-else-if="hasUpdate && !isReleaseBuild" class="space-y-2">
-                <UButton
-                  v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
-                  :to="releaseInfo.html_url"
-                  target="_blank"
-                  color="warning"
-                  variant="subtle"
-                  block
-                  icon="i-lucide-download"
-                  trailing-icon="i-lucide-chevron-right"
-                  class="justify-start"
-                >
-                  <span class="min-w-0 flex-1 text-left">
-                    <span class="block text-sm font-medium">{{ t('version.updateAvailable') }}</span>
-                    <span class="block text-xs opacity-80">{{ displayLatestVersion }}</span>
-                  </span>
-                </UButton>
                 <!-- Source build hint -->
                 <UAlert color="info" variant="subtle" icon="i-lucide-info" :description="t('version.sourceModeHint')" />
               </div>
@@ -161,32 +145,9 @@
                   :label="updating ? t('version.updating') : t('version.updateNow')"
                   @click="handleUpdate"
                 />
-                <!-- View release link -->
-                <UButton
-                  v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
-                  :to="releaseInfo.html_url"
-                  target="_blank"
-                  color="neutral"
-                  variant="link"
-                  size="xs"
-                  block
-                  trailing-icon="i-lucide-external-link"
-                  :label="t('version.viewChangelog')"
-                />
               </div>
-              <!-- Priority 5: Up to date - GitHub link + version rollback -->
+              <!-- Priority 5: Up to date - version rollback -->
               <div v-else class="space-y-2">
-                <UButton
-                  v-if="releaseInfo?.html_url && releaseInfo.html_url !== '#'"
-                  :to="releaseInfo.html_url"
-                  target="_blank"
-                  color="neutral"
-                  variant="ghost"
-                  block
-                  icon="i-lucide-github"
-                  :label="t('version.viewRelease')"
-                />
-
                 <!-- Version rollback entry -->
                 <UCollapsible :open="rollbackPanelOpen" class="pt-1">
                   <UButton
@@ -351,8 +312,8 @@ const props = defineProps<{
 const authStore = useAuthStore()
 const appStore = useAppStore()
 
-const isSubsite = computed(() => (appStore.subsiteId ?? 0) > 0)
-const canManageSystem = computed(() => !isSubsite.value && authStore.isAdmin && !authStore.isAdminObserver)
+const isSubsite = computed(() => appStore.isSubsite)
+const canManageSystem = computed(() => !isSubsite.value && authStore.isAdmin && !authStore.isAdminObserver && !authStore.isDelegatedAdmin)
 
 const dropdownOpen = ref(false)
 
@@ -377,7 +338,6 @@ const hasUpdate = computed(() => appStore.hasUpdate)
 // 生产多实例部署（UPDATE_STRATEGY=disabled）禁止在线更新/回退：原地换二进制与
 // 按版本命名的 systemd 单元不匹配，会把当前版本跑死。
 const updateDisabled = computed(() => appStore.updateStrategy === 'disabled')
-const releaseInfo = computed(() => appStore.releaseInfo)
 const buildType = computed(() => appStore.buildType)
 
 // Update process states (local to this component)

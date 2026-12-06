@@ -34,18 +34,26 @@ export default {
       groups: 'Groups',
       balance: 'Balance',
       requests: 'API calls made',
-      requestsValue: '120M+',
+      requestsValue: '9.16B',
       uptime: 'Service availability',
       uptimeValue: '99.9%'
     },
-    providers: {
-      title: 'Connected AI platforms',
-      description: 'Connect to leading models from China and around the world through one API.',
-      domestic: 'Domestic models',
-      global: 'International providers',
-      claude: 'Claude',
-      gemini: 'Gemini',
-      more: 'More'
+    ecosystem: {
+      title: 'Connect with the tools you use',
+      coding: 'Coding tools',
+      apps: 'Desktop and mobile clients',
+      pauseScroll: 'Pause scrolling',
+      directImport: 'One-click import supported',
+      subtitle: 'Connect using the OpenAI, Anthropic, or Gemini API. Select a tool for its setup guide.'
+    },
+    pricing: {
+      title: 'Transparent pay-as-you-go pricing',
+      subtitle: 'Standard-period rates for public models on this site (USD per 1M tokens); time-of-day multipliers apply where configured in Model Plaza.',
+      model: 'Model',
+      input: 'Input / 1M',
+      cacheRead: 'Cache read / 1M',
+      output: 'Output / 1M',
+      viewAll: 'View all {count} models'
     },
     // Quick start: three steps to the first call
     quickStart: {
@@ -62,8 +70,11 @@ export default {
       },
       request: {
         title: 'Send your first request',
-        description: 'Send the key in the Authorization header and use a complete model ID from this site model list.',
-        docs: 'Read the full API docs'
+        description: 'Switch between OpenAI, Anthropic, and Gemini wire formats in cURL, Python, or JavaScript.',
+        docs: 'Read the full API docs',
+        protocolLabel: 'Select API format',
+        languageLabel: 'Select code language',
+        copyEndpoint: 'Click to copy endpoint'
       }
     },
     agentSetup: {
@@ -73,8 +84,9 @@ export default {
       viewAll: 'Full setup guide',
       viewGuide: 'View setup',
       openSource: 'Open source',
-      ccSwitchStrip: 'Native one-click "Import to CCS" across 14 CC Switch apps including Claude Code, Codex, Gemini CLI, and OpenCode.',
-      openCcSwitchGuide: '4-step guide'
+      ccSwitchStrip: 'Native one-click import for CC Switch (14 apps) and magpie (import once, share across every agent).',
+      openCcSwitchGuide: '4-step guide',
+      openMagpieConnect: 'Import with magpie'
     },
     footer: {
       aboutUs: 'About us',

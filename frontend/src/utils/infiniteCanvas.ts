@@ -38,11 +38,16 @@ export function buildInfiniteCanvasImportUrl(options: {
   theme?: 'light' | 'dark'
   lang?: string
 }): string {
-  const url = new URL(options.canvasBaseUrl, `${options.pageOrigin || 'http://localhost'}/`)
-  // Invalidate old iframe HTML whose inline bootstrap is incompatible with CSP.
-  url.searchParams.set('bootstrap', 'external-v1')
-  url.searchParams.set('apiKey', options.apiKey)
-  url.searchParams.set('baseUrl', options.openaiBaseUrl)
+  const origin = new URL(options.pageOrigin || 'http://localhost').origin
+  const url = new URL(options.canvasBaseUrl, origin)
+  const baseUrl = new URL(options.openaiBaseUrl, origin)
+  if (url.origin !== origin || baseUrl.origin !== origin || url.pathname !== INFINITE_CANVAS_PATH) {
+    throw new Error('Infinite Canvas import requires the same-origin canvas and gateway')
+  }
+  url.search = ''
+  url.searchParams.set('bootstrap', 'fragment-v1')
+  // Fragments stay in the browser and are not sent in the iframe's HTTP request.
+  url.hash = new URLSearchParams({ apiKey: options.apiKey, baseUrl: baseUrl.origin }).toString()
   if (options.theme) {
     url.searchParams.set('theme', options.theme)
   }

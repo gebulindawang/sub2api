@@ -34,18 +34,26 @@ export default {
       groups: '可用分组',
       balance: '账户余额',
       requests: '累计 API 调用',
-      requestsValue: '1.2 亿+',
+      requestsValue: '91.6 亿',
       uptime: '服务在线率',
       uptimeValue: '99.9%'
     },
-    providers: {
-      title: '已接入的 AI 平台',
-      description: '国内外主流模型集中接入，一个 API 即可使用。',
-      domestic: '国内模型',
-      global: '海外模型',
-      claude: 'Claude',
-      gemini: 'Gemini',
-      more: '更多'
+    ecosystem: {
+      title: '用你熟悉的工具接入',
+      coding: '编程工具',
+      apps: '桌面与移动客户端',
+      pauseScroll: '暂停滚动',
+      directImport: '支持一键导入',
+      subtitle: '通过 OpenAI、Anthropic 或 Gemini 协议接入。点击工具查看配置指南。'
+    },
+    pricing: {
+      title: '透明定价，按量计费',
+      subtitle: '以下为当前站内公开模型标准时段单价（美元 / 百万 Token）；部分模型含分时倍率，详见模型广场。',
+      model: '模型',
+      input: '输入 / 1M',
+      cacheRead: '缓存输入 / 1M',
+      output: '输出 / 1M',
+      viewAll: '查看全部 {count} 个模型'
     },
     // 使用指引：三步接入
     quickStart: {
@@ -62,8 +70,11 @@ export default {
       },
       request: {
         title: '发送第一个请求',
-        description: '把密钥放进 Authorization 头，model 使用本站模型列表里的完整 ID。',
-        docs: '查看完整接口文档'
+        description: '支持 OpenAI、Anthropic 与 Gemini 原生协议，按需切换语言与接口查看完整示例。',
+        docs: '查看完整接口文档',
+        protocolLabel: '选择 API 协议',
+        languageLabel: '选择示例语言',
+        copyEndpoint: '点击复制端点地址'
       }
     },
     agentSetup: {
@@ -73,8 +84,9 @@ export default {
       viewAll: '完整配置指南',
       viewGuide: '查看配置',
       openSource: '开源项目',
-      ccSwitchStrip: '原生支持 Claude Code、Codex、Gemini CLI、OpenCode 等 14 款 CC Switch 应用一键导入。',
-      openCcSwitchGuide: '4 步图解'
+      ccSwitchStrip: '原生支持 CC Switch（14 款应用）与 magpie（一次导入全 Agent 通用）一键接入。',
+      openCcSwitchGuide: '4 步图解',
+      openMagpieConnect: 'magpie 导入'
     },
     footer: {
       aboutUs: '关于我们',

@@ -1,0 +1,3481 @@
+package service
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math"
+	"math/big"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/shopspring/decimal"
+)
+
+const (
+	subsiteMaxRedeemBatchCount    = 100
+	subsiteMaxGroupBatchSize      = 500
+	subsiteRedeemCodeAlphabet     = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	subsiteClosePolicyFallback    = "fallback_main_standard"
+	subsiteClosePolicyKeepDisable = "keep_disabled"
+)
+
+// SubsiteConsoleService orchestrates M4 Owner Console and Super-Admin Console
+// mutations while keeping SubsiteService cycle-free and preserving cache/session
+// invalidation and secret-scrubbed audit invariants.
+type SubsiteConsoleService struct {
+	subsiteService           *SubsiteService
+	userRepo                 UserRepository
+	apiKeyRepo               APIKeyRepository
+	announcementSvc          *AnnouncementService
+	authService              *AuthService
+	emailService             *EmailService
+	totpService              *TotpService
+	billingCache             *BillingCacheService
+	authCache                APIKeyAuthCacheInvalidator
+	settingService           *SettingService
+	securityService          *SubsiteSecurityService
+	groupPriceChangeNotifier SubsiteGroupPriceChangeNotifier
+	accountRepo              AccountRepository
+	groupRepo                GroupRepository
+	schedulerSnapshot        *SchedulerSnapshotService
+	accountTestSvc           *AccountTestService
+	upstreamBillingProbeSvc  *UpstreamBillingProbeService
+	rateLimitSvc             *RateLimitService
+	paymentSvc               SubsitePaymentRefundService
+}
+
+// SetPaymentService attaches the platform PaymentService for subsite-scoped
+// order detail audit inspection and idempotent refund/clawback execution.
+func (s *SubsiteConsoleService) SetPaymentService(svc SubsitePaymentRefundService) {
+	if s == nil {
+		return
+	}
+	s.paymentSvc = svc
+}
+
+// SetSelfOperatedDeps attaches repositories and scheduler snapshot invalidation
+// needed for R2 self-operated account/group CRUD and super-admin supervision.
+func (s *SubsiteConsoleService) SetSelfOperatedDeps(
+	accountRepo AccountRepository,
+	groupRepo GroupRepository,
+	schedulerSnapshot *SchedulerSnapshotService,
+) {
+	if s == nil {
+		return
+	}
+	s.accountRepo = accountRepo
+	s.groupRepo = groupRepo
+	s.schedulerSnapshot = schedulerSnapshot
+}
+
+// SetSelfOperatedR4Deps attaches account connectivity/model testing, upstream
+// billing probe, and rate-limit recovery services for R4 self-operated endpoints.
+func (s *SubsiteConsoleService) SetSelfOperatedR4Deps(
+	accountTestSvc *AccountTestService,
+	upstreamBillingProbeSvc *UpstreamBillingProbeService,
+	rateLimitSvc *RateLimitService,
+) {
+	if s == nil {
+		return
+	}
+	s.accountTestSvc = accountTestSvc
+	s.upstreamBillingProbeSvc = upstreamBillingProbeSvc
+	s.rateLimitSvc = rateLimitSvc
+}
+
+func NewSubsiteConsoleService(
+	subsiteService *SubsiteService,
+	userRepo UserRepository,
+	apiKeyRepo APIKeyRepository,
+	announcementSvc *AnnouncementService,
+	authService *AuthService,
+	emailService *EmailService,
+	totpService *TotpService,
+	billingCache *BillingCacheService,
+	authCache APIKeyAuthCacheInvalidator,
+	settingService *SettingService,
+) *SubsiteConsoleService {
+	return &SubsiteConsoleService{
+		subsiteService:  subsiteService,
+		userRepo:        userRepo,
+		apiKeyRepo:      apiKeyRepo,
+		announcementSvc: announcementSvc,
+		authService:     authService,
+		emailService:    emailService,
+		totpService:     totpService,
+		billingCache:    billingCache,
+		authCache:       authCache,
+		settingService:  settingService,
+	}
+}
+
+func (s *SubsiteConsoleService) SubsiteService() *SubsiteService {
+	if s == nil {
+		return nil
+	}
+	return s.subsiteService
+}
+
+func (s *SubsiteConsoleService) SetSecurityService(svc *SubsiteSecurityService) {
+	if s == nil {
+		return
+	}
+	s.securityService = svc
+}
+
+func (s *SubsiteConsoleService) SecurityService() *SubsiteSecurityService {
+	if s == nil {
+		return nil
+	}
+	return s.securityService
+}
+
+// SetGroupPriceChangeNotifier attaches the optional GroupWatch notifier used to
+// alert subsite subscribers after committed retail rate updates.
+func (s *SubsiteConsoleService) SetGroupPriceChangeNotifier(n SubsiteGroupPriceChangeNotifier) {
+	if s == nil {
+		return
+	}
+	s.groupPriceChangeNotifier = n
+}
+
+func (s *SubsiteConsoleService) repo() SubsiteRepository {
+	if s == nil || s.subsiteService == nil {
+		return nil
+	}
+	return s.subsiteService.Repository()
+}
+
+// --- Secret-scrubbed immutable audit logging ---
+
+var subsiteAuditForbiddenKeys = map[string]struct{}{
+	"password":         {},
+	"temp_password":    {},
+	"new_password":     {},
+	"old_password":     {},
+	"password_hash":    {},
+	"reset_url":        {},
+	"reset_token":      {},
+	"token":            {},
+	"secret":           {},
+	"totp_secret":      {},
+	"totp_code":        {},
+	"api_key":          {},
+	"key":              {},
+	"key_plaintext":    {},
+	"code":             {},
+	"codes":            {},
+	"redeem_code":      {},
+	"credential":       {},
+	"authorization":    {},
+	"refresh_token":    {},
+	"access_token":     {},
+	"private_key":      {},
+	"verify_token_raw": {},
+}
+
+func sanitizeSubsiteAuditDetail(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		if _, forbidden := subsiteAuditForbiddenKeys[lower]; forbidden {
+			continue
+		}
+		if strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "token") {
+			continue
+		}
+		switch val := v.(type) {
+		case map[string]any:
+			if cleaned := sanitizeSubsiteAuditDetail(val); len(cleaned) > 0 {
+				out[k] = cleaned
+			}
+		case string:
+			out[k] = SanitizeSubsitePlainText(val, 500)
+		default:
+			out[k] = val
+		}
+	}
+	return out
+}
+
+// RecordAuditLog writes an immutable, secret-scrubbed audit record to subsite_audit_logs.
+func (s *SubsiteConsoleService) RecordAuditLog(
+	ctx context.Context,
+	subsiteID, actorUserID int64,
+	action, targetType, targetID string,
+	detail map[string]any,
+	ipAddr string,
+) {
+	repo := s.repo()
+	if repo == nil || subsiteID <= 0 || actorUserID <= 0 || strings.TrimSpace(action) == "" {
+		return
+	}
+	cleanedDetail := sanitizeSubsiteAuditDetail(detail)
+	if cleanedDetail == nil {
+		cleanedDetail = map[string]any{}
+	}
+	entry := &SubsiteAuditLog{
+		SubsiteID:   subsiteID,
+		ActorUserID: actorUserID,
+		Action:      SanitizeSubsitePlainText(action, 100),
+		TargetType:  SanitizeSubsitePlainText(targetType, 64),
+		TargetID:    SanitizeSubsitePlainText(targetID, 128),
+		DetailJSON:  cleanedDetail,
+		IP:          SanitizeSubsitePlainText(ipAddr, 64),
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if err := repo.CreateAuditLog(auditCtx, entry); err != nil {
+		slog.Warn("subsite audit log write failed",
+			"subsite_id", subsiteID,
+			"actor_user_id", actorUserID,
+			"action", action,
+			"error", err,
+		)
+	}
+}
+
+// --- Overview & Dashboard ---
+
+type SubsiteOverviewResult struct {
+	Subsite             *Subsite
+	Wallet              *SubsiteWallet
+	OwnerBalance        float64
+	Summary             *SubsiteDashboardSummary
+	DailyTrend          []SubsiteUsageDaily
+	PrimaryDomain       string
+	CnameTarget         string
+	DomainsCount        int
+	ErroredDomainsCount int
+	ActiveGroupsCount   int
+	OpenTicketsCount    int64
+	TwoFactorEnabled    bool
+}
+
+func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *Subsite) (*SubsiteOverviewResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	now := time.Now().UTC()
+
+	wallet, err := repo.EnsureWallet(ctx, subsite.ID)
+	if err != nil {
+		return nil, err
+	}
+	summary, err := repo.GetDashboardSummary(ctx, subsite.ID, now)
+	if err != nil {
+		return nil, err
+	}
+	startDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -29)
+	endDay := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	trend, err := repo.QueryUsageDaily(ctx, subsite.ID, startDay, endDay)
+	if err != nil {
+		return nil, err
+	}
+
+	domains, err := repo.ListDomainsBySubsiteID(ctx, subsite.ID)
+	if err != nil {
+		return nil, err
+	}
+	primaryDomain := ""
+	erroredDomainsCount := 0
+	for _, dom := range domains {
+		if dom.Status == SubsiteDomainStatusActive && dom.CertStatus == SubsiteCertStatusError {
+			erroredDomainsCount++
+		}
+		if primaryDomain == "" && dom.Status == SubsiteDomainStatusActive && dom.IsPrimary {
+			primaryDomain = dom.Domain
+		}
+	}
+	if primaryDomain == "" {
+		for _, dom := range domains {
+			if dom.Status == SubsiteDomainStatusActive {
+				primaryDomain = dom.Domain
+				break
+			}
+		}
+	}
+
+	activeGroupsCount := 0
+	if cfgs, cfgErr := repo.ListEnabledGroupConfigsBySubsiteID(ctx, subsite.ID); cfgErr == nil {
+		if authGroups, agErr := s.listOwnerAuthorizedDistributableGroups(ctx, subsite); agErr == nil {
+			authSet := make(map[int64]struct{}, len(authGroups))
+			for _, g := range authGroups {
+				authSet[g.ID] = struct{}{}
+			}
+			for _, cfg := range cfgs {
+				if _, ok := authSet[cfg.GroupID]; ok {
+					activeGroupsCount++
+				}
+			}
+		} else {
+			activeGroupsCount = len(cfgs)
+		}
+	}
+
+	openTicketsCount, _ := repo.CountOpenSubsiteTickets(ctx, subsite.ID)
+
+	var ownerBalance float64
+	var twoFactorEnabled bool
+	var owner *User
+	if s.userRepo != nil {
+		if fetched, ownerErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID); ownerErr == nil && fetched != nil {
+			owner = fetched
+			ownerBalance = owner.Balance
+			twoFactorEnabled = owner.TotpEnabled
+		}
+	}
+	if !twoFactorEnabled && s.totpService != nil && owner != nil {
+		if factors, fErr := s.totpService.LoginRequiredFactors(ctx, owner); fErr == nil && len(factors) > 0 {
+			twoFactorEnabled = true
+		}
+	}
+
+	cnameTarget, _, _ := s.subsiteService.ResolveCnameTarget(ctx)
+	return &SubsiteOverviewResult{
+		Subsite:             subsite,
+		Wallet:              wallet,
+		OwnerBalance:        ownerBalance,
+		Summary:             summary,
+		DailyTrend:          trend,
+		PrimaryDomain:       primaryDomain,
+		CnameTarget:         cnameTarget,
+		DomainsCount:        len(domains),
+		ErroredDomainsCount: erroredDomainsCount,
+		ActiveGroupsCount:   activeGroupsCount,
+		OpenTicketsCount:    openTicketsCount,
+		TwoFactorEnabled:    twoFactorEnabled,
+	}, nil
+}
+
+// --- Owner Domain Management ---
+
+func (s *SubsiteConsoleService) AddOwnerDomain(ctx context.Context, subsite *Subsite, rawDomain string, isPrimary bool) (*SubsiteDomain, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	dom, err := s.subsiteService.AddDomain(ctx, subsite.ID, rawDomain)
+	if err != nil {
+		return nil, err
+	}
+	if isPrimary {
+		if err := s.repo().SetPrimaryDomain(ctx, subsite.ID, dom.ID); err != nil {
+			slog.Warn("subsite add domain: failed to set primary flag", "subsite_id", subsite.ID, "domain_id", dom.ID, "error", err)
+		} else {
+			dom.IsPrimary = true
+			s.subsiteService.InvalidateCaches(ctx)
+		}
+	}
+	return dom, nil
+}
+
+func (s *SubsiteConsoleService) VerifyOwnerDomainDNS(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomain, bool, string, string, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, false, "", "", ErrServiceUnavailable
+	}
+	updated, method, err := s.subsiteService.VerifyDomainDNS(ctx, subsite.ID, domainID)
+	if err == nil {
+		msg := "DNS ownership verified"
+		if method != "" {
+			msg = fmt.Sprintf("DNS ownership verified via %s", method)
+		}
+		return updated, true, "verified", msg, nil
+	}
+	if errors.Is(err, ErrSubsiteDomainNotVerified) {
+		dom, getErr := s.repo().GetDomainByID(ctx, domainID)
+		if getErr != nil || dom == nil || dom.SubsiteID != subsite.ID {
+			return nil, false, "", "", ErrSubsiteDomainNotFound
+		}
+		if dom.Status == SubsiteDomainStatusRevoked || dom.Status == SubsiteDomainStatusDisabled {
+			return dom, false, "domain_disabled", "Domain is disabled and cannot be verified", nil
+		}
+		cnameTarget, _, _ := s.subsiteService.ResolveCnameTarget(ctx)
+		if strings.TrimSpace(cnameTarget) != "" {
+			return dom, false, "dns_not_matched", fmt.Sprintf("Domain DNS does not point to %s yet; confirm CNAME/A propagation and disable CDN proxy if enabled", cnameTarget), nil
+		}
+		return dom, false, "txt_not_found", "DNS record not matched yet; please confirm DNS propagation and retry", nil
+	}
+	return nil, false, "", "", err
+}
+
+func (s *SubsiteConsoleService) CheckOwnerDomainCNAME(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomainCNAMECheckResult, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	return s.subsiteService.CheckDomainCNAME(ctx, subsite.ID, domainID)
+}
+
+func (s *SubsiteConsoleService) CheckOwnerDomainHTTPS(ctx context.Context, subsite *Subsite, domainID int64) (*SubsiteDomainHTTPSCheckResult, error) {
+	if s == nil || s.subsiteService == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	return s.subsiteService.CheckDomainHTTPS(ctx, subsite.ID, domainID)
+}
+
+// --- Owner Group Pricing ---
+
+type SubsiteOwnerGroupView struct {
+	GroupID             int64
+	GroupName           string
+	Platform            string
+	FloorRateMultiplier float64
+	MaxRateMultiplier   float64
+	RateMultiplier      float64
+	Enabled             bool
+	Configured          bool
+	DisplayName         string
+	Description         string
+	SortOrder           int
+	UpdatedAt           *time.Time
+}
+
+// listOwnerAuthorizedDistributableGroups returns active distributable groups visible
+// to this subsite owner. Exclusive groups (is_exclusive=true) are strictly filtered
+// to those explicitly granted to subsite.OwnerUserID in user_allowed_groups (fail-closed).
+func (s *SubsiteConsoleService) listOwnerAuthorizedDistributableGroups(ctx context.Context, subsite *Subsite) ([]SubsiteDistributableGroup, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	distGroups, err := repo.ListDistributableGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	hasExclusive := false
+	for _, g := range distGroups {
+		if g.IsExclusive {
+			hasExclusive = true
+			break
+		}
+	}
+	if !hasExclusive {
+		return distGroups, nil
+	}
+
+	var ownerAllowedSet map[int64]struct{}
+	if reader, ok := repo.(subsiteOwnerAllowedGroupsReader); ok {
+		gids, allowErr := reader.GetUserAllowedGroupIDs(ctx, subsite.OwnerUserID)
+		if allowErr != nil {
+			return nil, allowErr
+		}
+		ownerAllowedSet = make(map[int64]struct{}, len(gids))
+		for _, gid := range gids {
+			if gid > 0 {
+				ownerAllowedSet[gid] = struct{}{}
+			}
+		}
+	} else if s.userRepo != nil {
+		owner, ownerErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID)
+		if ownerErr != nil {
+			return nil, ownerErr
+		}
+		if owner != nil {
+			ownerAllowedSet = make(map[int64]struct{}, len(owner.AllowedGroups))
+			for _, gid := range owner.AllowedGroups {
+				if gid > 0 {
+					ownerAllowedSet[gid] = struct{}{}
+				}
+			}
+		}
+	}
+
+	filtered := make([]SubsiteDistributableGroup, 0, len(distGroups))
+	for _, g := range distGroups {
+		if g.IsExclusive {
+			if ownerAllowedSet == nil {
+				continue
+			}
+			if _, ok := ownerAllowedSet[g.ID]; !ok {
+				continue
+			}
+		}
+		filtered = append(filtered, g)
+	}
+	return filtered, nil
+}
+
+func filterSubsiteUserSummaryAuthorizedGroups(u *SubsiteUserSummary, authorizedSet map[int64]struct{}) {
+	if u == nil {
+		return
+	}
+	if len(u.AllowedGroups) > 0 {
+		filtered := make([]int64, 0, len(u.AllowedGroups))
+		for _, gid := range u.AllowedGroups {
+			if _, ok := authorizedSet[gid]; ok {
+				filtered = append(filtered, gid)
+			}
+		}
+		u.AllowedGroups = filtered
+	}
+	if len(u.GroupRates) > 0 {
+		filteredRates := make(map[int64]float64, len(u.GroupRates))
+		for gid, rate := range u.GroupRates {
+			if _, ok := authorizedSet[gid]; ok {
+				filteredRates[gid] = rate
+			}
+		}
+		u.GroupRates = filteredRates
+	}
+}
+
+type subsiteOwnerAssignableGroup struct {
+	ID                       int64
+	Name                     string
+	Description              string
+	Platform                 string
+	RateMultiplier           float64
+	SubsiteMinRateMultiplier *float64
+	IsExclusive              bool
+	IsSelfOperated           bool
+}
+
+// SubsiteAssignableGroupView describes a group a subsite owner may assign to
+// downstream users (allowed_groups allowlist or L2 per-user rate override),
+// combining authorized distributable groups and active self-operated groups.
+type SubsiteAssignableGroupView struct {
+	GroupID             int64   `json:"group_id"`
+	GroupName           string  `json:"group_name"`
+	DisplayName         string  `json:"display_name"`
+	Platform            string  `json:"platform"`
+	FloorRateMultiplier float64 `json:"floor_rate_multiplier"`
+	RateMultiplier      float64 `json:"rate_multiplier"`
+	Enabled             bool    `json:"enabled"`
+	IsSelfOperated      bool    `json:"is_self_operated"`
+}
+
+// listOwnerAssignableGroups returns the union of authorized platform distributable
+// groups and active self-operated groups owned by subsite.ID. It deliberately keeps
+// ListDistributableGroups untouched so wholesale pricing/caches stay isolated.
+func (s *SubsiteConsoleService) listOwnerAssignableGroups(ctx context.Context, subsite *Subsite) ([]subsiteOwnerAssignableGroup, error) {
+	if s == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]subsiteOwnerAssignableGroup, 0, len(distGroups))
+	seen := make(map[int64]struct{}, len(distGroups))
+	for _, dg := range distGroups {
+		if dg.ID <= 0 {
+			continue
+		}
+		if _, dup := seen[dg.ID]; dup {
+			continue
+		}
+		seen[dg.ID] = struct{}{}
+		out = append(out, subsiteOwnerAssignableGroup{
+			ID:                       dg.ID,
+			Name:                     dg.Name,
+			Description:              dg.Description,
+			Platform:                 dg.Platform,
+			RateMultiplier:           dg.RateMultiplier,
+			SubsiteMinRateMultiplier: dg.SubsiteMinRateMultiplier,
+			IsExclusive:              dg.IsExclusive,
+			IsSelfOperated:           false,
+		})
+	}
+	if scoped := s.scopedGroupRepo(); scoped != nil {
+		selfGroups, sErr := scoped.ListSelfOperatedActiveBySubsite(ctx, subsite.ID)
+		if sErr != nil {
+			return nil, sErr
+		}
+		for i := range selfGroups {
+			g := selfGroups[i]
+			if g.ID <= 0 || g.SubsiteID == nil || *g.SubsiteID != subsite.ID {
+				continue
+			}
+			if g.Status != StatusActive || g.IsSubscriptionType() {
+				continue
+			}
+			if _, dup := seen[g.ID]; dup {
+				continue
+			}
+			seen[g.ID] = struct{}{}
+			out = append(out, subsiteOwnerAssignableGroup{
+				ID:             g.ID,
+				Name:           g.Name,
+				Description:    g.Description,
+				Platform:       g.Platform,
+				RateMultiplier: g.RateMultiplier,
+				IsExclusive:    g.IsExclusive,
+				IsSelfOperated: true,
+			})
+		}
+	}
+	return out, nil
+}
+
+// ListOwnerAssignableGroups returns owner-facing group options for downstream user
+// allowlists and L2 user-specific rates (distributable + active self-operated groups).
+func (s *SubsiteConsoleService) ListOwnerAssignableGroups(ctx context.Context, subsite *Subsite) ([]SubsiteAssignableGroupView, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	assignable, err := s.listOwnerAssignableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	configs, err := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID)
+	if err != nil {
+		return nil, err
+	}
+	cfgByGroup := make(map[int64]SubsiteGroupConfig, len(configs))
+	for _, cfg := range configs {
+		cfgByGroup[cfg.GroupID] = cfg
+	}
+
+	out := make([]SubsiteAssignableGroupView, 0, len(assignable))
+	for _, ag := range assignable {
+		if ag.IsSelfOperated {
+			out = append(out, SubsiteAssignableGroupView{
+				GroupID:             ag.ID,
+				GroupName:           ag.Name,
+				DisplayName:         ag.Name,
+				Platform:            ag.Platform,
+				FloorRateMultiplier: 0,
+				RateMultiplier:      ag.RateMultiplier,
+				Enabled:             true,
+				IsSelfOperated:      true,
+			})
+			continue
+		}
+		floor := ComputeSubsiteFloorRate(ag.RateMultiplier, ag.SubsiteMinRateMultiplier)
+		item := SubsiteAssignableGroupView{
+			GroupID:             ag.ID,
+			GroupName:           ag.Name,
+			DisplayName:         ag.Name,
+			Platform:            ag.Platform,
+			FloorRateMultiplier: floor,
+			RateMultiplier:      floor,
+			Enabled:             false,
+			IsSelfOperated:      false,
+		}
+		if cfg, ok := cfgByGroup[ag.ID]; ok {
+			item.Enabled = cfg.Enabled
+			if strings.TrimSpace(cfg.DisplayName) != "" {
+				item.DisplayName = cfg.DisplayName
+			}
+			item.RateMultiplier = ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, 0)
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *SubsiteConsoleService) ownerAuthorizedGroupIDSet(ctx context.Context, subsite *Subsite) (map[int64]struct{}, error) {
+	groups, err := s.listOwnerAssignableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	set := make(map[int64]struct{}, len(groups))
+	for _, g := range groups {
+		set[g.ID] = struct{}{}
+	}
+	return set, nil
+}
+
+func (s *SubsiteConsoleService) ListOwnerUsers(ctx context.Context, subsite *Subsite, filter SubsiteUserFilter) ([]SubsiteUserSummary, *pagination.PaginationResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	authSet, err := s.ownerAuthorizedGroupIDSet(ctx, subsite)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, pageRes, err := repo.ListSubsiteUsers(ctx, subsite.ID, filter)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range items {
+		filterSubsiteUserSummaryAuthorizedGroups(&items[i], authSet)
+	}
+	return items, pageRes, nil
+}
+
+func (s *SubsiteConsoleService) GetOwnerUser(ctx context.Context, subsite *Subsite, targetUserID int64) (*SubsiteUserSummary, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	authSet, err := s.ownerAuthorizedGroupIDSet(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	u, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	filterSubsiteUserSummaryAuthorizedGroups(u, authSet)
+	return u, nil
+}
+
+func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Subsite) ([]SubsiteOwnerGroupView, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	configs, err := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID)
+	if err != nil {
+		return nil, err
+	}
+	cfgByGroup := make(map[int64]SubsiteGroupConfig, len(configs))
+	for _, cfg := range configs {
+		cfgByGroup[cfg.GroupID] = cfg
+	}
+
+	out := make([]SubsiteOwnerGroupView, 0, len(distGroups))
+	for _, dg := range distGroups {
+		floor := ComputeSubsiteFloorRate(dg.RateMultiplier, dg.SubsiteMinRateMultiplier)
+		item := SubsiteOwnerGroupView{
+			GroupID:             dg.ID,
+			GroupName:           dg.Name,
+			Platform:            dg.Platform,
+			FloorRateMultiplier: floor,
+			MaxRateMultiplier:   0,
+			RateMultiplier:      floor,
+			Enabled:             false,
+			DisplayName:         dg.Name,
+			Description:         "",
+			SortOrder:           0,
+		}
+		if cfg, ok := cfgByGroup[dg.ID]; ok {
+			item.Enabled = cfg.Enabled
+			item.Configured = true
+			if strings.TrimSpace(cfg.DisplayName) != "" {
+				item.DisplayName = cfg.DisplayName
+			}
+			item.Description = cfg.Description
+			item.RateMultiplier = ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, 0)
+			item.SortOrder = cfg.SortOrder
+			t := cfg.UpdatedAt
+			item.UpdatedAt = &t
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+type SubsiteOwnerGroupUpdateInput struct {
+	Enabled        bool
+	DisplayName    string
+	Description    string
+	RateMultiplier float64
+	SortOrder      int
+}
+
+type SubsiteOwnerGroupBatchUpdateItem struct {
+	GroupID        int64
+	Enabled        bool
+	DisplayName    string
+	Description    string
+	RateMultiplier float64
+	SortOrder      int
+}
+
+type SubsiteDistributableGroupBatchUpdateItem struct {
+	GroupID                  int64
+	SubsiteDistributable     bool
+	SubsiteMinRateMultiplier *float64
+}
+
+type subsiteBatchGroupRepository interface {
+	BatchUpsertGroupConfigs(ctx context.Context, cfgs []*SubsiteGroupConfig) error
+	BatchUpdateGroupSubsiteDistribution(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) error
+}
+
+type subsiteGroupDisplayNameRepository interface {
+	UpsertGroupDisplayName(ctx context.Context, subsiteID, groupID int64, displayName string, defaultRateMultiplier float64) (*SubsiteGroupConfig, error)
+}
+
+type subsiteDistributionRevokeRepository interface {
+	UpdateGroupSubsiteDistributionWithRevoke(ctx context.Context, groupID int64, distributable bool, minRateMultiplier *float64) ([]int64, error)
+	BatchUpdateGroupSubsiteDistributionWithRevoke(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) ([]int64, error)
+}
+
+// SubsiteTicketAttachmentRepository is an optional SubsiteRepository extension
+// providing tenant-scoped ticket image storage and attachment-aware mutations.
+type SubsiteTicketAttachmentRepository interface {
+	UploadSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID int64, record TicketAttachmentRecord) (*TicketAttachment, error)
+	GetSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID, ticketID, attachmentID int64) (*TicketAttachmentContent, error)
+	DeletePendingSubsiteTicketAttachment(ctx context.Context, subsiteID, ownerUserID, attachmentID int64) error
+	CreateSubsiteOwnerTicketWithAttachments(ctx context.Context, subsiteID, ownerUserID int64, subject, content, priority string, attachmentIDs []int64, imageOnly bool) (*SubsiteTicketDetail, error)
+	ReplySubsiteTicketWithAttachments(ctx context.Context, subsiteID, ownerUserID, ticketID int64, content string, attachmentIDs []int64, imageOnly bool) (*SubsiteTicketMessageItem, error)
+}
+
+func computeSubsiteGroupPriceChange(
+	subsite *Subsite,
+	target SubsiteDistributableGroup,
+	existingByGroup map[int64]SubsiteGroupConfig,
+	cfg *SubsiteGroupConfig,
+	floor, maxMarkup float64,
+) (SubsiteGroupPriceChangeInput, bool) {
+	if subsite == nil || cfg == nil || !cfg.Enabled {
+		return SubsiteGroupPriceChangeInput{}, false
+	}
+	if subsite.Status != "" && subsite.Status != SubsiteStatusActive {
+		return SubsiteGroupPriceChangeInput{}, false
+	}
+	var wasVisible bool
+	var oldEffective float64
+	if existing, ok := existingByGroup[target.ID]; ok {
+		wasVisible = existing.Enabled
+		oldEffective = ComputeSubsiteEffectiveRate(floor, existing.RateMultiplier, maxMarkup)
+	} else {
+		// Unconfigured distributable groups are hidden by default even when the
+		// subsite has no group configs yet, so enabling them for the first time
+		// must never emit a price-change diff against the wholesale floor.
+		wasVisible = false
+	}
+	newEffective := ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, maxMarkup)
+	if !wasVisible || !floatDiffers(oldEffective, newEffective) {
+		return SubsiteGroupPriceChangeInput{}, false
+	}
+	displayName := cfg.DisplayName
+	if displayName == "" {
+		displayName = target.Name
+	}
+	return SubsiteGroupPriceChangeInput{
+		SubsiteID: subsite.ID,
+		GroupID:   target.ID,
+		GroupName: displayName,
+		Platform:  target.Platform,
+		OldRate:   oldEffective,
+		NewRate:   newEffective,
+	}, true
+}
+
+func (s *SubsiteConsoleService) dispatchSubsiteGroupPriceChanges(ctx context.Context, changes []SubsiteGroupPriceChangeInput) {
+	if s == nil || s.groupPriceChangeNotifier == nil || len(changes) == 0 {
+		return
+	}
+	for _, change := range changes {
+		func(ch SubsiteGroupPriceChangeInput) {
+			defer func() {
+				if r := recover(); r != nil {
+					slog.Error("panic dispatching subsite group price change",
+						"subsite_id", ch.SubsiteID, "group_id", ch.GroupID, "recover", r)
+				}
+			}()
+			s.groupPriceChangeNotifier.NotifySubsiteGroupPriceChanged(ctx, ch)
+		}(change)
+	}
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *Subsite, groupID int64, input SubsiteOwnerGroupUpdateInput) (*SubsiteOwnerGroupView, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	var target *SubsiteDistributableGroup
+	for i := range distGroups {
+		if distGroups[i].ID == groupID {
+			target = &distGroups[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, ErrSubsiteGroupNotDistributable
+	}
+
+	floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
+	if math.IsNaN(input.RateMultiplier) || math.IsInf(input.RateMultiplier, 0) ||
+		input.RateMultiplier < floor-1e-9 || input.RateMultiplier <= 0 ||
+		input.RateMultiplier > subsiteMaxDBRateMultiplier {
+		return nil, ErrSubsiteRateOutOfBounds
+	}
+
+	cfg := &SubsiteGroupConfig{
+		SubsiteID:      subsite.ID,
+		GroupID:        groupID,
+		Enabled:        input.Enabled,
+		DisplayName:    SanitizeSubsitePlainText(input.DisplayName, 120),
+		Description:    SanitizeSubsitePlainText(input.Description, 500),
+		RateMultiplier: input.RateMultiplier,
+		SortOrder:      input.SortOrder,
+	}
+
+	var (
+		priceChange  SubsiteGroupPriceChangeInput
+		shouldNotify bool
+	)
+	if s.groupPriceChangeNotifier != nil {
+		if existingCfgs, cfgErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID); cfgErr != nil {
+			slog.Warn("subsite group update: failed to snapshot prior configs for group watch",
+				"subsite_id", subsite.ID, "group_id", groupID, "error", cfgErr)
+		} else {
+			existingByGroup := make(map[int64]SubsiteGroupConfig, len(existingCfgs))
+			for _, ec := range existingCfgs {
+				existingByGroup[ec.GroupID] = ec
+			}
+			priceChange, shouldNotify = computeSubsiteGroupPriceChange(subsite, *target, existingByGroup, cfg, floor, 0)
+		}
+	}
+
+	if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+
+	displayName := cfg.DisplayName
+	if displayName == "" {
+		displayName = target.Name
+	}
+	updatedAt := cfg.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	if shouldNotify {
+		priceChange.UpdatedAt = updatedAt
+		s.dispatchSubsiteGroupPriceChanges(ctx, []SubsiteGroupPriceChangeInput{priceChange})
+	}
+	return &SubsiteOwnerGroupView{
+		GroupID:             target.ID,
+		GroupName:           target.Name,
+		Platform:            target.Platform,
+		FloorRateMultiplier: floor,
+		MaxRateMultiplier:   0,
+		RateMultiplier:      cfg.RateMultiplier,
+		Enabled:             cfg.Enabled,
+		Configured:          true,
+		DisplayName:         displayName,
+		Description:         cfg.Description,
+		SortOrder:           cfg.SortOrder,
+		UpdatedAt:           &updatedAt,
+	}, nil
+}
+
+// UpdateOwnerGroupDisplayName updates only the subsite custom display_name for groupID
+// without overwriting rate_multiplier, enabled, description, or sort_order.
+func (s *SubsiteConsoleService) UpdateOwnerGroupDisplayName(ctx context.Context, subsite *Subsite, groupID int64, rawDisplayName string) (*SubsiteOwnerGroupView, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	var target *SubsiteDistributableGroup
+	for i := range distGroups {
+		if distGroups[i].ID == groupID {
+			target = &distGroups[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, ErrSubsiteGroupNotDistributable
+	}
+
+	floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
+	sanitizedName := SanitizeSubsitePlainText(rawDisplayName, 120)
+
+	var cfg *SubsiteGroupConfig
+	if nameRepo, ok := repo.(subsiteGroupDisplayNameRepository); ok {
+		cfg, err = nameRepo.UpsertGroupDisplayName(ctx, subsite.ID, groupID, sanitizedName, floor)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		existing, getErr := repo.GetGroupConfig(ctx, subsite.ID, groupID)
+		if getErr != nil && !errors.Is(getErr, ErrSubsiteNotFound) {
+			return nil, getErr
+		}
+		if existing != nil {
+			copied := *existing
+			copied.DisplayName = sanitizedName
+			cfg = &copied
+		} else {
+			cfg = &SubsiteGroupConfig{
+				SubsiteID:      subsite.ID,
+				GroupID:        groupID,
+				Enabled:        false,
+				DisplayName:    sanitizedName,
+				Description:    "",
+				RateMultiplier: floor,
+				SortOrder:      0,
+			}
+		}
+		if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
+			return nil, err
+		}
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+
+	displayName := cfg.DisplayName
+	if displayName == "" {
+		displayName = target.Name
+	}
+	updatedAt := cfg.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	return &SubsiteOwnerGroupView{
+		GroupID:             target.ID,
+		GroupName:           target.Name,
+		Platform:            target.Platform,
+		FloorRateMultiplier: floor,
+		MaxRateMultiplier:   0,
+		RateMultiplier:      ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, 0),
+		Enabled:             cfg.Enabled,
+		Configured:          true,
+		DisplayName:         displayName,
+		Description:         cfg.Description,
+		SortOrder:           cfg.SortOrder,
+		UpdatedAt:           &updatedAt,
+	}, nil
+}
+
+func (s *SubsiteConsoleService) BatchUpdateOwnerGroups(ctx context.Context, subsite *Subsite, items []SubsiteOwnerGroupBatchUpdateItem) error {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if len(items) == 0 {
+		return infraerrors.BadRequest("EMPTY_BATCH", "items must not be empty")
+	}
+	if len(items) > subsiteMaxGroupBatchSize {
+		return infraerrors.BadRequest("BATCH_TOO_LARGE", fmt.Sprintf("items count exceeds maximum %d", subsiteMaxGroupBatchSize))
+	}
+
+	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
+	if err != nil {
+		return err
+	}
+	distByID := make(map[int64]SubsiteDistributableGroup, len(distGroups))
+	for _, g := range distGroups {
+		distByID[g.ID] = g
+	}
+
+	var (
+		existingByGroup     map[int64]SubsiteGroupConfig
+		hasExistingSnapshot bool
+	)
+	if s.groupPriceChangeNotifier != nil {
+		if existingCfgs, cfgErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID); cfgErr != nil {
+			slog.Warn("subsite batch group update: failed to snapshot prior configs for group watch",
+				"subsite_id", subsite.ID, "error", cfgErr)
+		} else {
+			existingByGroup = make(map[int64]SubsiteGroupConfig, len(existingCfgs))
+			for _, ec := range existingCfgs {
+				existingByGroup[ec.GroupID] = ec
+			}
+			hasExistingSnapshot = true
+		}
+	}
+
+	seen := make(map[int64]struct{}, len(items))
+	cfgs := make([]*SubsiteGroupConfig, 0, len(items))
+	pendingPriceChanges := make([]SubsiteGroupPriceChangeInput, 0)
+	for _, item := range items {
+		if item.GroupID <= 0 {
+			return ErrSubsiteGroupNotDistributable
+		}
+		if _, dup := seen[item.GroupID]; dup {
+			return infraerrors.BadRequest("DUPLICATE_GROUP_ID", fmt.Sprintf("duplicate group_id %d in batch", item.GroupID))
+		}
+		seen[item.GroupID] = struct{}{}
+
+		target, ok := distByID[item.GroupID]
+		if !ok {
+			return ErrSubsiteGroupNotDistributable
+		}
+		floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
+		if math.IsNaN(item.RateMultiplier) || math.IsInf(item.RateMultiplier, 0) ||
+			item.RateMultiplier < floor-1e-9 || item.RateMultiplier <= 0 ||
+			item.RateMultiplier > subsiteMaxDBRateMultiplier {
+			return ErrSubsiteRateOutOfBounds
+		}
+		cfg := &SubsiteGroupConfig{
+			SubsiteID:      subsite.ID,
+			GroupID:        item.GroupID,
+			Enabled:        item.Enabled,
+			DisplayName:    SanitizeSubsitePlainText(item.DisplayName, 120),
+			Description:    SanitizeSubsitePlainText(item.Description, 500),
+			RateMultiplier: item.RateMultiplier,
+			SortOrder:      item.SortOrder,
+		}
+		cfgs = append(cfgs, cfg)
+		if hasExistingSnapshot {
+			if change, shouldNotify := computeSubsiteGroupPriceChange(subsite, target, existingByGroup, cfg, floor, 0); shouldNotify {
+				pendingPriceChanges = append(pendingPriceChanges, change)
+			}
+		}
+	}
+
+	if batchRepo, ok := repo.(subsiteBatchGroupRepository); ok {
+		if err := batchRepo.BatchUpsertGroupConfigs(ctx, cfgs); err != nil {
+			return err
+		}
+	} else {
+		for _, cfg := range cfgs {
+			if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
+				return err
+			}
+		}
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	if len(pendingPriceChanges) > 0 {
+		committedAt := time.Now().UTC()
+		cfgUpdatedAt := make(map[int64]time.Time, len(cfgs))
+		for _, cfg := range cfgs {
+			if !cfg.UpdatedAt.IsZero() {
+				cfgUpdatedAt[cfg.GroupID] = cfg.UpdatedAt
+			}
+		}
+		for i := range pendingPriceChanges {
+			if ts, ok := cfgUpdatedAt[pendingPriceChanges[i].GroupID]; ok {
+				pendingPriceChanges[i].UpdatedAt = ts
+			} else {
+				pendingPriceChanges[i].UpdatedAt = committedAt
+			}
+		}
+		s.dispatchSubsiteGroupPriceChanges(ctx, pendingPriceChanges)
+	}
+	return nil
+}
+
+// --- Owner Announcements (strictly scoped to subsite_id) ---
+
+func (s *SubsiteConsoleService) ListOwnerAnnouncements(ctx context.Context, subsite *Subsite, params pagination.PaginationParams, status, search string) ([]Announcement, *pagination.PaginationResult, error) {
+	if s == nil || s.announcementSvc == nil || subsite == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	sid := subsite.ID
+	return s.announcementSvc.List(ctx, params, AnnouncementListFilters{
+		Status:    strings.TrimSpace(status),
+		Search:    strings.TrimSpace(search),
+		SubsiteID: &sid,
+	})
+}
+
+func (s *SubsiteConsoleService) CreateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID int64, input *CreateAnnouncementInput) (*Announcement, error) {
+	if s == nil || s.announcementSvc == nil || subsite == nil || input == nil {
+		return nil, ErrServiceUnavailable
+	}
+	cleanTitle := SanitizeSubsitePlainText(input.Title, 200)
+	if cleanTitle == "" {
+		return nil, ErrAnnouncementInvalidTitle
+	}
+	cleanContent := SanitizeSubsitePlainText(input.Content, 10000)
+	if cleanContent == "" {
+		return nil, ErrAnnouncementContentRequired
+	}
+	sid := subsite.ID
+	aid := actorID
+	scoped := *input
+	scoped.Title = cleanTitle
+	scoped.Content = cleanContent
+	scoped.SubsiteID = &sid
+	scoped.ShowOnSubsites = false
+	scoped.ActorID = &aid
+	return s.announcementSvc.Create(ctx, &scoped)
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerAnnouncement(ctx context.Context, subsite *Subsite, actorID, announcementID int64, input *UpdateAnnouncementInput) (*Announcement, error) {
+	if s == nil || s.announcementSvc == nil || subsite == nil || input == nil {
+		return nil, ErrServiceUnavailable
+	}
+	existing, err := s.announcementSvc.GetByID(ctx, announcementID)
+	if err != nil {
+		return nil, err
+	}
+	if existing == nil || existing.SubsiteID == nil || *existing.SubsiteID != subsite.ID {
+		return nil, ErrAnnouncementNotFound
+	}
+	aid := actorID
+	showFalse := false
+	scoped := *input
+	if input.Title != nil {
+		cleanTitle := SanitizeSubsitePlainText(*input.Title, 200)
+		if cleanTitle == "" {
+			return nil, ErrAnnouncementInvalidTitle
+		}
+		scoped.Title = &cleanTitle
+	}
+	if input.Content != nil {
+		cleanContent := SanitizeSubsitePlainText(*input.Content, 10000)
+		if cleanContent == "" {
+			return nil, ErrAnnouncementContentRequired
+		}
+		scoped.Content = &cleanContent
+	}
+	scoped.ActorID = &aid
+	scoped.ShowOnSubsites = &showFalse
+	return s.announcementSvc.Update(ctx, announcementID, &scoped)
+}
+
+func (s *SubsiteConsoleService) DeleteOwnerAnnouncement(ctx context.Context, subsite *Subsite, announcementID int64) error {
+	if s == nil || s.announcementSvc == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	existing, err := s.announcementSvc.GetByID(ctx, announcementID)
+	if err != nil {
+		return err
+	}
+	if existing == nil || existing.SubsiteID == nil || *existing.SubsiteID != subsite.ID {
+		return ErrAnnouncementNotFound
+	}
+	return s.announcementSvc.Delete(ctx, announcementID)
+}
+
+// --- Owner Downstream User Management ---
+
+// ensureNonAdminSubsiteTarget blocks subsite owners from mutating platform admin
+// accounts (even if an admin carries a matching subsite_id), themselves, or any
+// user who owns another subsite (H-3).
+func (s *SubsiteConsoleService) ensureNonAdminSubsiteTarget(ctx context.Context, subsite *Subsite, targetUserID int64) error {
+	if targetUserID <= 0 || subsite == nil || targetUserID == subsite.OwnerUserID {
+		return ErrSubsiteUserNotMember
+	}
+	if s.userRepo != nil {
+		u, err := s.userRepo.GetByID(ctx, targetUserID)
+		if err != nil {
+			return err
+		}
+		if u == nil || u.HasAdminAccess() || u.SubsiteID == nil || *u.SubsiteID != subsite.ID {
+			return ErrSubsiteUserNotMember
+		}
+	}
+	if s.subsiteService != nil {
+		ownedID, ownedErr := s.subsiteService.GetOwnedSubsiteIDCached(ctx, targetUserID)
+		if ownedErr != nil {
+			return ownedErr
+		}
+		if ownedID != nil && *ownedID > 0 {
+			return ErrSubsiteUserNotMember
+		}
+	}
+	return nil
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerUserStatus(ctx context.Context, subsite *Subsite, targetUserID int64, status string) (*SubsiteUserSummary, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	status = strings.TrimSpace(strings.ToLower(status))
+	if status != StatusActive && status != StatusDisabled {
+		return nil, infraerrors.BadRequest("INVALID_USER_STATUS", "status must be active or disabled")
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	if err := repo.UpdateSubsiteUserStatus(ctx, subsite.ID, targetUserID, status); err != nil {
+		return nil, err
+	}
+	if status == StatusDisabled {
+		s.revokeUserAccessEverywhere(ctx, targetUserID, "subsite_owner_disable_user")
+	} else {
+		s.invalidateAuthCache(ctx, targetUserID)
+	}
+	return s.GetOwnerUser(ctx, subsite, targetUserID)
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerUserAllowedGroups(ctx context.Context, subsite *Subsite, targetUserID int64, allowedGroups *[]int64) (*SubsiteUserSummary, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	var groupIDs []int64
+	restrictPublic := false
+	if allowedGroups != nil {
+		restrictPublic = true
+		assignableGroups, err := s.listOwnerAssignableGroups(ctx, subsite)
+		if err != nil {
+			return nil, err
+		}
+		assignableSet := make(map[int64]struct{}, len(assignableGroups))
+		for _, ag := range assignableGroups {
+			assignableSet[ag.ID] = struct{}{}
+		}
+		seen := make(map[int64]struct{}, len(*allowedGroups))
+		for _, gid := range *allowedGroups {
+			if _, ok := assignableSet[gid]; !ok {
+				return nil, ErrSubsiteGroupNotDistributable
+			}
+			if _, dup := seen[gid]; dup {
+				continue
+			}
+			seen[gid] = struct{}{}
+			groupIDs = append(groupIDs, gid)
+		}
+	}
+	if err := repo.SetSubsiteUserAllowedGroups(ctx, subsite.ID, targetUserID, groupIDs, restrictPublic); err != nil {
+		return nil, err
+	}
+	s.invalidateAuthCache(ctx, targetUserID)
+	return s.GetOwnerUser(ctx, subsite, targetUserID)
+}
+
+func (s *SubsiteConsoleService) SetOwnerUserGroupRate(ctx context.Context, subsite *Subsite, targetUserID, groupID int64, rateMultiplier float64) (*SubsiteUserGroupRate, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return nil, err
+	}
+	assignableGroups, err := s.listOwnerAssignableGroups(ctx, subsite)
+	if err != nil {
+		return nil, err
+	}
+	var target *subsiteOwnerAssignableGroup
+	for i := range assignableGroups {
+		if assignableGroups[i].ID == groupID {
+			target = &assignableGroups[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, ErrSubsiteGroupNotDistributable
+	}
+	if target.IsSelfOperated {
+		if math.IsNaN(rateMultiplier) || math.IsInf(rateMultiplier, 0) ||
+			rateMultiplier <= 0 || rateMultiplier > subsiteMaxDBRateMultiplier {
+			return nil, ErrSubsiteRateOutOfBounds
+		}
+	} else {
+		floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
+		if math.IsNaN(rateMultiplier) || math.IsInf(rateMultiplier, 0) ||
+			rateMultiplier < floor-1e-9 || rateMultiplier <= 0 ||
+			rateMultiplier > subsiteMaxDBRateMultiplier {
+			return nil, ErrSubsiteRateOutOfBounds
+		}
+	}
+
+	rate := &SubsiteUserGroupRate{
+		SubsiteID:      subsite.ID,
+		UserID:         targetUserID,
+		GroupID:        groupID,
+		RateMultiplier: rateMultiplier,
+	}
+	if err := repo.UpsertUserGroupRate(ctx, rate); err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, targetUserID)
+	return rate, nil
+}
+
+func (s *SubsiteConsoleService) DeleteOwnerUserGroupRate(ctx context.Context, subsite *Subsite, targetUserID, groupID int64) error {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return err
+	}
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return err
+	}
+	if err := repo.DeleteUserGroupRate(ctx, subsite.ID, targetUserID, groupID); err != nil {
+		return err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, targetUserID)
+	return nil
+}
+
+// --- Downstream Password Reset (Tier 4, Step-Up Gated) ---
+
+type SubsitePasswordResetResult struct {
+	Message         string
+	ResetURL        string
+	TempPassword    string
+	EmailSent       bool
+	SessionsRevoked bool
+}
+
+func (s *SubsiteConsoleService) ResetOwnerUserPassword(
+	ctx context.Context,
+	subsite *Subsite,
+	targetUserID int64,
+	mode, reason, locale string,
+) (*SubsitePasswordResetResult, error) {
+	repo := s.repo()
+	if repo == nil || s.userRepo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	mode = strings.TrimSpace(strings.ToLower(mode))
+	if mode != "reset_link" {
+		return nil, infraerrors.BadRequest("INVALID_RESET_MODE", "only reset_link mode is supported for subsite owners")
+	}
+	cleanReason := SanitizeSubsitePlainText(reason, 500)
+	if cleanReason == "" {
+		return nil, infraerrors.BadRequest("RESET_REASON_REQUIRED", "reason is required")
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	// Verify downstream membership via scoped SQL first.
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return nil, err
+	}
+	user, err := s.userRepo.GetByID(ctx, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.SubsiteID == nil || *user.SubsiteID != subsite.ID || user.HasAdminAccess() || user.ID == subsite.OwnerUserID {
+		return nil, ErrSubsiteUserNotMember
+	}
+
+	resetBaseURL := ""
+	primaryDomain := ""
+	if primaryDom, pErr := repo.GetPrimaryActiveDomain(ctx, subsite.ID); pErr == nil && strings.TrimSpace(primaryDom) != "" {
+		primaryDomain = strings.TrimSpace(primaryDom)
+		resetBaseURL = "https://" + primaryDomain
+	}
+
+	siteName := strings.TrimSpace(subsite.SiteName)
+	if siteName == "" {
+		siteName = primaryDomain
+	}
+	if siteName == "" {
+		siteName = defaultSiteName
+	}
+
+	subsiteCtx := ctx
+	if tenant, ok := s.subsiteService.GetActiveTenantByID(ctx, subsite.ID); ok && tenant != nil {
+		subsiteCtx = WithSubsiteTenant(ctx, tenant)
+	} else if subsite.Status == SubsiteStatusActive {
+		domainStatus := ""
+		if primaryDomain != "" {
+			domainStatus = SubsiteDomainStatusActive
+		}
+		subsiteCtx = WithSubsiteTenant(ctx, subsite.ToTenant(primaryDomain, domainStatus))
+	}
+
+	if s.emailService == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if resetBaseURL == "" {
+		return nil, infraerrors.BadRequest("SUBSITE_ORIGIN_UNAVAILABLE", "no active subsite domain configured for reset link")
+	}
+	// H-3 / Account-takeover hardening: Deliver reset link via email ONLY (passing user.ID for
+	// subsite branding and enforcing cooldown); NEVER return plaintext credentials or reset tokens to the subsite owner.
+	if linkErr := s.emailService.SendPasswordResetLinkForSubsiteUser(subsiteCtx, user.ID, user.Email, siteName, resetBaseURL+"/reset-password", locale); linkErr != nil {
+		return nil, linkErr
+	}
+	s.revokeUserAccessEverywhere(ctx, user.ID, "subsite_owner_password_reset_link")
+	return &SubsitePasswordResetResult{
+		Message:         "Password reset link sent via email and existing sessions revoked.",
+		ResetURL:        "",
+		TempPassword:    "",
+		EmailSent:       true,
+		SessionsRevoked: true,
+	}, nil
+}
+
+// --- Downstream API Keys (Strictly Masked, Disable Only) ---
+
+func (s *SubsiteConsoleService) ListOwnerUserAPIKeys(ctx context.Context, subsite *Subsite, targetUserID int64) ([]APIKey, error) {
+	repo := s.repo()
+	if repo == nil || s.apiKeyRepo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return nil, err
+	}
+	keys, _, err := s.apiKeyRepo.ListByUserID(ctx, targetUserID, pagination.PaginationParams{Page: 1, PageSize: 200}, APIKeyListFilters{})
+	if err != nil {
+		return nil, err
+	}
+	// Defense-in-depth: strip any plaintext Key field before returning.
+	for i := range keys {
+		keys[i].Key = ""
+	}
+	return keys, nil
+}
+
+func (s *SubsiteConsoleService) DisableOwnerUserAPIKey(ctx context.Context, subsite *Subsite, targetUserID, keyID int64) error {
+	repo := s.repo()
+	if repo == nil || s.apiKeyRepo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return err
+	}
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return err
+	}
+	key, err := s.apiKeyRepo.GetByID(ctx, keyID)
+	if err != nil {
+		return err
+	}
+	if key == nil || key.UserID != targetUserID {
+		return ErrAPIKeyNotFound
+	}
+	key.Status = StatusAPIKeyDisabled
+	if err := s.apiKeyRepo.Update(ctx, key, APIKeyUpdateFields{Status: true}); err != nil {
+		return err
+	}
+	if s.authCache != nil {
+		if key.KeyHash != "" {
+			s.authCache.InvalidateAuthCacheByHash(ctx, key.KeyHash)
+		} else {
+			s.authCache.InvalidateAuthCacheForAPIKey(ctx, key)
+		}
+		s.authCache.InvalidateAuthCacheByUserID(ctx, targetUserID)
+	}
+	return nil
+}
+
+// --- Wallet, Commission Transfer, Sub-User Balance Transfer & Redeem Codes ---
+
+type SubsiteCommissionTransferResult struct {
+	TransferredAmount   float64
+	AvailableCommission float64
+	OwnerBalance        float64
+}
+
+func (s *SubsiteConsoleService) TransferCommissionToOwnerBalance(ctx context.Context, subsite *Subsite, amountOpt *float64) (*SubsiteCommissionTransferResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	wallet, err := repo.EnsureWallet(ctx, subsite.ID)
+	if err != nil {
+		return nil, err
+	}
+	if wallet.DebtBalance > 0 {
+		return nil, infraerrors.BadRequest("SUBSITE_DEBT_OUTSTANDING", "cannot transfer commission while debt balance is outstanding")
+	}
+	amtFloat := wallet.AvailableCommission
+	if amountOpt != nil {
+		if math.IsNaN(*amountOpt) || math.IsInf(*amountOpt, 0) || *amountOpt <= 0 || *amountOpt > SubsiteMaxMonetaryAmount {
+			return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount must be positive and within allowed bounds")
+		}
+		amtFloat = *amountOpt
+	} else if math.IsNaN(amtFloat) || math.IsInf(amtFloat, 0) || amtFloat > SubsiteMaxMonetaryAmount {
+		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount exceeds allowed bounds")
+	}
+	amtDec := decimal.NewFromFloat(amtFloat).Truncate(8)
+	if amtDec.LessThanOrEqual(decimal.Zero) {
+		return nil, ErrSubsiteInsufficientBalance
+	}
+
+	refID := fmt.Sprintf("subsite-comm-bal:%d:%s", subsite.ID, subsiteRandomHex(8))
+	if err := repo.TransferCommissionToOwnerBalanceAtomic(ctx, subsite.ID, subsite.OwnerUserID, amtDec, refID); err != nil {
+		return nil, err
+	}
+
+	transferred, _ := amtDec.Float64()
+	syncCommittedLiveBalanceAdjustment(s.billingCache, subsite.OwnerUserID, refID, transferred)
+	s.invalidateAuthCache(ctx, subsite.OwnerUserID)
+
+	updatedWallet, _ := repo.GetWalletBySubsiteID(ctx, subsite.ID)
+	var avail float64
+	if updatedWallet != nil {
+		avail = updatedWallet.AvailableCommission
+	}
+	var ownerBal float64
+	if s.userRepo != nil {
+		if owner, oErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID); oErr == nil && owner != nil {
+			ownerBal = owner.Balance
+		}
+	}
+	return &SubsiteCommissionTransferResult{
+		TransferredAmount:   transferred,
+		AvailableCommission: avail,
+		OwnerBalance:        ownerBal,
+	}, nil
+}
+
+type SubsiteBalanceTransferResult struct {
+	TransferID               int64
+	UserID                   int64
+	Amount                   float64
+	UserBalanceAfter         float64
+	OwnerBalanceAfter        *float64
+	AvailableCommissionAfter *float64
+}
+
+func (s *SubsiteConsoleService) TransferOwnerToSubUser(
+	ctx context.Context,
+	subsite *Subsite,
+	targetUserID int64,
+	amount float64,
+	fundingSource, notes string,
+) (*SubsiteBalanceTransferResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	fundingSource = strings.TrimSpace(strings.ToLower(fundingSource))
+	if fundingSource != "balance" && fundingSource != "commission" {
+		return nil, infraerrors.BadRequest("INVALID_FUNDING_SOURCE", "funding_source must be balance or commission")
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+		return nil, err
+	}
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 || amount > SubsiteMaxMonetaryAmount {
+		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount must be positive and within allowed bounds")
+	}
+	amtDec := decimal.NewFromFloat(amount).Truncate(8)
+	if amtDec.LessThanOrEqual(decimal.Zero) {
+		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "amount must be positive")
+	}
+	if fundingSource == "commission" {
+		wallet, wErr := repo.EnsureWallet(ctx, subsite.ID)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if wallet.DebtBalance > 0 {
+			return nil, infraerrors.BadRequest("SUBSITE_DEBT_OUTSTANDING", "cannot spend commission while debt balance is outstanding")
+		}
+	}
+
+	refID := fmt.Sprintf("subsite-xfer:%d:%d:%s", subsite.ID, targetUserID, subsiteRandomHex(8))
+	limitDec := decimal.NewFromFloat(subsite.DailyTransferLimit).Truncate(8)
+	if err := repo.TransferFromOwnerToSubUserAtomic(ctx, SubsiteOwnerTransferInput{
+		SubsiteID:          subsite.ID,
+		OwnerUserID:        subsite.OwnerUserID,
+		TargetUserID:       targetUserID,
+		Amount:             amtDec,
+		FundingSource:      fundingSource,
+		DailyTransferLimit: limitDec,
+		Note:               SanitizeSubsitePlainText(notes, 500),
+		RefID:              refID,
+	}); err != nil {
+		return nil, err
+	}
+
+	amtFloat, _ := amtDec.Float64()
+	syncCommittedLiveBalanceAdjustment(s.billingCache, targetUserID, refID+":credit", amtFloat)
+	s.invalidateAuthCache(ctx, targetUserID)
+	if fundingSource == "balance" {
+		syncCommittedLiveBalanceAdjustment(s.billingCache, subsite.OwnerUserID, refID+":debit", -amtFloat)
+		s.invalidateAuthCache(ctx, subsite.OwnerUserID)
+	}
+
+	res := &SubsiteBalanceTransferResult{
+		TransferID: time.Now().UTC().UnixNano() / int64(time.Millisecond),
+		UserID:     targetUserID,
+		Amount:     amtFloat,
+	}
+	if s.userRepo != nil {
+		if target, tErr := s.userRepo.GetByID(ctx, targetUserID); tErr == nil && target != nil {
+			res.UserBalanceAfter = target.Balance
+		}
+		if owner, oErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID); oErr == nil && owner != nil {
+			bal := owner.Balance
+			res.OwnerBalanceAfter = &bal
+		}
+	}
+	if w, wErr := repo.GetWalletBySubsiteID(ctx, subsite.ID); wErr == nil && w != nil {
+		avail := w.AvailableCommission
+		res.AvailableCommissionAfter = &avail
+	}
+	return res, nil
+}
+
+type SubsiteIssueRedeemResult struct {
+	Codes                        []RedeemCode
+	TotalDeducted                float64
+	FundingSource                string
+	RemainingOwnerBalance        *float64
+	RemainingAvailableCommission *float64
+}
+
+func (s *SubsiteConsoleService) IssueOwnerRedeemCodes(
+	ctx context.Context,
+	subsite *Subsite,
+	unitValue float64,
+	count int,
+	fundingSource, notes string,
+	expiresInDays int,
+) (*SubsiteIssueRedeemResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	fundingSource = strings.TrimSpace(strings.ToLower(fundingSource))
+	if fundingSource != "balance" && fundingSource != "commission" {
+		return nil, infraerrors.BadRequest("INVALID_FUNDING_SOURCE", "funding_source must be balance or commission")
+	}
+	if count <= 0 || count > subsiteMaxRedeemBatchCount {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_COUNT", fmt.Sprintf("count must be between 1 and %d", subsiteMaxRedeemBatchCount))
+	}
+	if math.IsNaN(unitValue) || math.IsInf(unitValue, 0) || unitValue <= 0 || unitValue > SubsiteMaxMonetaryAmount {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "value must be positive and within allowed bounds")
+	}
+	unitDec := decimal.NewFromFloat(unitValue).Truncate(8)
+	if unitDec.LessThanOrEqual(decimal.Zero) {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "value must be positive")
+	}
+	if unitDec.Mul(decimal.NewFromInt(int64(count))).GreaterThan(decimal.NewFromFloat(SubsiteMaxMonetaryAmount)) {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "total redeem value exceeds allowed bounds")
+	}
+	if fundingSource == "commission" {
+		wallet, wErr := repo.EnsureWallet(ctx, subsite.ID)
+		if wErr != nil {
+			return nil, wErr
+		}
+		if wallet.DebtBalance > 0 {
+			return nil, infraerrors.BadRequest("SUBSITE_DEBT_OUTSTANDING", "cannot spend commission while debt balance is outstanding")
+		}
+	}
+
+	var expiresAt *time.Time
+	if expiresInDays > 0 {
+		if expiresInDays > 3650 {
+			return nil, infraerrors.BadRequest("INVALID_EXPIRES_IN_DAYS", "expires_in_days must be <= 3650")
+		}
+		t := time.Now().UTC().AddDate(0, 0, expiresInDays)
+		expiresAt = &t
+	}
+	cleanNotes := SanitizeSubsitePlainText(notes, 500)
+	unitFloat, _ := unitDec.Float64()
+
+	codes := make([]RedeemCode, 0, count)
+	for i := 0; i < count; i++ {
+		codeStr, genErr := generateSubsiteRedeemCode()
+		if genErr != nil {
+			return nil, fmt.Errorf("generate redeem code: %w", genErr)
+		}
+		sid := subsite.ID
+		codes = append(codes, RedeemCode{
+			Code:      codeStr,
+			Type:      RedeemTypeBalance,
+			Value:     unitFloat,
+			Status:    StatusUnused,
+			Notes:     cleanNotes,
+			SubsiteID: &sid,
+			ExpiresAt: expiresAt,
+		})
+	}
+
+	refID := fmt.Sprintf("subsite-redeem:%d:%s", subsite.ID, subsiteRandomHex(8))
+	limitDec := decimal.NewFromFloat(subsite.DailyTransferLimit).Truncate(8)
+	if err := repo.IssueSubsiteRedeemCodesAtomic(ctx, SubsiteIssueRedeemCodesInput{
+		SubsiteID:          subsite.ID,
+		OwnerUserID:        subsite.OwnerUserID,
+		UnitValue:          unitDec,
+		Codes:              codes,
+		FundingSource:      fundingSource,
+		DailyTransferLimit: limitDec,
+		Note:               cleanNotes,
+		RefID:              refID,
+	}); err != nil {
+		return nil, err
+	}
+
+	totalDec := unitDec.Mul(decimal.NewFromInt(int64(count))).Truncate(8)
+	totalFloat, _ := totalDec.Float64()
+	if fundingSource == "balance" {
+		syncCommittedLiveBalanceAdjustment(s.billingCache, subsite.OwnerUserID, refID, -totalFloat)
+		s.invalidateAuthCache(ctx, subsite.OwnerUserID)
+	}
+
+	res := &SubsiteIssueRedeemResult{
+		Codes:         codes,
+		TotalDeducted: totalFloat,
+		FundingSource: fundingSource,
+	}
+	if s.userRepo != nil {
+		if owner, oErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID); oErr == nil && owner != nil {
+			bal := owner.Balance
+			res.RemainingOwnerBalance = &bal
+		}
+	}
+	if w, wErr := repo.GetWalletBySubsiteID(ctx, subsite.ID); wErr == nil && w != nil {
+		avail := w.AvailableCommission
+		res.RemainingAvailableCommission = &avail
+	}
+	return res, nil
+}
+
+type subsiteAtomicRedeemCodeRevoker interface {
+	RevokeUnusedSubsiteRedeemCodeWithTargetAtomic(ctx context.Context, subsiteID, ownerUserID, codeID int64, refID string) (refunded decimal.Decimal, refundTarget string, err error)
+}
+
+func (s *SubsiteConsoleService) RevokeOwnerRedeemCode(ctx context.Context, subsite *Subsite, codeID int64) (float64, string, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return 0, "", ErrServiceUnavailable
+	}
+	refID := fmt.Sprintf("subsite-redeem-revoke:%d:%d:%s", subsite.ID, codeID, subsiteRandomHex(6))
+	var (
+		refundedDec  decimal.Decimal
+		refundTarget string
+		err          error
+	)
+	if atomicRevoker, ok := repo.(subsiteAtomicRedeemCodeRevoker); ok {
+		refundedDec, refundTarget, err = atomicRevoker.RevokeUnusedSubsiteRedeemCodeWithTargetAtomic(ctx, subsite.ID, subsite.OwnerUserID, codeID, refID)
+	} else {
+		refundTarget, err = repo.GetSubsiteRedeemCodeFundingSource(ctx, subsite.ID, codeID)
+		if err != nil {
+			return 0, "", err
+		}
+		if refundTarget != "balance" && refundTarget != "commission" {
+			return 0, "", infraerrors.BadRequest("INVALID_REDEEM_FUNDING_SOURCE", "redeem code has unrecognized funding source")
+		}
+		refundedDec, err = repo.RevokeUnusedSubsiteRedeemCodeAtomic(ctx, subsite.ID, subsite.OwnerUserID, codeID, refundTarget, refID)
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	refundedFloat, _ := refundedDec.Float64()
+	if refundTarget == "balance" && refundedFloat > 0 {
+		syncCommittedLiveBalanceAdjustment(s.billingCache, subsite.OwnerUserID, refID, refundedFloat)
+		s.invalidateAuthCache(ctx, subsite.OwnerUserID)
+	}
+	return refundedFloat, refundTarget, nil
+}
+
+// SubsiteIssueBonusRedeemResult holds generated zero-cost bonus codes (returned once at creation).
+type SubsiteIssueBonusRedeemResult struct {
+	Codes []RedeemCode
+	Count int
+	Value float64
+}
+
+// SubsiteUserBonusOverview returns a subsite user's isolated bonus wallet totals and ledger slice.
+type SubsiteUserBonusOverview struct {
+	SubsiteID     int64
+	Balance       float64
+	TotalRedeemed float64
+	TotalConsumed float64
+	Ledger        []SubsiteBonusLedgerEntry
+	Pagination    *pagination.PaginationResult
+}
+
+func (s *SubsiteConsoleService) IssueOwnerBonusRedeemCodes(
+	ctx context.Context,
+	subsite *Subsite,
+	unitValue float64,
+	count int,
+	notes string,
+	expiresAt *time.Time,
+) (*SubsiteIssueBonusRedeemResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	bonusRedeemRepo, ok := repo.(SubsiteBonusRedeemRepository)
+	if !ok {
+		return nil, ErrServiceUnavailable
+	}
+	if count <= 0 || count > subsiteMaxRedeemBatchCount {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_COUNT", fmt.Sprintf("count must be between 1 and %d", subsiteMaxRedeemBatchCount))
+	}
+	if math.IsNaN(unitValue) || math.IsInf(unitValue, 0) || unitValue <= 0 || unitValue > SubsiteMaxMonetaryAmount {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "value must be positive and within allowed bounds")
+	}
+	unitDec := decimal.NewFromFloat(unitValue).Truncate(8)
+	if unitDec.LessThanOrEqual(decimal.Zero) {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "value must be positive")
+	}
+	if unitDec.Mul(decimal.NewFromInt(int64(count))).GreaterThan(decimal.NewFromFloat(SubsiteMaxMonetaryAmount)) {
+		return nil, infraerrors.BadRequest("INVALID_REDEEM_VALUE", "total redeem value exceeds allowed bounds")
+	}
+	var cleanExpiresAt *time.Time
+	if expiresAt != nil && !expiresAt.IsZero() {
+		utc := expiresAt.UTC()
+		if !utc.After(time.Now().UTC()) {
+			return nil, infraerrors.BadRequest("INVALID_EXPIRES_AT", "expires_at must be in the future")
+		}
+		cleanExpiresAt = &utc
+	}
+	cleanNotes := SanitizeSubsitePlainText(notes, 500)
+	unitFloat, _ := unitDec.Float64()
+
+	codes := make([]RedeemCode, 0, count)
+	for i := 0; i < count; i++ {
+		codeStr, genErr := generateSubsiteBonusRedeemCode()
+		if genErr != nil {
+			return nil, fmt.Errorf("generate bonus redeem code: %w", genErr)
+		}
+		sid := subsite.ID
+		codes = append(codes, RedeemCode{
+			Code:      codeStr,
+			Type:      RedeemTypeSubsiteBonus,
+			Value:     unitFloat,
+			Status:    StatusUnused,
+			Notes:     cleanNotes,
+			SubsiteID: &sid,
+			ExpiresAt: cleanExpiresAt,
+		})
+	}
+
+	refID := fmt.Sprintf("subsite-bonus:%d:%s", subsite.ID, subsiteRandomHex(8))
+	if err := bonusRedeemRepo.IssueSubsiteBonusRedeemCodesAtomic(ctx, SubsiteIssueBonusRedeemCodesInput{
+		SubsiteID: subsite.ID,
+		UnitValue: unitDec,
+		Codes:     codes,
+		Note:      cleanNotes,
+		RefID:     refID,
+	}); err != nil {
+		return nil, err
+	}
+	return &SubsiteIssueBonusRedeemResult{
+		Codes: codes,
+		Count: len(codes),
+		Value: unitFloat,
+	}, nil
+}
+
+func (s *SubsiteConsoleService) ListOwnerBonusRedeemCodes(
+	ctx context.Context,
+	subsite *Subsite,
+	filter SubsiteRedeemCodeFilter,
+) ([]SubsiteRedeemCodeSummary, *pagination.PaginationResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	filter.CodeType = RedeemTypeSubsiteBonus
+	filter.ExcludeCodeType = ""
+	return repo.ListSubsiteRedeemCodes(ctx, subsite.ID, filter)
+}
+
+func (s *SubsiteConsoleService) RevokeOwnerBonusRedeemCode(
+	ctx context.Context,
+	subsite *Subsite,
+	codeID int64,
+) (*SubsiteRedeemCodeSummary, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	bonusRedeemRepo, ok := repo.(SubsiteBonusRedeemRepository)
+	if !ok {
+		return nil, ErrServiceUnavailable
+	}
+	return bonusRedeemRepo.RevokeUnusedSubsiteBonusRedeemCodeAtomic(ctx, subsite.ID, codeID)
+}
+
+func (s *SubsiteConsoleService) GetUserSubsiteBonusOverview(
+	ctx context.Context,
+	userID int64,
+	params pagination.PaginationParams,
+) (*SubsiteUserBonusOverview, error) {
+	if s == nil || s.userRepo == nil || s.subsiteService == nil {
+		return nil, ErrServiceUnavailable
+	}
+	bonusRepo := s.subsiteService.BonusRepository()
+	if bonusRepo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
+		return nil, infraerrors.Forbidden("SUBSITE_USER_REQUIRED", "bonus wallet is not available for this account")
+	}
+	subsiteID := *user.SubsiteID
+	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.ID > 0 && tenant.ID != subsiteID {
+		return nil, ErrRedeemCodeSubsiteMismatch
+	}
+	wallet, err := bonusRepo.GetWallet(ctx, subsiteID, userID)
+	if err != nil {
+		return nil, err
+	}
+	entries, pageRes, err := bonusRepo.ListLedger(ctx, SubsiteBonusLedgerFilter{
+		SubsiteID: subsiteID,
+		UserID:    userID,
+		Params:    params,
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := &SubsiteUserBonusOverview{
+		SubsiteID:  subsiteID,
+		Ledger:     entries,
+		Pagination: pageRes,
+	}
+	if wallet != nil {
+		out.Balance, _ = wallet.Balance.Float64()
+		out.TotalRedeemed, _ = wallet.TotalRedeemed.Float64()
+		out.TotalConsumed, _ = wallet.TotalConsumed.Float64()
+	}
+	return out, nil
+}
+
+// --- Owner Tickets ---
+
+func normalizeSubsiteTicketMessageContent(raw string, hasAttachments bool) (string, bool, error) {
+	if !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
+		return "", false, infraerrors.BadRequest("TICKET_CONTENT_REQUIRED", "content is invalid")
+	}
+	if strings.TrimSpace(raw) == "" {
+		if hasAttachments {
+			return TicketImageOnlyContent, true, nil
+		}
+		return "", false, infraerrors.BadRequest("TICKET_CONTENT_REQUIRED", "content is required")
+	}
+	cleaned := SanitizeSubsitePlainText(raw, 4000)
+	if cleaned == "" {
+		return "", false, infraerrors.BadRequest("TICKET_CONTENT_REQUIRED", "content is required")
+	}
+	return cleaned, false, nil
+}
+
+func (s *SubsiteConsoleService) CreateOwnerTicket(ctx context.Context, subsite *Subsite, subject, content, priority string) (*SubsiteTicketDetail, error) {
+	return s.CreateOwnerTicketWithAttachments(ctx, subsite, subject, content, priority, nil)
+}
+
+func (s *SubsiteConsoleService) CreateOwnerTicketWithAttachments(ctx context.Context, subsite *Subsite, subject, content, priority string, attachmentIDs []int64) (*SubsiteTicketDetail, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	normalizedIDs, err := ticketNormalizeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return nil, err
+	}
+	cleanSubject := SanitizeSubsitePlainText(subject, 200)
+	if cleanSubject == "" {
+		return nil, infraerrors.BadRequest("TICKET_CONTENT_REQUIRED", "subject and content are required")
+	}
+	cleanContent, imageOnly, err := normalizeSubsiteTicketMessageContent(content, len(normalizedIDs) > 0)
+	if err != nil {
+		return nil, err
+	}
+	dbPriority := normalizeSubsiteTicketPriority(priority)
+	if len(normalizedIDs) > 0 {
+		attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
+		if !ok {
+			return nil, ErrServiceUnavailable
+		}
+		return attRepo.CreateSubsiteOwnerTicketWithAttachments(ctx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority, normalizedIDs, imageOnly)
+	}
+	return repo.CreateSubsiteOwnerTicket(ctx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority)
+}
+
+func (s *SubsiteConsoleService) ReplyOwnerTicket(ctx context.Context, subsite *Subsite, ticketID int64, content string) (*SubsiteTicketMessageItem, error) {
+	return s.ReplyOwnerTicketWithAttachments(ctx, subsite, ticketID, content, nil)
+}
+
+func (s *SubsiteConsoleService) ReplyOwnerTicketWithAttachments(ctx context.Context, subsite *Subsite, ticketID int64, content string, attachmentIDs []int64) (*SubsiteTicketMessageItem, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	normalizedIDs, err := ticketNormalizeAttachmentIDs(attachmentIDs)
+	if err != nil {
+		return nil, err
+	}
+	cleanContent, imageOnly, err := normalizeSubsiteTicketMessageContent(content, len(normalizedIDs) > 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(normalizedIDs) > 0 {
+		attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
+		if !ok {
+			return nil, ErrServiceUnavailable
+		}
+		return attRepo.ReplySubsiteTicketWithAttachments(ctx, subsite.ID, subsite.OwnerUserID, ticketID, cleanContent, normalizedIDs, imageOnly)
+	}
+	return repo.ReplySubsiteTicket(ctx, subsite.ID, subsite.OwnerUserID, ticketID, cleanContent)
+}
+
+func (s *SubsiteConsoleService) UploadOwnerTicketAttachment(ctx context.Context, subsite *Subsite, in UploadTicketAttachmentInput) (*TicketAttachment, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
+	if !ok {
+		return nil, ErrServiceUnavailable
+	}
+	contentType, width, height, err := detectTicketImage(in.Data)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(in.Data)
+	record := TicketAttachmentRecord{
+		FileName:    sanitizeTicketAttachmentFileName(in.FileName, contentType),
+		ContentType: contentType,
+		SizeBytes:   len(in.Data),
+		Width:       width,
+		Height:      height,
+		SHA256:      hex.EncodeToString(sum[:]),
+		Data:        in.Data,
+	}
+	return attRepo.UploadSubsiteTicketAttachment(ctx, subsite.ID, subsite.OwnerUserID, record)
+}
+
+func (s *SubsiteConsoleService) GetOwnerTicketAttachment(ctx context.Context, subsite *Subsite, ticketID, attachmentID int64) (*TicketAttachmentContent, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if ticketID <= 0 || attachmentID <= 0 {
+		return nil, ticketInvalid("invalid ticket or attachment ID")
+	}
+	attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
+	if !ok {
+		return nil, ErrServiceUnavailable
+	}
+	att, err := attRepo.GetSubsiteTicketAttachment(ctx, subsite.ID, subsite.OwnerUserID, ticketID, attachmentID)
+	if err != nil {
+		return nil, err
+	}
+	if att == nil || !IsAllowedTicketImageContentType(att.ContentType) {
+		return nil, ErrTicketAttachmentNotFound
+	}
+	return att, nil
+}
+
+func (s *SubsiteConsoleService) DeletePendingOwnerTicketAttachment(ctx context.Context, subsite *Subsite, attachmentID int64) error {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if attachmentID <= 0 {
+		return ticketInvalid("invalid attachment ID")
+	}
+	attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
+	if !ok {
+		return ErrServiceUnavailable
+	}
+	return attRepo.DeletePendingSubsiteTicketAttachment(ctx, subsite.ID, subsite.OwnerUserID, attachmentID)
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerTicketStatus(ctx context.Context, subsite *Subsite, ticketID int64, status string) (*Ticket, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	dbStatus, ok := normalizeSubsiteTicketStatus(status)
+	if !ok {
+		return nil, infraerrors.BadRequest("INVALID_TICKET_STATUS", "unsupported ticket status")
+	}
+	return repo.UpdateSubsiteTicketStatus(ctx, subsite.ID, subsite.OwnerUserID, ticketID, dbStatus)
+}
+
+func normalizeSubsiteTicketPriority(raw string) string {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "high":
+		return "high"
+	case "urgent":
+		return "urgent"
+	default:
+		// Map "low", "normal", or empty to valid DB CHECK value "normal".
+		return "normal"
+	}
+}
+
+func normalizeSubsiteTicketStatus(raw string) (string, bool) {
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case "open":
+		return "open", true
+	case "in_progress":
+		return "in_progress", true
+	case "pending", "waiting_user":
+		return "waiting_user", true
+	case "resolved":
+		return "resolved", true
+	case "closed":
+		return "closed", true
+	default:
+		return "", false
+	}
+}
+
+// --- Super-Admin Subsite Operations ---
+
+type AdminSubsiteDetailView struct {
+	Subsite              Subsite
+	Domains              []SubsiteDomain
+	DownstreamUsersCount int64
+	Wallet               SubsiteWallet
+}
+
+type AdminCreateSubsiteInput struct {
+	OwnerUserID          int64
+	SiteName             string
+	InitialDomain        string
+	RebateMode           string
+	MaxMarkupRatio       float64
+	CommissionFreezeDays *int
+	DailyTransferLimit   *float64
+	AutoApproveDomains   *bool
+}
+
+func (s *SubsiteConsoleService) AdminListSubsites(ctx context.Context, filter SubsiteListFilter) ([]AdminSubsiteDetailView, *pagination.PaginationResult, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	items, pageRes, err := repo.ListSubsites(ctx, filter)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(items) == 0 {
+		return []AdminSubsiteDetailView{}, pageRes, nil
+	}
+	ids := make([]int64, len(items))
+	for i := range items {
+		ids[i] = items[i].ID
+	}
+	userCounts, err := repo.CountUsersBySubsiteIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	domainMap, err := repo.ListDomainsBySubsiteIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	walletMap, err := repo.GetWalletsBySubsiteIDs(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	out := make([]AdminSubsiteDetailView, 0, len(items))
+	for i := range items {
+		sub := items[i]
+		domains := domainMap[sub.ID]
+		if domains == nil {
+			domains = []SubsiteDomain{}
+		}
+		out = append(out, AdminSubsiteDetailView{
+			Subsite:              sub,
+			Domains:              domains,
+			DownstreamUsersCount: userCounts[sub.ID],
+			Wallet:               walletMap[sub.ID],
+		})
+	}
+	return out, pageRes, nil
+}
+
+func (s *SubsiteConsoleService) AdminGetSubsite(ctx context.Context, subsiteID int64) (*AdminSubsiteDetailView, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	sub, err := repo.GetSubsiteByID(ctx, subsiteID)
+	if err != nil {
+		return nil, err
+	}
+	if sub.OwnerEmail == "" && s.userRepo != nil {
+		if owner, oErr := s.userRepo.GetByID(ctx, sub.OwnerUserID); oErr == nil && owner != nil {
+			sub.OwnerEmail = owner.Email
+			sub.OwnerUsername = owner.Username
+		}
+	}
+	domains, err := repo.ListDomainsBySubsiteID(ctx, sub.ID)
+	if err != nil {
+		return nil, err
+	}
+	if domains == nil {
+		domains = []SubsiteDomain{}
+	}
+	counts, err := repo.CountUsersBySubsiteIDs(ctx, []int64{sub.ID})
+	if err != nil {
+		return nil, err
+	}
+	wallet, err := repo.EnsureWallet(ctx, sub.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &AdminSubsiteDetailView{
+		Subsite:              *sub,
+		Domains:              domains,
+		DownstreamUsersCount: counts[sub.ID],
+		Wallet:               *wallet,
+	}, nil
+}
+
+func (s *SubsiteConsoleService) AdminCreateSubsite(ctx context.Context, adminUserID int64, input AdminCreateSubsiteInput) (*AdminSubsiteDetailView, error) {
+	repo := s.repo()
+	if repo == nil || s.userRepo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if input.OwnerUserID <= 0 {
+		return nil, infraerrors.BadRequest("OWNER_USER_ID_REQUIRED", "owner_user_id is required")
+	}
+	owner, err := s.userRepo.GetByID(ctx, input.OwnerUserID)
+	if err != nil {
+		return nil, err
+	}
+	if owner == nil {
+		return nil, ErrUserNotFound
+	}
+	if app, appErr := repo.GetLatestApplicationByUserID(ctx, owner.ID); appErr == nil && app != nil && app.Status == SubsiteApplicationStatusPending {
+		return nil, ErrSubsiteApplicationPending
+	} else if appErr != nil && !errors.Is(appErr, ErrSubsiteApplicationNotFound) {
+		return nil, appErr
+	}
+
+	cleanName := SanitizeSubsitePlainText(input.SiteName, 120)
+	if cleanName == "" {
+		return nil, infraerrors.BadRequest("SUBSITE_NAME_REQUIRED", "site_name is required")
+	}
+
+	rebateMode := strings.TrimSpace(input.RebateMode)
+	if rebateMode == "" {
+		rebateMode = SubsiteDefaultRebateMode
+	}
+	if rebateMode != SubsiteRebateModeSpreadOnly && rebateMode != SubsiteRebateModeHybrid {
+		return nil, infraerrors.BadRequest("INVALID_REBATE_MODE", "rebate_mode must be spread_only or hybrid")
+	}
+
+	maxMarkup := input.MaxMarkupRatio
+	if math.IsNaN(maxMarkup) || math.IsInf(maxMarkup, 0) {
+		return nil, infraerrors.BadRequest("INVALID_MAX_MARKUP_RATIO", "max_markup_ratio must be between 1.0 and 20.0")
+	}
+	if maxMarkup == 0 {
+		maxMarkup = SubsiteDefaultMaxMarkupRatio
+	}
+	if maxMarkup < 1.0 || maxMarkup > 20.0 {
+		return nil, infraerrors.BadRequest("INVALID_MAX_MARKUP_RATIO", "max_markup_ratio must be between 1.0 and 20.0")
+	}
+
+	freezeDays := SubsiteDefaultCommissionFreezeDay
+	if input.CommissionFreezeDays != nil {
+		freezeDays = *input.CommissionFreezeDays
+	}
+	if freezeDays < 0 || freezeDays > 365 {
+		return nil, infraerrors.BadRequest("INVALID_FREEZE_DAYS", "commission_freeze_days must be between 0 and 365")
+	}
+
+	dailyTransferLimit := SubsiteDefaultDailyTransferLimit
+	if input.DailyTransferLimit != nil {
+		if math.IsNaN(*input.DailyTransferLimit) || math.IsInf(*input.DailyTransferLimit, 0) ||
+			*input.DailyTransferLimit < 0 || *input.DailyTransferLimit > SubsiteMaxMonetaryAmount {
+			return nil, infraerrors.BadRequest("INVALID_TRANSFER_LIMIT", "daily_transfer_limit must be between 0 and 1000000000")
+		}
+		dailyTransferLimit = *input.DailyTransferLimit
+	}
+	autoApproveDomains := true
+	if input.AutoApproveDomains != nil {
+		autoApproveDomains = *input.AutoApproveDomains
+	}
+
+	initialDom := strings.TrimSpace(input.InitialDomain)
+	if initialDom != "" {
+		normDom, domErr := NormalizeSubsiteDomain(initialDom)
+		if domErr != nil {
+			return nil, domErr
+		}
+		if s.subsiteService.isReservedDomain(ctx, normDom) {
+			return nil, ErrSubsiteDomainReserved
+		}
+		existingDom, lookupErr := repo.GetDomainByName(ctx, normDom)
+		if lookupErr == nil && existingDom != nil {
+			return nil, ErrSubsiteDomainExists
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, ErrSubsiteDomainNotFound) {
+			return nil, lookupErr
+		}
+		initialDom = normDom
+	}
+
+	now := time.Now().UTC()
+	approver := adminUserID
+	sub := &Subsite{
+		OwnerUserID:           owner.ID,
+		Status:                SubsiteStatusActive,
+		SiteName:              cleanName,
+		ShowMainAnnouncements: true,
+		AutoApproveDomains:    autoApproveDomains,
+		RebateMode:            rebateMode,
+		MaxMarkupRatio:        maxMarkup,
+		CommissionFreezeDays:  freezeDays,
+		DailyTransferLimit:    dailyTransferLimit,
+		ApprovedAt:            &now,
+		ApprovedBy:            &approver,
+	}
+	if err := repo.CreateSubsite(ctx, sub); err != nil {
+		return nil, err
+	}
+	defer s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, owner.ID)
+
+	if initialDom != "" {
+		dom, domErr := s.subsiteService.AddDomain(ctx, sub.ID, initialDom)
+		if domErr != nil {
+			return nil, domErr
+		}
+		_ = repo.SetPrimaryDomain(ctx, sub.ID, dom.ID)
+	}
+	return s.AdminGetSubsite(ctx, sub.ID)
+}
+
+func (s *SubsiteConsoleService) AdminResumeSubsite(ctx context.Context, subsiteID, adminUserID int64, reason string) (*AdminSubsiteDetailView, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	existing, err := repo.GetSubsiteByID(ctx, subsiteID)
+	if err != nil {
+		return nil, err
+	}
+	if existing.Status == SubsiteStatusClosed {
+		return nil, infraerrors.BadRequest("SUBSITE_CLOSED", "closed subsite cannot be resumed")
+	}
+	cleanReason := SanitizeSubsitePlainText(reason, 500)
+	if _, err := repo.UpdateSubsiteStatus(ctx, subsiteID, SubsiteStatusActive, &adminUserID, &cleanReason); err != nil {
+		return nil, err
+	}
+	s.invalidateAuthCache(ctx, existing.OwnerUserID)
+	s.subsiteService.InvalidateCaches(ctx)
+	return s.AdminGetSubsite(ctx, subsiteID)
+}
+
+func (s *SubsiteConsoleService) AdminCloseSubsite(ctx context.Context, subsiteID, adminUserID int64, reason, migrationPolicy string) (*AdminSubsiteDetailView, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	cleanReason := SanitizeSubsitePlainText(reason, 500)
+	if cleanReason == "" {
+		return nil, infraerrors.BadRequest("CLOSE_REASON_REQUIRED", "reason is required")
+	}
+	policy := strings.TrimSpace(strings.ToLower(migrationPolicy))
+	if policy == "" {
+		policy = subsiteClosePolicyFallback
+	}
+	if policy != subsiteClosePolicyFallback && policy != subsiteClosePolicyKeepDisable {
+		return nil, infraerrors.BadRequest("INVALID_MIGRATION_POLICY", "user_migration_policy must be fallback_main_standard or keep_disabled")
+	}
+
+	_, disabledIDs, err := repo.CloseSubsiteAtomic(ctx, subsiteID, adminUserID, cleanReason, policy == subsiteClosePolicyKeepDisable)
+	if err != nil {
+		return nil, err
+	}
+	for _, uid := range disabledIDs {
+		s.revokeUserAccessEverywhere(ctx, uid, "subsite_closed_keep_disabled")
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return s.AdminGetSubsite(ctx, subsiteID)
+}
+
+func (s *SubsiteConsoleService) AdminActivateDomain(ctx context.Context, subsiteID, domainID int64) (*SubsiteDomain, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	// N-10: Subsite must be active before activating any of its domains.
+	sub, subErr := repo.GetSubsiteByID(ctx, subsiteID)
+	if subErr != nil {
+		return nil, subErr
+	}
+	if sub == nil || sub.Status != SubsiteStatusActive {
+		return nil, ErrSubsiteInactive
+	}
+	dom, err := repo.GetDomainByID(ctx, domainID)
+	if err != nil {
+		return nil, err
+	}
+	if dom == nil || dom.SubsiteID != subsiteID {
+		return nil, ErrSubsiteDomainNotFound
+	}
+	if dom.DNSVerifiedAt == nil {
+		return nil, infraerrors.BadRequest("SUBSITE_DOMAIN_DNS_NOT_VERIFIED", "domain DNS ownership must be verified before activation")
+	}
+	currentPrimary, pErr := repo.GetPrimaryActiveDomain(ctx, subsiteID)
+	needsPrimary := !dom.IsPrimary && (pErr != nil || currentPrimary == "")
+	now := time.Now().UTC()
+	nextCert := dom.CertStatus
+	if nextCert == "" || nextCert == SubsiteCertStatusPendingDNS || nextCert == SubsiteCertStatusError {
+		nextCert = SubsiteCertStatusPendingCert
+	}
+	if err := repo.UpdateDomainCertStatus(ctx, dom.ID, nextCert, "", now, SubsiteDomainStatusActive); err != nil {
+		return nil, err
+	}
+	if needsPrimary {
+		_ = repo.SetPrimaryDomain(ctx, subsiteID, dom.ID)
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return repo.GetDomainByID(ctx, dom.ID)
+}
+
+func (s *SubsiteConsoleService) AdminDisableDomain(ctx context.Context, subsiteID, domainID int64) (*SubsiteDomain, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	dom, err := repo.GetDomainByID(ctx, domainID)
+	if err != nil {
+		return nil, err
+	}
+	if dom == nil || dom.SubsiteID != subsiteID {
+		return nil, ErrSubsiteDomainNotFound
+	}
+	if err := repo.UpdateDomainStatus(ctx, dom.ID, SubsiteDomainStatusDisabled); err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return repo.GetDomainByID(ctx, dom.ID)
+}
+
+func (s *SubsiteConsoleService) AdminUpdateDistributableGroup(ctx context.Context, groupID int64, distributable bool, minRateMultiplier *float64) (*SubsiteDistributableGroup, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if minRateMultiplier != nil && (math.IsNaN(*minRateMultiplier) || math.IsInf(*minRateMultiplier, 0) || *minRateMultiplier <= 0 || *minRateMultiplier > SubsiteMaxRateMultiplier) {
+		return nil, infraerrors.BadRequest("INVALID_MIN_RATE", "subsite_min_rate_multiplier must be positive and within allowed bounds")
+	}
+	// N-10: Reject enabling distribution on subscription-type groups, while allowing
+	// distributable=false so admins can clean up any previously marked subscription groups.
+	preGroups, preErr := repo.ListAllGroupsForSubsiteAdmin(ctx)
+	if preErr != nil {
+		return nil, preErr
+	}
+	var matchedGroup SubsiteDistributableGroup
+	foundGroup := false
+	for _, g := range preGroups {
+		if g.ID == groupID {
+			if distributable && strings.EqualFold(strings.TrimSpace(g.SubscriptionType), SubscriptionTypeSubscription) {
+				return nil, infraerrors.BadRequest("SUBSITE_SUBSCRIPTION_GROUP_NOT_DISTRIBUTABLE", "subscription groups cannot be distributed to subsites")
+			}
+			matchedGroup = g
+			foundGroup = true
+			break
+		}
+	}
+	if !foundGroup {
+		return nil, ErrGroupNotFound
+	}
+	var revokedUserIDs []int64
+	if revokeRepo, ok := repo.(subsiteDistributionRevokeRepository); ok {
+		var err error
+		revokedUserIDs, err = revokeRepo.UpdateGroupSubsiteDistributionWithRevoke(ctx, groupID, distributable, minRateMultiplier)
+		if err != nil {
+			return nil, err
+		}
+	} else if err := repo.UpdateGroupSubsiteDistribution(ctx, groupID, distributable, minRateMultiplier); err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	// N-4: Invalidate cached APIKey group snapshots for this group and any revoked users immediately.
+	if s.authCache != nil {
+		s.authCache.InvalidateAuthCacheByGroupID(ctx, groupID)
+		for _, uid := range revokedUserIDs {
+			s.authCache.InvalidateAuthCacheByUserID(ctx, uid)
+		}
+	}
+	all, err := repo.ListAllGroupsForSubsiteAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].ID == groupID {
+			return &all[i], nil
+		}
+	}
+	// If a previously distributable subscription group was just disabled for cleanup,
+	// ListAllGroupsForSubsiteAdmin intentionally hides it; return its updated state.
+	if !distributable && strings.EqualFold(strings.TrimSpace(matchedGroup.SubscriptionType), SubscriptionTypeSubscription) {
+		matchedGroup.SubsiteDistributable = false
+		matchedGroup.SubsiteMinRateMultiplier = minRateMultiplier
+		matchedGroup.FloorRateMultiplier = ComputeSubsiteFloorRate(matchedGroup.RateMultiplier, minRateMultiplier)
+		return &matchedGroup, nil
+	}
+	return nil, ErrGroupNotFound
+}
+
+func (s *SubsiteConsoleService) AdminBatchUpdateDistributableGroups(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) ([]SubsiteDistributableGroup, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if len(items) == 0 {
+		return nil, infraerrors.BadRequest("EMPTY_BATCH", "items must not be empty")
+	}
+	if len(items) > subsiteMaxGroupBatchSize {
+		return nil, infraerrors.BadRequest("BATCH_TOO_LARGE", fmt.Sprintf("items count exceeds maximum %d", subsiteMaxGroupBatchSize))
+	}
+
+	all, err := repo.ListAllGroupsForSubsiteAdmin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	groupsByID := make(map[int64]SubsiteDistributableGroup, len(all))
+	for _, g := range all {
+		groupsByID[g.ID] = g
+	}
+
+	seen := make(map[int64]struct{}, len(items))
+	for _, item := range items {
+		if item.GroupID <= 0 {
+			return nil, ErrGroupNotFound
+		}
+		if _, dup := seen[item.GroupID]; dup {
+			return nil, infraerrors.BadRequest("DUPLICATE_GROUP_ID", fmt.Sprintf("duplicate group_id %d in batch", item.GroupID))
+		}
+		seen[item.GroupID] = struct{}{}
+		g, ok := groupsByID[item.GroupID]
+		if !ok {
+			return nil, ErrGroupNotFound
+		}
+		if item.SubsiteDistributable && strings.EqualFold(strings.TrimSpace(g.SubscriptionType), SubscriptionTypeSubscription) {
+			return nil, infraerrors.BadRequest("SUBSITE_SUBSCRIPTION_GROUP_NOT_DISTRIBUTABLE", "subscription groups cannot be distributed to subsites")
+		}
+		if item.SubsiteMinRateMultiplier != nil &&
+			(math.IsNaN(*item.SubsiteMinRateMultiplier) || math.IsInf(*item.SubsiteMinRateMultiplier, 0) || *item.SubsiteMinRateMultiplier <= 0 || *item.SubsiteMinRateMultiplier > SubsiteMaxRateMultiplier) {
+			return nil, infraerrors.BadRequest("INVALID_MIN_RATE", "subsite_min_rate_multiplier must be positive and within allowed bounds")
+		}
+	}
+
+	var revokedUserIDs []int64
+	if revokeRepo, ok := repo.(subsiteDistributionRevokeRepository); ok {
+		revokedUserIDs, err = revokeRepo.BatchUpdateGroupSubsiteDistributionWithRevoke(ctx, items)
+		if err != nil {
+			return nil, err
+		}
+	} else if batchRepo, ok := repo.(subsiteBatchGroupRepository); ok {
+		if err := batchRepo.BatchUpdateGroupSubsiteDistribution(ctx, items); err != nil {
+			return nil, err
+		}
+	} else {
+		for _, item := range items {
+			if err := repo.UpdateGroupSubsiteDistribution(ctx, item.GroupID, item.SubsiteDistributable, item.SubsiteMinRateMultiplier); err != nil {
+				return nil, err
+			}
+		}
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	// N-4: Invalidate cached APIKey group snapshots for all mutated groups and revoked users.
+	if s.authCache != nil {
+		for _, item := range items {
+			s.authCache.InvalidateAuthCacheByGroupID(ctx, item.GroupID)
+		}
+		for _, uid := range revokedUserIDs {
+			s.authCache.InvalidateAuthCacheByUserID(ctx, uid)
+		}
+	}
+	return repo.ListAllGroupsForSubsiteAdmin(ctx)
+}
+
+// --- Self-service Subsite Application (R3 / PR2) ---
+
+func (s *SubsiteConsoleService) GetMySubsiteApplicationStatus(ctx context.Context, userID int64) (*SubsiteApplicationStatusView, error) {
+	repo := s.repo()
+	if repo == nil || s.userRepo == nil || s.subsiteService == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if userID <= 0 {
+		return nil, ErrUserNotFound
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if user == nil {
+		return nil, ErrUserNotFound
+	}
+	cfg, err := s.subsiteService.ResolveSelfApplyConfigStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	var ownedSubsite *Subsite
+	if sub, subErr := repo.GetSubsiteByOwnerUserID(ctx, userID); subErr == nil && sub != nil {
+		ownedSubsite = sub
+	} else if subErr != nil && !errors.Is(subErr, ErrSubsiteNotFound) {
+		return nil, subErr
+	}
+
+	var latestApp *SubsiteApplication
+	if app, appErr := repo.GetLatestApplicationByUserID(ctx, userID); appErr == nil && app != nil {
+		latestApp = app
+	} else if appErr != nil && !errors.Is(appErr, ErrSubsiteApplicationNotFound) {
+		return nil, appErr
+	}
+
+	spendableDec := decimal.NewFromFloat(user.Balance).Truncate(8)
+	if spendableDec.IsNegative() {
+		spendableDec = decimal.Zero
+	}
+	spendableFloat, _ := spendableDec.Float64()
+
+	totalRechargedDec := decimal.NewFromFloat(user.TotalRecharged).Truncate(8)
+	minThresholdDec := decimal.NewFromFloat(cfg.MinTotalRecharged).Truncate(8)
+	balanceFeeDec := decimal.NewFromFloat(cfg.BalanceFee).Truncate(8)
+
+	qualMode := SubsiteQualificationBalanceFee
+	if totalRechargedDec.GreaterThanOrEqual(minThresholdDec) {
+		qualMode = SubsiteQualificationCumulativeRecharge
+	}
+
+	canApply := true
+	blockReason := ""
+	switch {
+	case user.Status != StatusActive:
+		canApply = false
+		blockReason = "user_inactive"
+	case user.SubsiteID != nil && *user.SubsiteID > 0:
+		canApply = false
+		blockReason = "subsite_downstream_user"
+	case ownedSubsite != nil:
+		canApply = false
+		blockReason = "already_owns_subsite"
+	case latestApp != nil && latestApp.Status == SubsiteApplicationStatusPending:
+		canApply = false
+		blockReason = "pending_application"
+	case !cfg.SelfApplyEnabled:
+		canApply = false
+		blockReason = "self_apply_disabled"
+	case qualMode == SubsiteQualificationBalanceFee && balanceFeeDec.IsPositive() && spendableDec.LessThan(balanceFeeDec):
+		canApply = false
+		blockReason = "insufficient_balance"
+	}
+
+	view := &SubsiteApplicationStatusView{
+		SelfApplyEnabled:  cfg.SelfApplyEnabled,
+		AutoApprove:       cfg.AutoApprove,
+		MinTotalRecharged: cfg.MinTotalRecharged,
+		BalanceFee:        cfg.BalanceFee,
+		TotalRecharged:    user.TotalRecharged,
+		SpendableBalance:  spendableFloat,
+		QualificationMode: qualMode,
+		CanApply:          canApply,
+		BlockReason:       blockReason,
+		Application:       latestApp,
+	}
+	if ownedSubsite != nil {
+		id := ownedSubsite.ID
+		view.OwnsSubsite = true
+		view.OwnedSubsiteID = &id
+		view.OwnedSubsiteStatus = ownedSubsite.Status
+	}
+	return view, nil
+}
+
+func (s *SubsiteConsoleService) SubmitSubsiteApplication(ctx context.Context, userID int64, siteName, applyReason string, maxFeeAmount *float64) (*SubsiteApplicationStatusView, error) {
+	repo := s.repo()
+	if repo == nil || s.userRepo == nil || s.subsiteService == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if userID <= 0 {
+		return nil, ErrUserNotFound
+	}
+	if maxFeeAmount != nil {
+		v := *maxFeeAmount
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return nil, infraerrors.BadRequest("INVALID_REQUEST", "max_fee_amount must be non-negative")
+		}
+	}
+	cfg, err := s.subsiteService.ResolveSelfApplyConfigStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.SelfApplyEnabled {
+		return nil, ErrSubsiteSelfApplyDisabled
+	}
+
+	cleanName := SanitizeSubsitePlainText(siteName, 120)
+	if cleanName == "" {
+		return nil, infraerrors.BadRequest("SUBSITE_NAME_REQUIRED", "site_name is required")
+	}
+	cleanReason := SanitizeSubsitePlainText(applyReason, 1000)
+	if cleanReason == "" {
+		return nil, infraerrors.BadRequest("SUBSITE_APPLY_REASON_REQUIRED", "apply_reason is required")
+	}
+
+	var maxFeeDec *decimal.Decimal
+	if maxFeeAmount != nil {
+		d := decimal.NewFromFloat(*maxFeeAmount).Truncate(8)
+		maxFeeDec = &d
+	}
+
+	feeRefID := fmt.Sprintf("subsite-app-fee:%d:%s", userID, subsiteRandomHex(8))
+	app, err := repo.CreateSubsiteApplicationAtomic(ctx, SubmitSubsiteApplicationAtomicInput{
+		UserID:            userID,
+		SiteName:          cleanName,
+		ApplyReason:       cleanReason,
+		MinTotalRecharged: decimal.NewFromFloat(cfg.MinTotalRecharged).Truncate(8),
+		BalanceFee:        decimal.NewFromFloat(cfg.BalanceFee).Truncate(8),
+		MaxFeeAmount:      maxFeeDec,
+		FeeRefID:          feeRefID,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if app != nil && app.FeeAmount > 0 {
+		ref := app.FeeRefID
+		if ref == "" {
+			ref = feeRefID
+		}
+		syncCommittedLiveBalanceAdjustment(s.billingCache, userID, ref, -app.FeeAmount)
+		s.invalidateAuthCache(ctx, userID)
+	}
+
+	var autoApprovedSub *Subsite
+	if cfg.AutoApprove && app != nil && app.ID > 0 {
+		approvedApp, createdSub, approveErr := repo.ApproveApplicationAtomic(ctx, app.ID, 0, "auto-approved", nil)
+		if approveErr != nil {
+			slog.Warn("subsite self-apply auto-approve failed; keeping application pending for admin review",
+				"application_id", app.ID,
+				"user_id", userID,
+				"error", approveErr,
+			)
+		} else {
+			if approvedApp != nil {
+				app = approvedApp
+			}
+			autoApprovedSub = createdSub
+			s.subsiteService.InvalidateCaches(ctx)
+			s.invalidateAuthCache(ctx, userID)
+			s.dispatchSubsiteApplicationApprovedEmail(app, createdSub)
+			if createdSub != nil {
+				s.RecordAuditLog(ctx, createdSub.ID, userID, "subsite_application.auto_approve", "subsite_application", strconv.FormatInt(app.ID, 10), map[string]any{
+					"user_id":            app.UserID,
+					"site_name":          app.SiteName,
+					"qualification_type": app.QualificationType,
+					"fee_amount":         app.FeeAmount,
+					"auto_approved":      true,
+				}, "")
+			}
+		}
+	}
+
+	view, viewErr := s.GetMySubsiteApplicationStatus(ctx, userID)
+	if viewErr == nil && view != nil {
+		return view, nil
+	}
+	fallbackView := &SubsiteApplicationStatusView{
+		SelfApplyEnabled:  cfg.SelfApplyEnabled,
+		AutoApprove:       cfg.AutoApprove,
+		MinTotalRecharged: cfg.MinTotalRecharged,
+		BalanceFee:        cfg.BalanceFee,
+		TotalRecharged:    app.TotalRechargedSnapshot,
+		QualificationMode: app.QualificationType,
+		CanApply:          false,
+		BlockReason:       "pending_application",
+		Application:       app,
+	}
+	if autoApprovedSub != nil {
+		id := autoApprovedSub.ID
+		fallbackView.OwnsSubsite = true
+		fallbackView.OwnedSubsiteID = &id
+		fallbackView.OwnedSubsiteStatus = autoApprovedSub.Status
+		fallbackView.BlockReason = "already_owns_subsite"
+	}
+	return fallbackView, nil
+}
+
+func (s *SubsiteConsoleService) AdminListSubsiteApplications(ctx context.Context, filter SubsiteApplicationFilter) ([]SubsiteApplication, *pagination.PaginationResult, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	return repo.ListApplications(ctx, filter)
+}
+
+func (s *SubsiteConsoleService) AdminApproveSubsiteApplication(ctx context.Context, appID, adminUserID int64, note string) (*SubsiteApplication, *AdminSubsiteDetailView, error) {
+	repo := s.repo()
+	if repo == nil || s.subsiteService == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	if appID <= 0 {
+		return nil, nil, ErrSubsiteApplicationNotFound
+	}
+	cleanNote := SanitizeSubsitePlainText(note, 500)
+	app, sub, err := repo.ApproveApplicationAtomic(ctx, appID, adminUserID, cleanNote, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, app.UserID)
+	s.dispatchSubsiteApplicationApprovedEmail(app, sub)
+
+	view, viewErr := s.AdminGetSubsite(ctx, sub.ID)
+	if viewErr != nil || view == nil {
+		view = &AdminSubsiteDetailView{
+			Subsite: *sub,
+			Domains: []SubsiteDomain{},
+		}
+	}
+	return app, view, nil
+}
+
+func (s *SubsiteConsoleService) dispatchSubsiteApplicationApprovedEmail(app *SubsiteApplication, sub *Subsite) {
+	if s == nil || s.emailService == nil || app == nil {
+		return
+	}
+	appCopy := *app
+	var subCopy *Subsite
+	if sub != nil {
+		cp := *sub
+		subCopy = &cp
+	}
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("subsite application approved email panicked", "application_id", appCopy.ID, "user_id", appCopy.UserID, "panic", r)
+			}
+		}()
+		notifyCtx, cancel := context.WithTimeout(WithoutSubsiteTenant(context.Background()), 15*time.Second)
+		defer cancel()
+		s.sendSubsiteApplicationApprovedEmail(notifyCtx, &appCopy, subCopy)
+	}()
+}
+
+// sendSubsiteApplicationApprovedEmail resolves the applicant's email and sends the
+// approval notice synchronously over the platform main-site SMTP context.
+func (s *SubsiteConsoleService) sendSubsiteApplicationApprovedEmail(ctx context.Context, app *SubsiteApplication, sub *Subsite) bool {
+	if s == nil || s.emailService == nil || app == nil {
+		return false
+	}
+	mainCtx := WithoutSubsiteTenant(ctx)
+	recipientEmail := strings.TrimSpace(app.UserEmail)
+	recipientName := strings.TrimSpace(app.UserUsername)
+	if recipientEmail == "" && s.userRepo != nil && app.UserID > 0 {
+		if user, err := s.userRepo.GetByID(mainCtx, app.UserID); err == nil && user != nil {
+			recipientEmail = strings.TrimSpace(user.Email)
+			if recipientName == "" {
+				recipientName = strings.TrimSpace(user.Username)
+			}
+		} else if err != nil {
+			slog.Warn("subsite application approved email: lookup applicant failed",
+				"application_id", app.ID,
+				"user_id", app.UserID,
+				"error", err,
+			)
+		}
+	}
+	if recipientEmail == "" {
+		slog.Warn("subsite application approved email skipped: applicant has no email",
+			"application_id", app.ID,
+			"user_id", app.UserID,
+		)
+		return false
+	}
+
+	subsiteName := strings.TrimSpace(app.SiteName)
+	if sub != nil && strings.TrimSpace(sub.SiteName) != "" {
+		subsiteName = strings.TrimSpace(sub.SiteName)
+	}
+	approvedAt := time.Now().UTC()
+	if app.ReviewedAt != nil && !app.ReviewedAt.IsZero() {
+		approvedAt = app.ReviewedAt.UTC()
+	} else if sub != nil && sub.ApprovedAt != nil && !sub.ApprovedAt.IsZero() {
+		approvedAt = sub.ApprovedAt.UTC()
+	}
+
+	consoleURL := ""
+	if s.settingService != nil {
+		if baseURL := strings.TrimRight(strings.TrimSpace(s.settingService.GetFrontendURL(mainCtx)), "/"); baseURL != "" {
+			consoleURL = sanitizeSubsiteConsoleNoticeURL(baseURL + "/subsite-admin")
+		}
+	}
+
+	return s.emailService.SendSubsiteApplicationApprovedNotice(mainCtx, SubsiteApplicationApprovedEmailInput{
+		ApplicationID:  app.ID,
+		UserID:         app.UserID,
+		RecipientEmail: recipientEmail,
+		RecipientName:  recipientName,
+		SubsiteName:    subsiteName,
+		ReviewNote:     app.ReviewNote,
+		ApprovedAt:     approvedAt,
+		ConsoleURL:     consoleURL,
+	})
+}
+
+func (s *SubsiteConsoleService) AdminRejectSubsiteApplication(ctx context.Context, appID, adminUserID int64, reason string) (*SubsiteApplication, error) {
+	return s.adminRejectOrCloseApplication(ctx, appID, adminUserID, SubsiteApplicationStatusRejected, reason, "REJECT_REASON_REQUIRED")
+}
+
+func (s *SubsiteConsoleService) AdminCloseSubsiteApplication(ctx context.Context, appID, adminUserID int64, reason string) (*SubsiteApplication, error) {
+	return s.adminRejectOrCloseApplication(ctx, appID, adminUserID, SubsiteApplicationStatusClosed, reason, "CLOSE_REASON_REQUIRED")
+}
+
+func (s *SubsiteConsoleService) adminRejectOrCloseApplication(ctx context.Context, appID, adminUserID int64, targetStatus, reason, emptyErrCode string) (*SubsiteApplication, error) {
+	repo := s.repo()
+	if repo == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if appID <= 0 {
+		return nil, ErrSubsiteApplicationNotFound
+	}
+	cleanReason := SanitizeSubsitePlainText(reason, 500)
+	if cleanReason == "" {
+		return nil, infraerrors.BadRequest(emptyErrCode, "reason is required")
+	}
+	refundRefID := fmt.Sprintf("subsite-app-refund:%d", appID)
+	app, refundedDec, err := repo.RejectOrCloseApplicationAtomic(ctx, appID, adminUserID, targetStatus, cleanReason, refundRefID)
+	if err != nil {
+		return nil, err
+	}
+	if refundedDec.IsPositive() {
+		refundedFloat, _ := refundedDec.Float64()
+		syncCommittedLiveBalanceAdjustment(s.billingCache, app.UserID, refundRefID, refundedFloat)
+		s.invalidateAuthCache(ctx, app.UserID)
+	}
+	return app, nil
+}
+
+// --- Internal helpers ---
+
+func (s *SubsiteConsoleService) invalidateAuthCache(ctx context.Context, userID int64) {
+	if s == nil || s.authCache == nil || userID <= 0 {
+		return
+	}
+	s.authCache.InvalidateAuthCacheByUserID(ctx, userID)
+}
+
+func (s *SubsiteConsoleService) revokeUserAccessEverywhere(ctx context.Context, userID int64, reason string) {
+	if s == nil || userID <= 0 {
+		return
+	}
+	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	if s.authService != nil {
+		if err := s.authService.RevokeAllUserTokens(revokeCtx, userID); err != nil {
+			slog.Warn("subsite revoke all user tokens failed", "user_id", userID, "reason", reason, "error", err)
+		}
+		s.authService.RevokePersonalAPIKeyQuietly(revokeCtx, userID, reason)
+	}
+	if s.totpService != nil {
+		if err := s.totpService.RevokeTwoFactorGrantsForUser(revokeCtx, userID); err != nil {
+			slog.Warn("subsite revoke two-factor grants failed", "user_id", userID, "reason", reason, "error", err)
+		}
+	}
+	s.invalidateAuthCache(revokeCtx, userID)
+}
+
+func subsiteRandomHex(byteLen int) string {
+	b := make([]byte, byteLen)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UTC().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func generateSubsiteRedeemCode() (string, error) {
+	return generateSubsitePrefixedCode("SUB")
+}
+
+func generateSubsiteBonusRedeemCode() (string, error) {
+	return generateSubsitePrefixedCode("SBNS")
+}
+
+func generateSubsitePrefixedCode(prefix string) (string, error) {
+	// Format: <PREFIX>-XXXX-XXXX-XXXX (12 random chars from unambiguous base32 alphabet = 60 bits entropy)
+	const groups = 3
+	const groupLen = 4
+	parts := make([]string, groups)
+	alphaLen := big.NewInt(int64(len(subsiteRedeemCodeAlphabet)))
+	for g := 0; g < groups; g++ {
+		buf := make([]byte, groupLen)
+		for i := 0; i < groupLen; i++ {
+			n, err := rand.Int(rand.Reader, alphaLen)
+			if err != nil {
+				return "", err
+			}
+			buf[i] = subsiteRedeemCodeAlphabet[n.Int64()]
+		}
+		parts[g] = string(buf)
+	}
+	return prefix + "-" + strings.Join(parts, "-"), nil
+}
+
+// --- R1: Subsite Custom Invite Rebate Config & Per-User Rates ---
+
+type SubsiteOwnerAffiliateConfig struct {
+	Enabled                  bool     `json:"enabled"`
+	RatePercent              *float64 `json:"rate_percent"`
+	PlatformBaselinePercent  float64  `json:"platform_baseline_percent"`
+	PlatformAffiliateEnabled bool     `json:"platform_affiliate_enabled"`
+	RebateFreezeHours        int      `json:"rebate_freeze_hours"`
+	AvailableCommission      float64  `json:"available_commission"`
+	DebtBalance              float64  `json:"debt_balance"`
+	OwnerBalance             float64  `json:"owner_balance"`
+	OwnerFrozenBalance       float64  `json:"owner_frozen_balance"`
+	OwnerSpendableBalance    float64  `json:"owner_spendable_balance"`
+}
+
+type SubsiteAffiliateUserRateView struct {
+	SubsiteID   int64      `json:"subsite_id"`
+	UserID      int64      `json:"user_id"`
+	Email       string     `json:"email"`
+	Username    string     `json:"username"`
+	Status      string     `json:"status,omitempty"`
+	RatePercent *float64   `json:"rate_percent"`
+	UpdatedBy   *int64     `json:"updated_by,omitempty"`
+	CreatedAt   *time.Time `json:"created_at,omitempty"`
+	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+}
+
+func validateSubsiteInviteRatePercent(v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+		return ErrSubsiteInviteRateInvalid
+	}
+	return nil
+}
+
+func (s *SubsiteConsoleService) resolvePlatformBaselineInviteRate(ctx context.Context) float64 {
+	if s != nil && s.settingService != nil {
+		return clampAffiliateRebateRate(s.settingService.GetAffiliateRebateRatePercent(ctx))
+	}
+	return AffiliateRebateRateDefault
+}
+
+func (s *SubsiteConsoleService) GetOwnerAffiliateConfig(ctx context.Context, subsite *Subsite) (*SubsiteOwnerAffiliateConfig, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	var availComm, debtBalance float64
+	if wallet, err := repo.EnsureWallet(ctx, subsite.ID); err != nil {
+		return nil, err
+	} else if wallet != nil {
+		availComm = wallet.AvailableCommission
+		debtBalance = wallet.DebtBalance
+	}
+	var ownerBalance, ownerFrozen, ownerSpendable float64
+	if s.userRepo != nil {
+		owner, err := s.userRepo.GetByID(ctx, subsite.OwnerUserID)
+		if err != nil && !errors.Is(err, ErrUserNotFound) {
+			return nil, err
+		}
+		if owner != nil {
+			ownerBalance = owner.Balance
+			ownerFrozen = owner.FrozenBalance
+			spendDec := decimal.NewFromFloat(owner.Balance).Truncate(8)
+			if spendDec.IsNegative() {
+				spendDec = decimal.Zero
+			}
+			ownerSpendable, _ = spendDec.Float64()
+		}
+	}
+	platformAffiliateEnabled := true
+	rebateFreezeHours := 0
+	if s.settingService != nil {
+		platformAffiliateEnabled = s.settingService.IsAffiliateEnabled(ctx)
+		rebateFreezeHours = s.settingService.GetAffiliateRebateFreezeHours(ctx)
+	}
+	return &SubsiteOwnerAffiliateConfig{
+		Enabled:                  subsite.IsInviteRebateEnabled(),
+		RatePercent:              subsite.InviteRebateRatePercent,
+		PlatformBaselinePercent:  s.resolvePlatformBaselineInviteRate(ctx),
+		PlatformAffiliateEnabled: platformAffiliateEnabled,
+		RebateFreezeHours:        rebateFreezeHours,
+		AvailableCommission:      availComm,
+		DebtBalance:              debtBalance,
+		OwnerBalance:             ownerBalance,
+		OwnerFrozenBalance:       ownerFrozen,
+		OwnerSpendableBalance:    ownerSpendable,
+	}, nil
+}
+
+func (s *SubsiteConsoleService) UpdateOwnerAffiliateConfig(
+	ctx context.Context,
+	subsite *Subsite,
+	enabled *bool,
+	ratePercent *float64,
+	clearRate bool,
+) (*SubsiteOwnerAffiliateConfig, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if ratePercent != nil {
+		if err := validateSubsiteInviteRatePercent(*ratePercent); err != nil {
+			return nil, err
+		}
+	}
+	updated, err := repo.UpdateSubsiteInviteRebateConfig(ctx, subsite.ID, SubsiteInviteRebateConfigUpdateInput{
+		InviteRebateEnabled:     enabled,
+		InviteRebateRatePercent: ratePercent,
+		ClearInviteRatePercent:  clearRate,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	return s.GetOwnerAffiliateConfig(ctx, updated)
+}
+
+func (s *SubsiteConsoleService) ensureSubsiteInviteRateTarget(ctx context.Context, subsite *Subsite, targetUserID int64) error {
+	if targetUserID <= 0 || subsite == nil {
+		return ErrSubsiteUserNotMember
+	}
+	if targetUserID == subsite.OwnerUserID {
+		return nil
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return err
+	}
+	repo := s.repo()
+	if repo == nil {
+		return ErrServiceUnavailable
+	}
+	_, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID)
+	return err
+}
+
+func (s *SubsiteConsoleService) hydrateAffiliateUserRateViews(
+	ctx context.Context,
+	subsiteID int64,
+	rates []SubsiteUserInviteRate,
+) ([]SubsiteAffiliateUserRateView, error) {
+	out := make([]SubsiteAffiliateUserRateView, 0, len(rates))
+	for i := range rates {
+		r := rates[i]
+		rp := r.RatePercent
+		ca := r.CreatedAt
+		ua := r.UpdatedAt
+		view := SubsiteAffiliateUserRateView{
+			SubsiteID:   subsiteID,
+			UserID:      r.UserID,
+			RatePercent: &rp,
+			UpdatedBy:   r.UpdatedBy,
+			CreatedAt:   &ca,
+			UpdatedAt:   &ua,
+		}
+		if s.userRepo != nil {
+			u, uErr := s.userRepo.GetByID(ctx, r.UserID)
+			if uErr != nil && !errors.Is(uErr, ErrUserNotFound) {
+				return nil, uErr
+			}
+			if u != nil {
+				view.Email = u.Email
+				view.Username = u.Username
+				view.Status = u.Status
+			}
+		}
+		out = append(out, view)
+	}
+	return out, nil
+}
+
+func (s *SubsiteConsoleService) ListOwnerAffiliateUserRates(
+	ctx context.Context,
+	subsite *Subsite,
+	filter SubsiteUserFilter,
+	configuredOnly bool,
+) ([]SubsiteAffiliateUserRateView, *pagination.PaginationResult, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	searchTrim := strings.ToLower(strings.TrimSpace(filter.Search))
+	statusTrim := strings.ToLower(strings.TrimSpace(filter.Status))
+	if configuredOnly {
+		if searchTrim == "" && statusTrim == "" {
+			rates, pageRes, err := repo.ListSubsiteUserInviteRates(ctx, subsite.ID, filter.PaginationParams)
+			if err != nil {
+				return nil, nil, err
+			}
+			out, err := s.hydrateAffiliateUserRateViews(ctx, subsite.ID, rates)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, pageRes, nil
+		}
+
+		// When filtering configured overrides by search/status, fetch configured rows
+		// in bounded pages so the search filter is actually applied before pagination.
+		const fetchBatchSize = 500
+		var allRates []SubsiteUserInviteRate
+		for page := 1; ; page++ {
+			batch, batchPage, err := repo.ListSubsiteUserInviteRates(ctx, subsite.ID, pagination.PaginationParams{
+				Page:     page,
+				PageSize: fetchBatchSize,
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+			allRates = append(allRates, batch...)
+			if len(batch) < fetchBatchSize || batchPage == nil || int64(len(allRates)) >= batchPage.Total {
+				break
+			}
+		}
+		hydrated, err := s.hydrateAffiliateUserRateViews(ctx, subsite.ID, allRates)
+		if err != nil {
+			return nil, nil, err
+		}
+		matched := make([]SubsiteAffiliateUserRateView, 0, len(hydrated))
+		for _, item := range hydrated {
+			if statusTrim != "" && strings.ToLower(strings.TrimSpace(item.Status)) != statusTrim {
+				continue
+			}
+			if searchTrim != "" {
+				uidStr := strconv.FormatInt(item.UserID, 10)
+				if !strings.Contains(strings.ToLower(item.Email), searchTrim) &&
+					!strings.Contains(strings.ToLower(item.Username), searchTrim) &&
+					!strings.Contains(uidStr, searchTrim) {
+					continue
+				}
+			}
+			matched = append(matched, item)
+		}
+		page := filter.Page
+		if page <= 0 {
+			page = 1
+		}
+		pageSize := filter.PageSize
+		if pageSize <= 0 {
+			pageSize = 20
+		}
+		total := int64(len(matched))
+		start := (page - 1) * pageSize
+		if start > len(matched) {
+			start = len(matched)
+		}
+		end := start + pageSize
+		if end > len(matched) {
+			end = len(matched)
+		}
+		pages := int((total + int64(pageSize) - 1) / int64(pageSize))
+		if pages < 1 && total > 0 {
+			pages = 1
+		}
+		return matched[start:end], &pagination.PaginationResult{
+			Total:    total,
+			Page:     page,
+			PageSize: pageSize,
+			Pages:    pages,
+		}, nil
+	}
+
+	users, pageRes, err := repo.ListSubsiteUsers(ctx, subsite.ID, filter)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(users) == 0 && (pageRes == nil || pageRes.Total == 0) &&
+		searchTrim == "" && statusTrim == "" {
+		rates, ratePage, rErr := repo.ListSubsiteUserInviteRates(ctx, subsite.ID, filter.PaginationParams)
+		if rErr != nil {
+			return nil, nil, rErr
+		}
+		if len(rates) > 0 {
+			out, err := s.hydrateAffiliateUserRateViews(ctx, subsite.ID, rates)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, ratePage, nil
+		}
+	}
+
+	rateMap := make(map[int64]SubsiteUserInviteRate)
+	rates, rPage, rErr := repo.ListSubsiteUserInviteRates(ctx, subsite.ID, pagination.PaginationParams{Page: 1, PageSize: 500})
+	if rErr != nil {
+		return nil, nil, rErr
+	}
+	for i := range rates {
+		rateMap[rates[i].UserID] = rates[i]
+	}
+	if rPage != nil && rPage.Total > int64(len(rates)) {
+		for i := range users {
+			if _, ok := rateMap[users[i].ID]; !ok {
+				r, gErr := repo.GetSubsiteUserInviteRate(ctx, subsite.ID, users[i].ID)
+				if gErr != nil {
+					return nil, nil, gErr
+				}
+				if r != nil {
+					rateMap[users[i].ID] = *r
+				}
+			}
+		}
+	}
+
+	out := make([]SubsiteAffiliateUserRateView, 0, len(users))
+	for i := range users {
+		u := users[i]
+		view := SubsiteAffiliateUserRateView{
+			SubsiteID: subsite.ID,
+			UserID:    u.ID,
+			Email:     u.Email,
+			Username:  u.Username,
+			Status:    u.Status,
+		}
+		if r, ok := rateMap[u.ID]; ok {
+			rp := r.RatePercent
+			ca := r.CreatedAt
+			ua := r.UpdatedAt
+			view.RatePercent = &rp
+			view.UpdatedBy = r.UpdatedBy
+			view.CreatedAt = &ca
+			view.UpdatedAt = &ua
+		}
+		out = append(out, view)
+	}
+	return out, pageRes, nil
+}
+
+func (s *SubsiteConsoleService) SetOwnerUserAffiliateRate(
+	ctx context.Context,
+	subsite *Subsite,
+	actorUserID, targetUserID int64,
+	ratePercent float64,
+) (*SubsiteUserInviteRate, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := validateSubsiteInviteRatePercent(ratePercent); err != nil {
+		return nil, err
+	}
+	if err := s.ensureSubsiteInviteRateTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	var updatedBy *int64
+	if actorUserID > 0 {
+		updatedBy = &actorUserID
+	}
+	saved, err := repo.UpsertSubsiteUserInviteRate(ctx, &SubsiteUserInviteRate{
+		SubsiteID:   subsite.ID,
+		UserID:      targetUserID,
+		RatePercent: ratePercent,
+		UpdatedBy:   updatedBy,
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, targetUserID)
+	return saved, nil
+}
+
+func (s *SubsiteConsoleService) DeleteOwnerUserAffiliateRate(ctx context.Context, subsite *Subsite, targetUserID int64) error {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return ErrServiceUnavailable
+	}
+	if err := s.ensureSubsiteInviteRateTarget(ctx, subsite, targetUserID); err != nil {
+		return err
+	}
+	if err := repo.DeleteSubsiteUserInviteRate(ctx, subsite.ID, targetUserID); err != nil {
+		return err
+	}
+	s.subsiteService.InvalidateCaches(ctx)
+	s.invalidateAuthCache(ctx, targetUserID)
+	return nil
+}

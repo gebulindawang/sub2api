@@ -27,6 +27,7 @@ interface Props {
   autoRefreshEnabled?: boolean
   autoRefreshCountdown?: number
   fullscreen?: boolean
+  hideSettings?: boolean
   customStartTime?: string | null
   customEndTime?: string | null
 }
@@ -990,7 +991,7 @@ function handleToolbarRefresh() {
 
         <!-- Settings Button (hidden in fullscreen) -->
         <button
-          v-if="!props.fullscreen"
+          v-if="!props.fullscreen && !props.hideSettings"
           type="button"
           class="flex h-11 sm:h-9 [@media(pointer:coarse)]:h-11 items-center gap-1.5 rounded-xl bg-elevated px-3 text-xs font-bold text-default transition-colors duration-150 active:scale-[0.97] [@media(hover:hover)_and_(pointer:fine)]:hover:bg-accented [@media(hover:hover)_and_(pointer:fine)]:hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
           :aria-label="t('admin.ops.settings.title')"

@@ -79,7 +79,16 @@ describe('shared operations navigation', () => {
     vi.restoreAllMocks()
   })
 
-  it.each([{ id: 2, role: 'admin' }, { id: 3, role: 'user' }])('never exposes operations destinations to $role id=$id', user => {
+  it('shows reviewed operations to administrators and hides owner-only tools', () => {
+    useAuthStore().user = { id: 2, role: 'admin' } as NonNullable<ReturnType<typeof useAuthStore>['user']>
+    const paths = getOperationsPages(useOperationsNavigation().value).map(page => page.path)
+    expect(paths).toContain('/admin/channels/pricing')
+    expect(paths).toContain('/admin/ops')
+    expect(paths).not.toContain('/admin/request-captures')
+    expect(paths).not.toContain('/admin/mihomo')
+  })
+
+  it.each([{ id: 2, role: 'observer' }, { id: 3, role: 'user' }])('never exposes operations destinations to $role id=$id', user => {
     useAuthStore().user = user as NonNullable<ReturnType<typeof useAuthStore>['user']>
     expect(useOperationsNavigation().value).toEqual([])
   })

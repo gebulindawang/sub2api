@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
+import type { AdminUser } from '@/types'
+import Select from '@/components/common/Select.vue'
 import UserEditModal from '../UserEditModal.vue'
 
 const { update, updateUserAttributeValues, showSuccess, showError } = vi.hoisted(() => ({
@@ -16,6 +18,9 @@ vi.mock('@/api/admin', () => ({
     userAttributes: { updateUserAttributeValues }
   }
 }))
+
+const auth = vi.hoisted(() => ({ user: { id: 1, role: 'admin' }, isDelegatedAdmin: false }))
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
 
 vi.mock('@/stores/app', () => ({
   useAppStore: () => ({ showSuccess, showError })
@@ -34,10 +39,10 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   })
 }))
 
-const mountModal = (concurrency: number) => mount(UserEditModal, {
+const mountModal = (concurrency: number, role: AdminUser['role'] = 'user', id = 7) => mount(UserEditModal, {
   props: {
     show: true,
-    user: { id: 7, email: 'user@example.test', username: 'user', notes: '', role: 'user', concurrency, rpm_limit: 0 } as never
+    user: { id, email: 'user@example.test', username: 'user', notes: '', role, concurrency, rpm_limit: 0 } as AdminUser
   },
   global: {
     stubs: {
@@ -55,6 +60,8 @@ const mountModal = (concurrency: number) => mount(UserEditModal, {
 
 describe('UserEditModal concurrency', () => {
   beforeEach(() => {
+    auth.user.id = 1
+    auth.isDelegatedAdmin = false
     update.mockReset()
     updateUserAttributeValues.mockReset()
     showSuccess.mockReset()
@@ -75,6 +82,32 @@ describe('UserEditModal concurrency', () => {
     expect(showError).not.toHaveBeenCalled()
     expect(update).toHaveBeenCalledWith(7, expect.objectContaining({ concurrency: 0 }))
     expect(wrapper.emitted('success')).toBeTruthy()
+  })
+
+  it('lets the primary administrator assign either administrative role', async () => {
+    const wrapper = mountModal(1, 'observer')
+    const select = wrapper.getComponent(Select)
+    expect(select.props('modelValue')).toBe('observer')
+    expect(select.props('options').map(option => option.value)).toEqual(['user', 'admin', 'observer'])
+    expect(select.props('disabled')).toBe(false)
+    select.vm.$emit('update:modelValue', 'admin')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(update).toHaveBeenCalledWith(7, expect.objectContaining({ role: 'admin' }))
+  })
+
+  it('keeps the primary role fixed and omits roles for delegated edits', async () => {
+    const primary = mountModal(1, 'admin', 1)
+    expect(primary.getComponent(Select).props('disabled')).toBe(true)
+    primary.unmount()
+    auth.user.id = 8
+    auth.isDelegatedAdmin = true
+    const wrapper = mountModal(1)
+    expect(wrapper.getComponent(Select).props('disabled')).toBe(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(update).toHaveBeenCalledWith(7, expect.objectContaining({ username: 'user', notes: '', concurrency: 1 }))
+    expect(update.mock.calls[0][1]).not.toHaveProperty('role')
   })
 
   it('still rejects a negative concurrency', async () => {

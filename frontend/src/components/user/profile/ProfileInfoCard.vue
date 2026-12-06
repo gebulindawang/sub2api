@@ -22,7 +22,7 @@
                 {{ displayName }}
               </h2>
               <UBadge :color="user?.role === 'admin' ? 'primary' : 'neutral'" variant="subtle">
-                {{ user?.role === 'admin' ? t('profile.administrator') : t('profile.user') }}
+                {{ user?.role === 'observer' ? t('admin.users.roles.observer') : user?.role === 'admin' ? t('profile.administrator') : t('profile.user') }}
               </UBadge>
               <UBadge :color="user?.status === 'active' ? 'success' : 'error'" variant="subtle">
                 {{

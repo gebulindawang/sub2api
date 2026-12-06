@@ -23,6 +23,7 @@ import { useRouter } from 'vue-router'
 import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
 import { useAuthStore } from '@/stores/auth'
+import { isDelegatedAdminPage } from '@/router/delegatedAdmin'
 import { useAppStore } from '@/stores/app'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useBatchImageAccess } from '@/composables/useBatchImageAccess'
@@ -40,7 +41,7 @@ const app = useAppStore()
 const adminSettings = useAdminSettingsStore()
 const { canUseBatchImage } = useBatchImageAccess()
 const { ownsSubsite } = useSubsiteOwnerAccess()
-const { subsiteAppOwns } = useSubsiteApplicationAccess()
+const { subsiteAppOwns, subsiteAppPending } = useSubsiteApplicationAccess()
 const operationsNavigation = useOperationsNavigation()
 const colorMode = useSiteColorMode()
 const open = ref(false)
@@ -57,18 +58,27 @@ interface Destination {
 
 // The same permission and feature-flag rules as AppSidebar; only the presentation changed.
 const destinations = computed((): Destination[] => {
-  const isMainSiteUser = app.subsiteId === 0 && !auth.isSubsiteUser
+  const isSubsite = Boolean(app.isSubsite || (app.subsiteId ?? 0) > 0)
+  const isMainSiteUser = !isSubsite && !auth.isSubsiteUser
   const ownsSubsiteResolved = isMainSiteUser && (ownsSubsite.value || subsiteAppOwns.value)
   const showSubsiteApply =
     !auth.isSimpleMode &&
     !auth.isAdminObserver &&
     isMainSiteUser &&
     !ownsSubsiteResolved &&
-    isFeatureFlagEnabled(FeatureFlags.subsiteSelfApply)
+    (isFeatureFlagEnabled(FeatureFlags.subsiteSelfApply) || subsiteAppPending.value)
 
   const personal: Destination[] = [
     { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard', group: 'personal' },
     { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round', group: 'personal' },
+    ...(app.cachedPublicSettings?.hide_ccs_import_button !== true
+      ? [{ path: '/connect/cc-switch', label: t('nav.connectCcSwitch'), icon: 'i-lucide-sliders-horizontal', group: 'personal' as const, keywords: ['cc switch', 'ccswitch', 'ccs', '接入', '一键导入'] }]
+      : []),
+    { path: '/connect/magpie', label: t('nav.connectMagpie'), icon: 'i-lucide-feather', group: 'personal', keywords: ['magpie', 'usemagpie', '接入', '一键导入'] },
+    { path: '/connect/claude-code', label: t('nav.connectClaudeCode'), icon: 'i-lucide-terminal', group: 'personal', keywords: ['claude', 'claude code', 'claude desktop', 'anthropic', '接入'] },
+    { path: '/connect/codex', label: t('nav.connectCodex'), icon: 'i-lucide-code-2', group: 'personal', keywords: ['codex', 'openai', 'responses', '接入'] },
+    { path: '/connect/deepseek-harness', label: t('nav.connectDeepSeekHarness'), icon: 'i-lucide-cpu', group: 'personal', keywords: ['deepseek', 'dsh', 'harness', '接入'] },
+    { path: '/connect/pi', label: t('nav.connectPi'), icon: 'i-lucide-square-terminal', group: 'personal', keywords: ['pi', 'coding agent', '接入'] },
     { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', group: 'personal', keywords: ['canvas', '无限画布', '画布'] },
     ...(!auth.isSimpleMode && canUseBatchImage.value ? [{ path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', group: 'personal' as const, keywords: ['batch', 'image', '批量生图', '图片'] }] : []),
     ...(!auth.isSimpleMode ? [{ path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', group: 'personal' as const }] : []),
@@ -76,6 +86,7 @@ const destinations = computed((): Destination[] => {
     ...(!auth.isSimpleMode ? [{ path: '/traffic', label: t('traffic.title'), icon: 'i-lucide-arrow-left-right', group: 'personal' as const, keywords: ['traffic', '流量', '请求'] }] : []),
     ...(!auth.isSimpleMode && isFeatureFlagEnabled(FeatureFlags.availableChannels) ? [{ path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', group: 'personal' as const, keywords: ['channels', '可用渠道'] }] : []),
     ...(isFeatureFlagEnabled(FeatureFlags.channelMonitor) ? [{ path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', group: 'personal' as const, keywords: ['monitor', '渠道状态'] }] : []),
+    ...(!auth.isSimpleMode ? [{ path: '/billing', label: t('nav.billing'), icon: 'i-lucide-receipt', group: 'personal' as const, keywords: ['billing', 'invoice', '账单', '发票', '开票', '流水', '充值记录'] }] : []),
     ...(isFeatureFlagEnabled(FeatureFlags.crypto) ? [{ path: '/deposit', label: t('nav.cryptoDeposit'), icon: 'i-lucide-wallet', group: 'personal' as const, keywords: ['usdt', 'crypto', 'deposit', '链上充值'] }] : []),
     ...(!auth.isSimpleMode && isFeatureFlagEnabled(FeatureFlags.payment) ? [
       { path: '/purchase', label: t('nav.buySubscription'), icon: 'i-lucide-circle-dollar-sign', group: 'personal' as const, keywords: ['recharge', 'payment', '充值中心'] },
@@ -91,9 +102,10 @@ const destinations = computed((): Destination[] => {
     { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check', group: 'personal', keywords: ['security', 'login', '安全记录'] },
     ...(isFeatureFlagEnabled(FeatureFlags.modelPlaza) ? [{ path: '/model-plaza?embedded=1', label: t('nav.modelPlaza'), icon: 'i-lucide-layout-grid', group: 'personal' as const, keywords: ['model', 'plaza', '模型广场'] }] : []),
   ]
-  if (auth.user?.role !== 'admin') return app.backendModeEnabled ? [] : personal
+  if (auth.user?.role !== 'admin' && !auth.isAdminObserver) return app.backendModeEnabled ? [] : personal
   if (auth.isAdminObserver) {
-    return [{ path: '/admin/usage', label: t('admin.usage.title'), icon: 'i-lucide-chart-column', group: 'admin' }, ...personal]
+    const observerAdmin: Destination[] = [{ path: '/admin/usage', label: t('admin.usage.title'), icon: 'i-lucide-chart-column', group: 'admin' }]
+    return auth.isSimpleMode ? observerAdmin : [...observerAdmin, ...personal]
   }
   const admin: Destination[] = [
     ...operationsNavigation.value.flatMap(area => getOperationsPages([area]).map(item => ({
@@ -128,15 +140,20 @@ const destinations = computed((): Destination[] => {
     ] : []),
     ...(!auth.isSimpleMode ? [{ path: '/admin/subsites', label: t('nav.subsiteManagement'), icon: 'i-lucide-network', group: 'admin' as const, keywords: ['subsite', '分站', '分销', '域名'] }] : []),
     ...(!auth.isSimpleMode ? [{ path: '/admin/teams', label: t('nav.teamManagement'), icon: 'i-lucide-users-round', group: 'admin' as const, keywords: ['team', 'teams', '团队', '团队管理', '钱包'] }] : []),
-    ...(!auth.isSimpleMode && adminSettings.paymentEnabled ? [
+    ...(!auth.isSimpleMode && (auth.isDelegatedAdmin ? isFeatureFlagEnabled(FeatureFlags.payment) : adminSettings.paymentEnabled) ? [
       { path: '/admin/orders/dashboard', label: t('nav.paymentDashboard'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['payment', 'dashboard', '支付概览'] },
       { path: '/admin/orders', label: t('nav.orderManagement'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['orders', '订单管理'] },
       { path: '/admin/orders/plans', label: t('nav.paymentPlans'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['plans', '订阅套餐'] },
+      { path: '/admin/orders/invoices', label: t('nav.invoiceManagement'), icon: 'i-lucide-file-text', group: 'admin' as const, keywords: ['invoice', 'invoices', '发票', '开票审核'] },
     ] : []),
     { path: '/admin/usage', label: t('admin.usage.title'), icon: 'i-lucide-chart-column', group: 'admin' },
     ...(!auth.isSimpleMode ? [{ path: '/admin/audit-logs', label: t('nav.auditLogs'), icon: 'i-lucide-scroll-text', group: 'admin' as const, keywords: ['audit', 'logs', '操作日志'] }] : []),
     { path: '/admin/settings', label: t('admin.settings.title'), icon: 'i-lucide-settings', group: 'admin' },
   ]
+  if (auth.isDelegatedAdmin) {
+    const allowed = admin.filter(item => isDelegatedAdminPage(item.path))
+    return auth.isSimpleMode ? allowed : [...allowed, ...personal]
+  }
   return auth.isSimpleMode
     ? [...admin, { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round', group: 'admin' }]
     : [...admin, ...personal]
@@ -145,7 +162,7 @@ const destinations = computed((): Destination[] => {
 // Settings sub-sections (brand logins, captcha, payment, ...). Only the full
 // administrators can open /admin/settings, and every entry deep-links to its tab.
 const settingsDestinations = computed((): Destination[] => {
-  if (auth.user?.role !== 'admin' || auth.isAdminObserver) return []
+  if (auth.user?.role !== 'admin' || auth.isAdminObserver || auth.isDelegatedAdmin) return []
   const link = (tab: string, section: string) => `/admin/settings?tab=${tab}&section=${section}`
   return [
     { path: link('security', 'settings-admin-api-key'), label: t('admin.settings.adminApiKey.title'), icon: 'i-lucide-key-round', group: 'settings', keywords: ['api key', 'admin key', '管理员密钥'] },
@@ -158,6 +175,7 @@ const settingsDestinations = computed((): Destination[] => {
     { path: link('security', 'settings-oidc'), label: t('admin.settings.oidc.title'), icon: 'i-lucide-fingerprint', group: 'settings', keywords: ['oidc', 'openid', 'sso', '单点登录', '统一认证'] },
     { path: link('users', 'settings-defaults'), label: t('admin.settings.defaults.title'), icon: 'i-lucide-users', group: 'settings', keywords: ['defaults', '默认', '订阅默认值'] },
     { path: link('gateway', 'settings-gateway-forwarding'), label: t('admin.settings.gatewayForwarding.title'), icon: 'i-lucide-arrow-left-right', group: 'settings', keywords: ['cache', 'ttl', 'cache_control', 'antigravity', 'claude oauth', '转发'] },
+    { path: link('payment', 'settings-invoice'), label: t('admin.settings.invoice.title'), icon: 'i-lucide-file-text', group: 'settings', keywords: ['invoice', '发票', '开票', '税费'] },
     { path: link('general', 'settings-site'), label: t('admin.settings.site.title'), icon: 'i-lucide-house', group: 'settings', keywords: ['site', '站点', '名称', 'logo'] },
     { path: link('general', 'settings-custom-menu'), label: t('admin.settings.customMenu.title'), icon: 'i-lucide-list', group: 'settings', keywords: ['menu', '自定义菜单', '导航'] },
     { path: link('features', 'settings-features-channel-monitor'), label: t('admin.settings.features.channelMonitor.title'), icon: 'i-lucide-activity', group: 'settings', keywords: ['monitor', '监控', '渠道状态'] },

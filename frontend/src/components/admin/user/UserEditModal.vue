@@ -7,9 +7,9 @@
   >
     <UForm v-if="user" id="edit-user-form" :state="form" class="space-y-4" @submit="handleUpdateUser">
       <UFormField :label="t('admin.users.email')">
-        <UInput v-model="form.email" type="email" class="w-full" />
+        <UInput v-model="form.email" type="email" class="w-full" :disabled="!canEditProfile" />
       </UFormField>
-      <UFormField :label="t('admin.users.password')">
+      <UFormField v-if="canEditProfile" :label="t('admin.users.password')">
         <div class="flex gap-2">
           <UInput v-model="form.password" class="flex-1" :placeholder="t('admin.users.enterNewPassword')" :ui="{ trailing: 'pe-1' }">
             <template v-if="form.password" #trailing>
@@ -30,12 +30,12 @@
         <UInput v-model="form.username" maxlength="50" class="w-full" />
       </UFormField>
       <UFormField :label="t('admin.users.form.roleLabel')">
-        <Select v-model="form.role" :options="roleOptions" :searchable="false" />
+        <Select v-model="form.role" :options="roleOptions" :searchable="false" :disabled="!canEditRole" />
       </UFormField>
       <UFormField :label="t('admin.users.notes')">
         <UTextarea v-model="form.notes" :rows="3" class="w-full" />
       </UFormField>
-      <UFormField :label="t('admin.users.columns.concurrency')" :help="t('admin.users.form.concurrencyHint')">
+      <UFormField v-if="canEditProfile" :label="t('admin.users.columns.concurrency')" :help="t('admin.users.form.concurrencyHint')">
         <UInput
           v-model.number="form.concurrency"
           type="number"
@@ -46,7 +46,7 @@
           data-test="concurrency-input"
         />
       </UFormField>
-      <UCollapsible :unmount-on-hide="false" class="flex flex-col gap-4">
+      <UCollapsible v-if="canEditProfile" :unmount-on-hide="false" class="flex flex-col gap-4">
         <UButton
           color="neutral"
           variant="link"
@@ -72,7 +72,7 @@
           </div>
         </template>
       </UCollapsible>
-      <div class="space-y-2 rounded-lg border border-default bg-elevated/30 p-3.5" data-test="user-edit-teams">
+      <div v-if="canEditProfile" class="space-y-2 rounded-lg border border-default bg-elevated/30 p-3.5" data-test="user-edit-teams">
         <div class="flex items-center justify-between gap-2">
           <span class="flex items-center gap-1.5 text-sm font-medium text-highlighted">
             <UIcon name="i-lucide-users-round" class="size-4 text-primary" aria-hidden="true" />
@@ -131,9 +131,10 @@
 import { computed, ref, reactive, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, UserAttributeValuesMap } from '@/types'
+import type { AdminUser, UpdateUserRequest, UserAttributeValuesMap } from '@/types'
 import type { UserTeamMembershipItem } from '@/types/teams'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
@@ -151,9 +152,13 @@ const userTeams = ref<UserTeamMembershipItem[]>([])
 const userTeamsLoading = ref(false)
 const userTeamsError = ref(false)
 let userTeamsReqSeq = 0
+const authStore = useAuthStore()
+const canEditProfile = computed(() => !authStore.isDelegatedAdmin || (props.user?.id !== 1 && props.user?.role === 'user'))
+const canEditRole = computed(() => authStore.user?.id === 1 && authStore.user.role === 'admin' && props.user?.id !== 1 && !props.user?.subsite_id)
 const roleOptions = computed(() => [
   { value: 'user', label: t('admin.users.roles.user') },
-  { value: 'admin', label: t('admin.users.roles.admin') }
+  { value: 'admin', label: t('admin.users.roles.admin') },
+  { value: 'observer', label: t('admin.users.roles.observer') }
 ])
 const form = reactive({
   email: '',
@@ -198,7 +203,7 @@ async function loadUserTeams(userId: number) {
 }
 
 watch([() => props.show, () => props.user?.id], ([show, userId]) => {
-  if (show && typeof userId === 'number' && userId > 0) {
+  if (show && canEditProfile && typeof userId === 'number' && userId > 0) {
     void loadUserTeams(userId)
   } else if (!show) {
     userTeamsReqSeq += 1
@@ -239,8 +244,12 @@ const handleUpdateUser = async () => {
   const userId = props.user.id
   submitting.value = true
   try {
-    const data: any = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: form.rpm_limit }
-    if (form.password.trim()) data.password = form.password.trim()
+    const data: UpdateUserRequest = { username: form.username, notes: form.notes }
+    if (canEditProfile) {
+      Object.assign(data, { email: form.email, concurrency: form.concurrency, rpm_limit: form.rpm_limit })
+      if (canEditRole.value && form.role !== props.user.role) data.role = form.role
+      if (form.password.trim()) data.password = form.password.trim()
+    }
     // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.update(userId, data))
     if (Object.keys(form.customAttributes).length > 0) await adminAPI.userAttributes.updateUserAttributeValues(userId, form.customAttributes)

@@ -18,7 +18,7 @@
       <UFormField :label="t('admin.users.username')">
         <UInput v-model="form.username" maxlength="50" class="w-full" :placeholder="t('admin.users.enterUsername')" />
       </UFormField>
-      <UFormField :label="t('admin.users.form.roleLabel')">
+      <UFormField v-if="!authStore.isDelegatedAdmin" :label="t('admin.users.form.roleLabel')">
         <USelect v-model="form.role" name="role" :items="roleItems" class="w-full" />
       </UFormField>
       <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -62,6 +62,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'; import { adminAPI } from '@/api/admin'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
+import type { AdminUser } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
@@ -70,11 +72,13 @@ import { isUsernameValid } from '@/utils/usernamePolicy'
 const props = defineProps<{ show: boolean }>()
 const emit = defineEmits(['close', 'success']); const { t } = useI18n()
 const appStore = useAppStore()
+const authStore = useAuthStore()
 
-const form = reactive({ email: '', password: '', username: '', notes: '', role: 'user' as 'user' | 'admin', balance: '', concurrency: 1, rpm_limit: 0 })
+const form = reactive({ email: '', password: '', username: '', notes: '', role: 'user' as AdminUser['role'], balance: '', concurrency: 1, rpm_limit: 0 })
 const roleItems = computed(() => [
   { label: t('admin.users.roles.user'), value: 'user' },
-  { label: t('admin.users.roles.admin'), value: 'admin' }
+  { label: t('admin.users.roles.admin'), value: 'admin' },
+  { label: t('admin.users.roles.observer'), value: 'observer' }
 ])
 
 const stepUp = useStepUp()
@@ -99,7 +103,7 @@ const submit = async () => {
       const parsed = Number(balanceText)
       if (Number.isFinite(parsed)) desiredBalance = parsed
     }
-    const payload: Parameters<typeof adminAPI.users.create>[0] = { ...createPayload }
+    const payload: Parameters<typeof adminAPI.users.create>[0] = { ...createPayload, role: authStore.isDelegatedAdmin ? 'user' : createPayload.role }
     if (desiredBalance === 0) payload.balance = 0
     // 建号属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     const created = await stepUp.run(() => adminAPI.users.create(payload))

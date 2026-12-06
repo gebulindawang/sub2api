@@ -6161,6 +6161,9 @@
           :show="affiliateModal.open"
           :title="affiliateModal.mode === 'add' ? t('admin.settings.features.affiliate.modal.addTitle') : t('admin.settings.features.affiliate.modal.editTitle')"
           width="narrow"
+          :close-on-escape="!affiliateModal.saving"
+          :close-on-click-outside="!affiliateModal.saving"
+          :show-close-button="!affiliateModal.saving"
           @close="closeAffiliateModal"
         >
           <SettingGroup>
@@ -6196,7 +6199,8 @@
                     v-model="affiliateModal.userQuery"
                     type="text"
                     :placeholder="t('admin.settings.features.affiliate.modal.userPlaceholder')"
-                    @input="onAffiliateUserSearchInput"
+                    id="affiliate-user-search"
+                    :aria-label="t('admin.settings.features.affiliate.modal.userPlaceholder')"
                     class="w-full"
                   />
                   <div
@@ -6215,6 +6219,11 @@
                       {{ u.email }} <span class="text-xs text-muted">({{ u.username }})</span>
                     </UButton>
                   </div>
+                  <p v-if="affiliateModal.userQuery.trim() && !affiliateModal.userResults.length" class="mt-1 text-xs text-muted" role="status">
+                    {{ affiliateModal.userSearchError || t(affiliateModal.userSearching
+                      ? 'admin.settings.features.affiliate.modal.searchingUsers'
+                      : 'admin.settings.features.affiliate.modal.noUsersFound') }}
+                  </p>
                 </template>
               </template>
             </SettingRow>
@@ -6242,6 +6251,7 @@
               :in-summary="false">
               <template #control>
                 <UInput
+                  id="affiliate-user-invite-code"
                   v-model="affiliateModal.code"
                   type="text"
                   :placeholder="t('admin.settings.features.affiliate.modal.codePlaceholder')"
@@ -6259,6 +6269,7 @@
               <template #control>
                 <div class="relative">
                   <UInput
+                    id="affiliate-user-rebate-rate"
                     :model-value="(affiliateModal.rate as string)"
                     @update:model-value="affiliateModal.rate = $event"
                     type="number"
@@ -6353,15 +6364,15 @@
             </div>
           </div>
           <div class="mt-6 flex items-center justify-between gap-3">
-            <p v-if="!affiliateModalCanSubmit" class="text-xs text-muted">
-              {{ t('admin.settings.features.affiliate.modal.errorEmpty') }}
+            <p v-if="affiliateModalSubmitHint" class="text-xs text-muted">
+              {{ t(affiliateModalSubmitHint) }}
             </p>
             <span v-else></span>
             <div class="flex gap-2">
-              <UButton @click="closeAffiliateModal" color="neutral" variant="outline">
+              <UButton :disabled="affiliateModal.saving" @click="closeAffiliateModal" color="neutral" variant="outline">
                 {{ t('common.cancel') }}
               </UButton>
-              <UButton :disabled="affiliateModal.saving || !affiliateModalCanSubmit" @click="submitAffiliateModal">
+              <UButton id="affiliate-user-save" :disabled="affiliateModal.saving || !affiliateModalCanSubmit" @click="submitAffiliateModal">
                 {{ affiliateModal.saving ? t('common.saving') : t('common.save') }}
               </UButton>
             </div>
@@ -6411,21 +6422,10 @@
         <!-- Tab: Payment -->
         <div v-show="activeTab === 'payment'" class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- Payment System Settings -->
-          <SettingsSection id="settings-payment" :title="t('admin.settings.payment.title')">
-            <template #description>
-              <span>
-                {{ t("admin.settings.payment.description") }}
-                <a
-                  :href="paymentGuideHref"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="ml-2 inline-flex items-center text-primary hover:underline"
-                >
-                  <UIcon name="i-lucide-external-link" class="size-3.5 mr-0.5" />
-                  {{ t("admin.settings.payment.configGuide") }}
-                </a>
-              </span>
-            </template>
+          <SettingsSection
+            id="settings-payment"
+            :title="t('admin.settings.payment.title')"
+            :description="t('admin.settings.payment.description')">
             <SettingPanel>
               <!-- Enable toggle -->
               <SettingGroup>
@@ -6664,21 +6664,8 @@
                     :on="true"
                     :in-summary="false"
                     persistent-summary
-                    :summary="t('common.settingsSummary.itemCount', { count: (allPaymentTypes).length })">
-                    <template #hint>
-                      <span>
-                        {{ t("admin.settings.payment.enabledPaymentTypesHint") }}
-                        <a
-                          :href="paymentMethodsHref"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="ml-1 text-primary hover:underline"
-                        >
-                          {{ t("admin.settings.payment.findProvider") }}
-                          <UIcon name="i-lucide-external-link" class="size-3.5 mb-0.5 ml-0.5 inline" />
-                        </a>
-                      </span>
-                    </template>
+                    :summary="t('common.settingsSummary.itemCount', { count: (allPaymentTypes).length })"
+                    :hint="t('admin.settings.payment.enabledPaymentTypesHint')">
                     <template #fields>
                       <div class="mt-1.5 flex flex-wrap gap-2">
                         <UButton
@@ -6751,6 +6738,17 @@
             @toggle-field="handleToggleField"
             @toggle-type="handleToggleType"
             @reorder="handleReorderProviders"
+          />
+
+          <!-- Invoice Integration Settings -->
+          <InvoiceSettingsSection
+            v-model="invoiceFormModel"
+            :api-key-configured="Boolean(form.invoice_api_key_configured)"
+            :webhook-secret-configured="Boolean(form.invoice_webhook_secret_configured)"
+            :webhook-url="String(form.invoice_webhook_url || '')"
+            :frontend-url="form.frontend_url"
+            :disabled="loadFailed"
+            @webhook-synced="handleInvoiceWebhookSynced"
           />
         </div>
 
@@ -6918,39 +6916,58 @@
             :description="t('admin.settings.testEmail.description')"
           >
             <SettingPanel hide-summary>
-              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 [&>.setting-row]:min-w-0 [&>.setting-row]:flex-1">
+              <SettingGroup>
                 <SettingRow
+                  v-if="smtpRelayItems.length > 0"
                   wide-control
-                  :label="t('admin.settings.testEmail.recipientEmail')"
+                  :label="t('admin.settings.testEmail.channel')"
                   :on="true"
-                  :in-summary="false">
+                  :in-summary="false"
+                >
                   <template #control>
-                    <UInput
-                      v-model="testEmailAddress"
-                      type="email"
-                      :placeholder="
-                        t('admin.settings.testEmail.recipientEmailPlaceholder')
-                      "
-                      class="w-full"
+                    <Select
+                      v-model="testEmailChannel"
+                      :options="testEmailChannelOptions"
+                      :searchable="false"
+                      class="w-full sm:w-96"
+                      data-testid="test-email-channel-select"
                     />
                   </template>
                 </SettingRow>
-                <UButton
-                  :loading="sendingTestEmail"
-                  @click="sendTestEmail"
-                  :disabled="
-                    sendingTestEmail || !testEmailAddress || loadFailed
-                  "
-                  color="neutral"
-                  variant="outline"
-                >
-                  {{
-                    sendingTestEmail
-                      ? t("admin.settings.testEmail.sending")
-                      : t("admin.settings.testEmail.sendTestEmail")
-                  }}
-                </UButton>
-              </div>
+                <div class="flex flex-wrap items-center gap-x-4 gap-y-2 [&>.setting-row]:min-w-0 [&>.setting-row]:flex-1">
+                  <SettingRow
+                    wide-control
+                    :label="t('admin.settings.testEmail.recipientEmail')"
+                    :on="true"
+                    :in-summary="false">
+                    <template #control>
+                      <UInput
+                        v-model="testEmailAddress"
+                        type="email"
+                        :placeholder="
+                          t('admin.settings.testEmail.recipientEmailPlaceholder')
+                        "
+                        class="w-full"
+                      />
+                    </template>
+                  </SettingRow>
+                  <UButton
+                    :loading="sendingTestEmail"
+                    @click="sendTestEmail"
+                    :disabled="
+                      sendingTestEmail || !testEmailAddress || loadFailed
+                    "
+                    color="neutral"
+                    variant="outline"
+                  >
+                    {{
+                      sendingTestEmail
+                        ? t("admin.settings.testEmail.sending")
+                        : t("admin.settings.testEmail.sendTestEmail")
+                    }}
+                  </UButton>
+                </div>
+              </SettingGroup>
             </SettingPanel>
           </SettingsSection>
 
@@ -7179,6 +7196,7 @@ import Select from "@/components/common/Select.vue";
 import ConfirmDialog from "@/components/common/ConfirmDialog.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
 import PaymentProviderList from "@/components/payment/PaymentProviderList.vue";
+import InvoiceSettingsSection, { type InvoiceSettingsFormModel } from "@/components/admin/settings/InvoiceSettingsSection.vue";
 import PaymentProviderDialog from "@/components/payment/PaymentProviderDialog.vue";
 import GroupBadge from "@/components/common/GroupBadge.vue";
 import GroupOptionItem from "@/components/common/GroupOptionItem.vue";
@@ -7250,18 +7268,6 @@ const isZhLocale = computed(() => locale.value.startsWith("zh"));
 function localText(zh: string, en: string): string {
   return isZhLocale.value ? zh : en;
 }
-
-const paymentGuideHref = computed(() =>
-  locale.value.startsWith("zh")
-    ? "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md"
-    : "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md",
-);
-
-const paymentMethodsHref = computed(() =>
-  locale.value.startsWith("zh")
-    ? "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md#支持的支付方式"
-    : "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md#supported-payment-methods",
-);
 
 type SettingsTab =
   | "general"
@@ -7373,38 +7379,47 @@ function mapSmtpRelaysToFormItems(
   relays: import("@/api/admin/settings").SmtpRelayConfig[] | undefined,
 ): SmtpRelayFormItem[] {
   if (!Array.isArray(relays)) return [];
-  return relays.map((r) => ({
-    id: r.id,
-    name: r.name || "",
-    enabled: Boolean(r.enabled),
-    priority: typeof r.priority === "number" ? r.priority : 10,
-    weight: typeof r.weight === "number" && r.weight > 0 ? r.weight : 1,
-    host: r.host || "",
-    port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
-    username: r.username || "",
-    password: "",
-    password_configured: Boolean(r.password_configured),
-    password_dirty: false,
-    saved_host: r.host || "",
-    saved_port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
-    from: r.from || "",
-    from_name: r.from_name || "",
-    use_tls: Boolean(r.use_tls),
-    max_per_minute: typeof r.max_per_minute === "number" ? r.max_per_minute : 0,
-    max_per_hour: typeof r.max_per_hour === "number" ? r.max_per_hour : 0,
-  }));
+  return relays.map((r) => {
+    const provider = r.provider === "cloudflare" ? "cloudflare" : "smtp";
+    return {
+      id: r.id,
+      name: r.name || "",
+      provider,
+      account_id: r.account_id || "",
+      enabled: Boolean(r.enabled),
+      priority: typeof r.priority === "number" ? r.priority : 10,
+      weight: typeof r.weight === "number" && r.weight > 0 ? r.weight : 1,
+      host: r.host || "",
+      port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
+      username: r.username || "",
+      password: "",
+      password_configured: Boolean(r.password_configured),
+      password_dirty: false,
+      saved_provider: provider,
+      saved_account_id: r.account_id || "",
+      saved_host: r.host || "",
+      saved_port: typeof r.port === "number" && r.port > 0 ? r.port : 587,
+      from: r.from || "",
+      from_name: r.from_name || "",
+      use_tls: Boolean(r.use_tls),
+      max_per_minute: typeof r.max_per_minute === "number" ? r.max_per_minute : 0,
+      max_per_hour: typeof r.max_per_hour === "number" ? r.max_per_hour : 0,
+    };
+  });
 }
 
 function serializeSmtpRelaysForSave(): import("@/api/admin/settings").SmtpRelayInput[] {
   return smtpRelayItems.value.map((r) => ({
     id: r.id,
     name: r.name.trim(),
+    provider: r.provider === "cloudflare" ? "cloudflare" : "smtp",
+    account_id: r.provider === "cloudflare" ? r.account_id.trim() : "",
     enabled: Boolean(r.enabled),
     priority: Number.isFinite(r.priority) ? r.priority : 10,
     weight: Number.isFinite(r.weight) && r.weight > 0 ? r.weight : 1,
-    host: r.host.trim(),
+    host: r.provider === "cloudflare" ? "" : r.host.trim(),
     port: Number.isFinite(r.port) && r.port > 0 ? r.port : 587,
-    username: r.username.trim(),
+    username: r.provider === "cloudflare" ? "" : r.username.trim(),
     password: r.password_dirty && r.password ? r.password : undefined,
     from: r.from.trim(),
     from_name: r.from_name.trim(),
@@ -7416,6 +7431,47 @@ function serializeSmtpRelaysForSave(): import("@/api/admin/settings").SmtpRelayI
 const sendingTestEmail = ref(false);
 const smtpPasswordManuallyEdited = ref(false);
 const testEmailAddress = ref("");
+const testEmailChannel = ref("primary");
+
+const testEmailChannelOptions = computed(() => {
+  const primaryLabel = form.smtp_host.trim()
+    ? `${t("admin.settings.testEmail.primarySmtpOption")} (${form.smtp_host.trim()})`
+    : t("admin.settings.testEmail.primarySmtpOption");
+  const options = [{ value: "primary", label: primaryLabel }];
+  for (let i = 0; i < smtpRelayItems.value.length; i += 1) {
+    const relay = smtpRelayItems.value[i];
+    const badge =
+      relay.provider === "cloudflare"
+        ? t("admin.settings.smtp.relays.providerBadgeCloudflare")
+        : t("admin.settings.smtp.relays.providerBadgeSmtp");
+    const name =
+      relay.name.trim() ||
+      t(
+        relay.provider === "cloudflare"
+          ? "admin.settings.smtp.relays.defaultCloudflareName"
+          : "admin.settings.smtp.relays.defaultName",
+        { index: i + 1 },
+      );
+    options.push({
+      value: relay.id,
+      label: `[${badge}] ${name}`,
+    });
+  }
+  return options;
+});
+
+watch(
+  smtpRelayItems,
+  (items) => {
+    if (
+      testEmailChannel.value !== "primary" &&
+      !items.some((r) => r.id === testEmailChannel.value)
+    ) {
+      testEmailChannel.value = "primary";
+    }
+  },
+  { deep: false },
+);
 const registrationEmailSuffixWhitelistTags = ref<string[]>([]);
 const registrationEmailSuffixWhitelistDraft = ref("");
 const forwardedClientIpHeaderDraft = ref("");
@@ -7963,6 +8019,17 @@ type SettingsForm = Omit<
   channel_monitor_show_quota: boolean;
   channel_monitor_hide_user_ranking: boolean;
   payment_recharge_center_enabled: boolean;
+  invoice_enabled: boolean;
+  invoice_api_base_url: string;
+  invoice_api_key: string;
+  invoice_clear_api_key: boolean;
+  invoice_api_key_configured: boolean;
+  invoice_fee_surcharge_percent: number;
+  invoice_cny_to_balance_rate: number;
+  invoice_default_item: string;
+  invoice_min_amount_cny: number;
+  invoice_webhook_url: string;
+  invoice_webhook_secret_configured: boolean;
   smtp_password: string;
   turnstile_secret_key: string;
   tencent_captcha_app_secret_key: string;
@@ -8081,6 +8148,17 @@ const form = reactive<SettingsForm>({
   payment_cancel_rate_limit_window_mode: "rolling",
   payment_alipay_force_qrcode: false,
   payment_alipay_mobile_precreate_deep_link: false,
+  invoice_enabled: false,
+  invoice_api_base_url: "",
+  invoice_api_key: "",
+  invoice_clear_api_key: false,
+  invoice_api_key_configured: false,
+  invoice_fee_surcharge_percent: 1,
+  invoice_cny_to_balance_rate: 0,
+  invoice_default_item: "技术服务费",
+  invoice_min_amount_cny: 0.01,
+  invoice_webhook_url: "",
+  invoice_webhook_secret_configured: false,
   table_default_page_size: tablePageSizeDefault,
   table_page_size_options: [10, 20, 50, 100],
   custom_menu_items: [] as Array<{
@@ -9437,6 +9515,13 @@ async function loadSettings() {
     smtpRelayStatuses.value = Array.isArray(settings.smtp_relay_statuses)
       ? settings.smtp_relay_statuses
       : [];
+    if (!form.smtp_host.trim() && smtpRelayItems.value.length > 0) {
+      const preferred =
+        smtpRelayItems.value.find((r) => r.enabled) || smtpRelayItems.value[0];
+      testEmailChannel.value = preferred.id;
+    } else {
+      testEmailChannel.value = "primary";
+    }
     form.turnstile_secret_key = "";
     form.tencent_captcha_app_secret_key = "";
     form.tencent_captcha_cloud_secret_id = "";
@@ -9502,6 +9587,8 @@ async function loadSettings() {
       form.wechat_connect_mode,
     );
     form.oidc_connect_client_secret = "";
+    form.invoice_api_key = "";
+    form.invoice_clear_api_key = false;
 
     // Load OpenAI fast/flex policy rules from bulk settings.
     // 仅当 payload 真的包含该字段时填充并标记为已加载；否则保持表单空值，
@@ -9886,6 +9973,23 @@ function buildSettingsPayload(): UpdateSettingsRequest {
       payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
       payment_alipay_mobile_precreate_deep_link:
         form.payment_alipay_mobile_precreate_deep_link,
+      // Invoice integration configuration
+      invoice_enabled: form.invoice_enabled,
+      invoice_api_base_url: form.invoice_api_base_url.trim(),
+      ...(form.invoice_api_key.trim()
+        ? { invoice_api_key: form.invoice_api_key.trim() }
+        : form.invoice_clear_api_key
+          ? { invoice_clear_api_key: true }
+          : {}),
+      invoice_fee_surcharge_percent:
+        Number(form.invoice_fee_surcharge_percent) || 0,
+      invoice_cny_to_balance_rate:
+        Number(form.invoice_cny_to_balance_rate) || 0,
+      invoice_default_item: form.invoice_default_item.trim() || "技术服务费",
+      invoice_min_amount_cny: Math.max(
+        0.01,
+        Number(form.invoice_min_amount_cny) || 0.01,
+      ),
       openai_low_upstream_rate_priority_enabled:
         form.openai_low_upstream_rate_priority_enabled,
       openai_oauth_scheduling_rate_multiplier:
@@ -10214,6 +10318,9 @@ async function saveSettings() {
       form.wechat_connect_mode,
     );
     form.oidc_connect_client_secret = "";
+    form.invoice_api_key = "";
+    form.invoice_clear_api_key = false;
+    form.invoice_api_key_configured = Boolean(updated.invoice_api_key_configured);
     // Refresh OpenAI fast/flex policy from server response
     if (
       updated.openai_fast_policy_settings &&
@@ -10321,19 +10428,57 @@ async function sendTestEmail() {
 
   sendingTestEmail.value = true;
   try {
-    const smtpPasswordForSend = smtpPasswordManuallyEdited.value
-      ? form.smtp_password
-      : "";
-    const result = await adminAPI.settings.sendTestEmail({
-      email: testEmailAddress.value,
-      smtp_host: form.smtp_host,
-      smtp_port: form.smtp_port,
-      smtp_username: form.smtp_username,
-      smtp_password: smtpPasswordForSend,
-      smtp_from_email: form.smtp_from_email,
-      smtp_from_name: form.smtp_from_name,
-      smtp_use_tls: form.smtp_use_tls,
-    });
+    const selectedRelay =
+      testEmailChannel.value !== "primary"
+        ? smtpRelayItems.value.find((r) => r.id === testEmailChannel.value)
+        : undefined;
+    let result: { message: string };
+    if (selectedRelay) {
+      if (selectedRelay.provider === "cloudflare") {
+        result = await adminAPI.settings.sendTestEmail({
+          email: testEmailAddress.value,
+          relay_id: selectedRelay.id,
+          provider: "cloudflare",
+          cloudflare_account_id: selectedRelay.account_id.trim(),
+          smtp_password: selectedRelay.password_dirty
+            ? selectedRelay.password
+            : "",
+          smtp_from_email: selectedRelay.from.trim(),
+          smtp_from_name: selectedRelay.from_name.trim(),
+        });
+      } else {
+        result = await adminAPI.settings.sendTestEmail({
+          email: testEmailAddress.value,
+          relay_id: selectedRelay.id,
+          provider: "smtp",
+          smtp_host: selectedRelay.host.trim(),
+          smtp_port: selectedRelay.port || 587,
+          smtp_username: selectedRelay.username.trim(),
+          smtp_password: selectedRelay.password_dirty
+            ? selectedRelay.password
+            : "",
+          smtp_from_email:
+            selectedRelay.from.trim() || form.smtp_from_email.trim(),
+          smtp_from_name:
+            selectedRelay.from_name.trim() || form.smtp_from_name.trim(),
+          smtp_use_tls: selectedRelay.use_tls,
+        });
+      }
+    } else {
+      const smtpPasswordForSend = smtpPasswordManuallyEdited.value
+        ? form.smtp_password
+        : "";
+      result = await adminAPI.settings.sendTestEmail({
+        email: testEmailAddress.value,
+        smtp_host: form.smtp_host,
+        smtp_port: form.smtp_port,
+        smtp_username: form.smtp_username,
+        smtp_password: smtpPasswordForSend,
+        smtp_from_email: form.smtp_from_email,
+        smtp_from_name: form.smtp_from_name,
+        smtp_use_tls: form.smtp_use_tls,
+      });
+    }
     // API returns { message: "..." } on success, errors are thrown as exceptions
     appStore.showSuccess(result.message || t("admin.settings.testEmailSent"));
   } catch (error: unknown) {
@@ -10890,6 +11035,34 @@ function isPaymentTypeEnabled(type: string): boolean {
   return form.payment_enabled_types.includes(type);
 }
 
+const invoiceFormModel = computed<InvoiceSettingsFormModel>({
+  get: () => ({
+    invoice_enabled: Boolean(form.invoice_enabled),
+    invoice_api_base_url: String(form.invoice_api_base_url || ""),
+    invoice_api_key: String(form.invoice_api_key || ""),
+    invoice_clear_api_key: Boolean(form.invoice_clear_api_key),
+    invoice_fee_surcharge_percent: Number(form.invoice_fee_surcharge_percent ?? 1),
+    invoice_cny_to_balance_rate: Number(form.invoice_cny_to_balance_rate ?? 0),
+    invoice_default_item: String(form.invoice_default_item || "技术服务费"),
+    invoice_min_amount_cny: Number(form.invoice_min_amount_cny ?? 0.01),
+  }),
+  set: (next) => {
+    form.invoice_enabled = next.invoice_enabled;
+    form.invoice_api_base_url = next.invoice_api_base_url;
+    form.invoice_api_key = next.invoice_api_key;
+    form.invoice_clear_api_key = next.invoice_clear_api_key;
+    form.invoice_fee_surcharge_percent = next.invoice_fee_surcharge_percent;
+    form.invoice_cny_to_balance_rate = next.invoice_cny_to_balance_rate;
+    form.invoice_default_item = next.invoice_default_item;
+    form.invoice_min_amount_cny = next.invoice_min_amount_cny;
+  },
+});
+
+function handleInvoiceWebhookSynced(url: string) {
+  form.invoice_webhook_url = url;
+  form.invoice_webhook_secret_configured = true;
+}
+
 const hasAnyPaymentTypeEnabled = computed(
   () => form.payment_enabled_types.length > 0,
 );
@@ -11331,11 +11504,12 @@ interface AffiliateModalState {
   saving: boolean;
   userQuery: string;
   userResults: AffiliateSimpleUser[];
+  userSearching: boolean;
+  userSearchError: string;
   selectedUser: AffiliateSimpleUser | null;
   editingEntry: AffiliateAdminEntry | null;
   code: string;
   rate: string | number;
-  searchTimer: number | null;
   // 额外邀请码（默认码之外的）
   codes: AdminUserAffiliateCode[];
   codesQuota: AdminUserAffiliateCodeQuota;
@@ -11352,11 +11526,12 @@ const affiliateModal = reactive<AffiliateModalState>({
   saving: false,
   userQuery: "",
   userResults: [],
+  userSearching: false,
+  userSearchError: "",
   selectedUser: null,
   editingEntry: null,
   code: "",
   rate: "",
-  searchTimer: null,
   codes: [],
   codesQuota: { max: 9, used: 0, limit: 9 },
   defaultInviteCount: 0,
@@ -11597,26 +11772,43 @@ function removeAffiliateCode(code: string) {
 
 function closeAffiliateModal() {
   affiliateModal.open = false;
-  if (affiliateModal.searchTimer != null) {
-    window.clearTimeout(affiliateModal.searchTimer);
-    affiliateModal.searchTimer = null;
-  }
 }
 
-function onAffiliateUserSearchInput() {
-  const q = affiliateModal.userQuery.trim();
-  if (!q) {
+// Watch the committed input value. The native input event can run before
+// UInput updates v-model, especially when an entire address is pasted.
+watch(
+  () => affiliateModal.open && affiliateModal.mode === "add" && !affiliateModal.selectedUser
+    ? affiliateModal.userQuery.trim()
+    : "",
+  (query, _previousQuery, onCleanup) => {
     affiliateModal.userResults = [];
-    return;
-  }
-  debounceTimer(affiliateModal, 300, async () => {
-    try {
-      affiliateModal.userResults = await affiliatesAPI.lookupUsers(q);
-    } catch (err) {
-      appStore.showError(extractApiErrorMessage(err, t("common.error")));
-    }
-  });
-}
+    affiliateModal.userSearchError = "";
+    affiliateModal.userSearching = Boolean(query);
+    if (!query) return;
+
+    let current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const users = await affiliatesAPI.lookupUsers(query);
+        if (current) affiliateModal.userResults = users;
+      } catch (err) {
+        if (current) {
+          affiliateModal.userSearchError = extractApiErrorMessage(
+            err,
+            t("admin.settings.features.affiliate.modal.userSearchFailed"),
+          );
+        }
+      } finally {
+        if (current) affiliateModal.userSearching = false;
+      }
+    }, 300);
+    onCleanup(() => {
+      current = false;
+      window.clearTimeout(timer);
+    });
+  },
+  { flush: "sync" },
+);
 
 // selectAffiliateUser picks a user from the dropdown and collapses the search
 // UI. Clearing the result list also clears the visual dropdown.
@@ -11630,33 +11822,21 @@ function clearSelectedAffiliateUser() {
   affiliateModal.selectedUser = null;
 }
 
-// affiliateModalCanSubmit guards the Save button: must have a user picked AND
-// produce at least one field change. Without this the admin could "save" an
-// empty payload that silently does nothing — the user reported exactly that
-// confusion.
-const affiliateModalCanSubmit = computed(() => {
-  if (affiliateModal.mode === "add") {
-    if (!affiliateModal.selectedUser) return false;
-  } else if (!affiliateModal.editingEntry) {
-    return false;
-  }
+const affiliateModalSubmitHint = computed(() => {
+  const user = affiliateModal.mode === "add" ? affiliateModal.selectedUser : affiliateModal.editingEntry;
+  if (!user) return "admin.settings.features.affiliate.modal.selectUser";
+
   const codeFilled = affiliateModal.code.trim() !== "";
   const rateFilled = String(affiliateModal.rate ?? "").trim() !== "";
-  if (codeFilled || rateFilled) return true;
-  // Edit mode + empty rate input is a meaningful "clear" only if the user
-  // currently has an exclusive rate to clear.
-  return (
-    affiliateModal.mode === "edit" &&
-    affiliateModal.editingEntry?.aff_rebate_rate_percent != null
-  );
+  // An empty rate in edit mode clears an existing override.
+  const clearsRate = affiliateModal.mode === "edit" && affiliateModal.editingEntry?.aff_rebate_rate_percent != null;
+  if (codeFilled || rateFilled || clearsRate) return "";
+  return "admin.settings.features.affiliate.modal.errorEmpty";
 });
+const affiliateModalCanSubmit = computed(() => !affiliateModalSubmitHint.value);
 
 async function submitAffiliateModal() {
-  if (!affiliateModalCanSubmit.value) {
-    // Should be unreachable because the button is disabled, but keep a guard.
-    appStore.showError(t("admin.settings.features.affiliate.modal.errorEmpty"));
-    return;
-  }
+  if (affiliateModal.saving || !affiliateModalCanSubmit.value) return;
 
   let userId: number;
   if (affiliateModal.mode === "add") {
@@ -11681,13 +11861,18 @@ async function submitAffiliateModal() {
 
   affiliateModal.saving = true;
   try {
-    await affiliatesAPI.updateUserSettings(userId, payload);
+    await settingsStepUp.run(() => affiliatesAPI.updateUserSettings(userId, payload));
     appStore.showSuccess(t("common.saved"));
     closeAffiliateModal();
     affiliateState.page = 1;
     await loadAffiliateUsers();
   } catch (err) {
-    appStore.showError(extractApiErrorMessage(err, t("common.error")));
+    if (isStepUpCancelled(err)) return;
+    if (isStepUpBlocked(err) || isStepUpUnavailable(err)) {
+      reportProviderActionError(err);
+    } else {
+      appStore.showError(extractApiErrorMessage(err, t("common.error")));
+    }
   } finally {
     affiliateModal.saving = false;
   }

@@ -17,6 +17,9 @@ const { appStore, authStore, plazaApi } = vi.hoisted(() => ({
     docUrl: '',
     apiBaseUrl: '',
     subsiteId: 0,
+    get isSubsite() {
+      return this.subsiteId > 0
+    },
     subsiteFooterText: '',
     subsiteContactUrl: '',
     publicSettingsLoaded: true,
@@ -203,14 +206,21 @@ describe('HomeView custom and compact modes', () => {
     expect(wrapper.find('[data-testid="compact-home"]').exists()).toBe(false)
   })
 
-  it('renders custom URL content ahead of compact mode', async () => {
+  it('renders custom URL content ahead of compact mode (case-insensitive scheme and safe URL gate)', async () => {
     const wrapper = await mountHome({
       compact_home_enabled: true,
-      home_content: ' https://example.com/home ',
+      home_content: ' HTTPS://example.com/home ',
     })
 
     expect(wrapper.get('iframe').attributes('src')).toBe('https://example.com/home')
     expect(wrapper.find('[data-testid="compact-home"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    const unsafeWrapper = await mountHome({
+      home_content: 'https://example.com/bad\\path',
+    })
+    expect(unsafeWrapper.find('iframe').exists()).toBe(false)
+    unsafeWrapper.unmount()
   })
 
   it('treats whitespace-only custom content as empty and selects compact mode', async () => {
@@ -250,12 +260,13 @@ describe('HomeView default home structure', () => {
     const wrapper = await mountHome()
     const text = wrapper.text()
 
-    expect(wrapper.find('[data-testid="home-hero"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="home-status"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="home-quickstart"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="home-agent-setup"]').exists()).toBe(true)
+    expect(byTestId(wrapper, 'home-hero').find('[data-testid="home-gateway-scene"]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-home-chapter]').map((chapter) => chapter.attributes('id'))).toEqual([
+      'home-intro', 'home-models', 'home-quickstart', 'home-tools',
+    ])
+    expect(hrefs(wrapper)).toEqual(expect.arrayContaining(['#home-models', '#home-quickstart', '#home-tools']))
     expect(text).toContain('home.heroSubtitle')
-    expect(text).toContain('home.providers.title')
+    expect(text).toContain('home.ecosystem.title')
     expect(text).toContain('home.quickStart.title')
     expect(text).toContain('home.quickStart.createKey.title')
     expect(text).toContain('home.quickStart.config.title')
@@ -272,6 +283,40 @@ describe('HomeView default home structure', () => {
     expect(linkHref(wrapper, 'home-agent-card-claude-code')).toBe('/docs?page=agent-setup&agent=claude-code')
     expect(linkHref(wrapper, 'home-agent-card-codex')).toBe('/docs?page=agent-setup&agent=codex')
     expect(linkHref(wrapper, 'home-agent-setup-ccs')).toBe('/docs?page=agent-setup#site-ccswitch-workflow')
+  })
+
+  it('shows two client rows in the second chapter and links to the matching guides', async () => {
+    const wrapper = await mountHome()
+    const second = byTestId(wrapper, 'home-status')
+    const rail = byTestId(second, 'home-client-rail')
+    const rows = rail.findAll('ul:not([aria-hidden])')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('DeepSeek Harness')
+    expect(rows[0].get('a[href$="agent=codex"]').text()).toBe('Codex')
+    expect(rows[1].get('a[href$="agent=kelivo"]').text()).toBe('Kelivo')
+    expect(rail.findAll('ul[aria-hidden] a').every(link => link.attributes('tabindex') === '-1')).toBe(true)
+    const pause = rail.get('button')
+    expect(pause.text()).toBe('')
+    expect(pause.attributes('aria-label')).toBe('home.ecosystem.pauseScroll')
+    await pause.trigger('click')
+    expect(pause.attributes('aria-pressed')).toBe('true')
+    await pause.trigger('click')
+    expect(pause.attributes('aria-pressed')).toBe('false')
+    expect(second.find('[data-testid="home-provider-list"]').exists()).toBe(false)
+    expect(byTestId(second, 'home-direct-import-magpie').exists()).toBe(true)
+  })
+
+  it('routes the one-click import buttons to guides or the signed-in connector pages', async () => {
+    const visitor = await mountHome()
+    expect(linkHref(visitor, 'home-direct-import-ccswitch')).toBe('/docs?page=agent-setup#site-ccswitch-workflow')
+    expect(linkHref(visitor, 'home-direct-import-magpie')).toBe('/docs?page=agent-setup')
+    expect(visitor.find('[data-testid="home-agent-setup-magpie"]').exists()).toBe(false)
+
+    authStore.isAuthenticated = true
+    const signedIn = await mountHome()
+    expect(linkHref(signedIn, 'home-direct-import-ccswitch')).toBe('/connect/cc-switch')
+    expect(linkHref(signedIn, 'home-direct-import-magpie')).toBe('/connect/magpie')
+    expect(linkHref(signedIn, 'home-agent-setup-magpie')).toBe('/connect/magpie')
   })
 
   it('renders the three quick-start steps in order', async () => {
@@ -393,7 +438,6 @@ describe('HomeView figures and platform data', () => {
 
     expect(plazaApi.getModelPlaza).not.toHaveBeenCalled()
     expect(statPairs(wrapper)).toEqual(serviceStats)
-    expect(wrapper.find('[data-testid="home-provider-list"]').exists()).toBe(true)
   })
 
   it('omits plaza figures when the request fails and keeps the user balance', async () => {
@@ -411,7 +455,6 @@ describe('HomeView figures and platform data', () => {
 
     expect(plazaApi.getModelPlaza).not.toHaveBeenCalled()
     expect(statPairs(wrapper)).toEqual(serviceStats)
-    expect(wrapper.find('[data-testid="home-provider-list"]').exists()).toBe(true)
   })
 
   it('shows the model plaza link to anonymous visitors when public access is enabled', async () => {
@@ -501,10 +544,34 @@ describe('HomeView code examples', () => {
 
   it('reads the public setting when the store has no endpoint of its own', async () => {
     appStore.apiBaseUrl = ''
-    const wrapper = await mountHome({ api_base_url: 'https://kedaya.example/v1' })
+    const wrapper = await mountHome({ api_base_url: 'https://gateway.example/v1' })
 
-    expect(byTestId(wrapper, 'home-request-example').text()).toContain('curl https://kedaya.example/v1/chat/completions')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('curl https://gateway.example/v1/chat/completions')
     expect(byTestId(wrapper, 'home-request-example').text()).not.toContain('/v1/v1')
+  })
+
+  it('normalizes endpointBase via URL, strips credentials/query/hash, and falls back on unsafe schemes or quotes', async () => {
+    appStore.apiBaseUrl = 'https://user:secret@api.example.com/v1?foo=bar#frag'
+    const stripped = await mountHome()
+    expect(byTestId(stripped, 'home-base-url-example').text()).toBe('https://api.example.com/v1')
+    expect(byTestId(stripped, 'home-request-example').text()).not.toContain('user:')
+    expect(byTestId(stripped, 'home-request-example').text()).not.toContain('foo=bar')
+    expect(byTestId(stripped, 'home-request-example').text()).not.toContain('#frag')
+    stripped.unmount()
+
+    for (const bad of [
+      'javascript:alert(1)',
+      'https://evil.test" ; rm -rf /',
+      'https://evil.test\\path',
+      'https://evil.test/$(id);whoami',
+    ]) {
+      appStore.apiBaseUrl = bad
+      const fallback = await mountHome()
+      expect(byTestId(fallback, 'home-base-url-example').text(), bad).toBe(`${window.location.origin}/v1`)
+      expect(byTestId(fallback, 'home-request-example').text(), bad).not.toContain('evil.test')
+      expect(byTestId(fallback, 'home-request-example').text(), bad).not.toContain('$(id)')
+      fallback.unmount()
+    }
   })
 
   it('builds the curl example with real field names and a listed model', async () => {
@@ -550,6 +617,61 @@ describe('HomeView code examples', () => {
     expect(copied).toContain('/v1/chat/completions')
     expect(byTestId(wrapper, 'home-copy-request').text()).toContain('common.copied')
   })
+
+  it('switches between OpenAI, Anthropic, and Gemini wire formats and languages cleanly', async () => {
+    appStore.apiBaseUrl = 'https://api.example.com'
+    plazaApi.getModelPlaza.mockResolvedValue(plazaResponse())
+    const wrapper = await mountHome({ model_plaza_enabled: true, model_plaza_require_auth: false })
+
+    // Endpoint copy pill copies the full HTTP request URL for the selected protocol
+    await byTestId(wrapper, 'home-code-endpoint-copy').trigger('click')
+    await flushPromises()
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith('https://api.example.com/v1/chat/completions')
+
+    await byTestId(wrapper, 'home-code-proto-anthropic').trigger('click')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('https://api.example.com/v1/messages')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('"model":"claude-a"')
+    await byTestId(wrapper, 'home-code-endpoint-copy').trigger('click')
+    await flushPromises()
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith('https://api.example.com/v1/messages')
+
+    await byTestId(wrapper, 'home-code-lang-python').trigger('click')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('anthropic.Anthropic(base_url="https://api.example.com"')
+
+    // Fixture has no Gemini group, so Gemini native example must keep YOUR_MODEL_ID instead of claude-a
+    await byTestId(wrapper, 'home-code-proto-gemini').trigger('click')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('genai.Client(')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('model="YOUR_MODEL_ID"')
+    await byTestId(wrapper, 'home-code-endpoint-copy').trigger('click')
+    await flushPromises()
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(
+      'https://api.example.com/v1beta/models/YOUR_MODEL_ID:generateContent',
+    )
+
+    await byTestId(wrapper, 'home-code-lang-javascript').trigger('click')
+    expect(byTestId(wrapper, 'home-code-lang-javascript').attributes('aria-pressed')).toBe('true')
+    expect(byTestId(wrapper, 'home-request-example').text()).toContain('import { GoogleGenAI } from "@google/genai"')
+    await byTestId(wrapper, 'home-copy-request').trigger('click')
+    await flushPromises()
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith(byTestId(wrapper, 'home-request-example').text())
+  })
+
+  it('renders live pricing preview strictly from returned plaza pricing data', async () => {
+    const base = plazaResponse()
+    base.groups[0].models[0].official_pricing = {
+      input_price: 0.000003,
+      output_price: 0.000015,
+      cache_write_price: null,
+      cache_read_price: 0.0000003,
+    }
+    plazaApi.getModelPlaza.mockResolvedValue(base)
+
+    const wrapper = await mountHome({ model_plaza_enabled: true, model_plaza_require_auth: false })
+    const preview = byTestId(wrapper, 'home-pricing-preview')
+    expect(preview.text()).toContain('claude-a')
+    expect(preview.text()).toContain('$3.00')
+    expect(preview.text()).toContain('$15.00')
+  })
 })
 
 describe('HomeView footer', () => {
@@ -563,9 +685,12 @@ describe('HomeView footer', () => {
 
     const home = await mountHome()
     expect(hrefs(home)).toContain('/legal/disclaimer')
+    for (const wrapper of [compact, home]) {
+      expect(hrefs(wrapper).some((href) => href.includes('github.com'))).toBe(false)
+    }
   })
 
-  it('hides main-site GitHub link and renders sanitized subsite footer & contact URL on subsites', async () => {
+  it('renders tenant footer and support links with white-label branding', async () => {
     try {
       appStore.subsiteId = 101
       appStore.subsiteFooterText = 'Powered by Partner AI'
@@ -637,12 +762,23 @@ describe('HomeView i18n keys', () => {
 })
 
 describe('HomeView craft invariants', () => {
+  it('hides CC Switch quick-import pills and guide link when hide_ccs_import_button is true', async () => {
+    authStore.isAuthenticated = true
+    const wrapper = await mountHome({ hide_ccs_import_button: true })
+
+    expect(wrapper.find('[data-testid="home-direct-import-ccswitch"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-agent-setup-ccs"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="home-direct-import-magpie"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="home-agent-setup-magpie"]').exists()).toBe(true)
+  })
+
   it('uses dvh/svh viewports, semantic tokens in compact mode, and GPU-only agent card transitions', () => {
     expect(homeViewSource).toContain('min-h-dvh')
     expect(homeViewSource).toContain('h-dvh')
     expect(homeViewSource).toContain('min-h-svh')
     expect(homeViewSource).not.toContain('min-h-screen')
     expect(homeViewSource).not.toContain('h-screen')
+    expect(homeViewSource).not.toContain('tokens-anywhere')
     expect(homeViewSource).not.toMatch(/\b(?:text|bg|border)-(?:gray|dark|slate)-/)
     expect(homeViewSource).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.home-agent-card \{ transition: none; \}/)
 
