@@ -242,6 +242,8 @@ export default {
     contentModeration: 'Content Moderation',
     promptAudit: 'Prompt Audit',
     auditLogs: 'Audit Logs',
+    sectionRechargeBilling: 'Recharge & Billing',
+    connectGuides: 'Connection Guides',
     sectionWorkspace: 'Workspace',
     sectionConnect: 'Connect',
     sectionQuickStart: 'Quick Start',

@@ -83,7 +83,7 @@
             to="/billing"
             data-testid="sidebar-balance-link"
             class="block overflow-hidden rounded-[inherit] px-3 py-2.5 transition-colors hover:bg-elevated/60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            @click="handleBalanceCardClick"
+            @click="closeMobile"
           >
             <div class="flex min-w-0 items-center justify-between gap-2 text-[12.5px] leading-5">
               <span class="min-w-0 truncate text-muted">{{ t('connectHub.sidebar.balanceLabel') }}</span>
@@ -112,31 +112,21 @@
           </router-link>
         </div>
 
-        <!-- Quick actions under balance: L1 Recharge (-> unified Billing & Account L2 + /billing) + Usage.
-             Inside the unified L2 'account' panel, the expanded "充值方式" group below replaces the single
-             Recharge button so /purchase is never duplicated and active states never double-highlight. -->
-        <div class="space-y-0.5">
-          <button
-            v-if="activeSubPanel !== 'account' && sidebarRechargePath"
-            type="button"
+        <div class="grid grid-cols-2 gap-1.5">
+          <router-link
+            to="/billing"
             data-testid="sidebar-quick-recharge"
-            class="flex min-h-9 w-full min-w-0 items-center justify-between gap-2 rounded-full px-3 text-[13.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            :class="isRechargeRouteActive
-              ? 'bg-elevated text-highlighted ring-1 ring-inset ring-default'
-              : 'bg-elevated/75 text-highlighted hover:bg-elevated'"
-            @click="handleQuickRechargeClick"
+            class="flex min-h-9 min-w-0 items-center justify-center gap-2 rounded-lg bg-elevated px-2 text-[13.5px] font-medium text-highlighted hover:bg-elevated/75"
+            @click="closeMobile"
           >
-            <span class="flex min-w-0 items-center gap-2.5">
-              <UIcon name="i-lucide-circle-dollar-sign" class="size-4 shrink-0 text-toned" aria-hidden="true" />
-              <span class="min-w-0 truncate">{{ t('connectHub.sidebar.recharge') }}</span>
-            </span>
-            <UIcon name="i-lucide-chevron-right" class="size-3.5 shrink-0 text-dimmed" aria-hidden="true" />
-          </button>
+            <UIcon name="i-lucide-circle-dollar-sign" class="size-4 shrink-0" aria-hidden="true" />
+            <span class="truncate">{{ t('connectHub.sidebar.recharge') }}</span>
+          </router-link>
 
           <router-link
             to="/usage"
             data-testid="sidebar-quick-usage"
-            class="flex min-h-9 w-full min-w-0 items-center gap-2.5 rounded-xl px-3 text-[13.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+            class="flex min-h-9 w-full min-w-0 items-center justify-center gap-2 rounded-lg px-3 text-[13.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             :class="isActive('/usage')
               ? 'bg-elevated text-highlighted'
               : 'text-muted hover:bg-elevated/60 hover:text-highlighted'"
@@ -204,6 +194,7 @@
                       :class="ui.childLink({ active: row.active })"
                       @click="onFlyoutSelect(row.path, close)"
                     >
+                      <AgentBrandIcon v-if="row.brandIcon" :icon-key="row.brandIcon" size="inherit" inherit-color class="size-4 shrink-0" />
                       <span data-slot="childLinkLabel" :class="ui.childLinkLabel()">{{ row.label }}</span>
                     </ULink>
                   </li>
@@ -239,7 +230,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import type { NavigationMenuItem } from '@nuxt/ui'
 import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore, useSubscriptionStore, useTeamsStore } from '@/stores'
@@ -263,13 +254,7 @@ import { SIDEBAR_TOUR_ANCHORS, SIDEBAR_TOUR_SELECTORS } from '@/components/Guide
 import UserMenu from './UserMenu.vue'
 import { applyFeatureFlags, isOperationsPageActive, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
 
-type UserSidebarSubPanel = 'tools' | 'account'
-type AdminSidebarSubPanel = 'admin-ops' | 'admin-commerce' | 'admin-security' | 'admin-personal'
-type SidebarSubPanel = UserSidebarSubPanel | AdminSidebarSubPanel
-
-function isAdminSubPanel(panel: SidebarSubPanel): panel is AdminSidebarSubPanel {
-  return panel.startsWith('admin-')
-}
+type SidebarSubPanel = 'admin-ops' | 'admin-commerce' | 'admin-security' | 'admin-personal'
 
 interface NavItem {
   path: string
@@ -309,7 +294,6 @@ interface NavItem {
 const { t } = useI18n()
 
 const route = useRoute()
-const router = useRouter()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 const onboardingStore = useOnboardingStore()
@@ -385,51 +369,6 @@ const sidebarFormattedTodayUsed = computed(() => {
   }
   return formatSidebarMoney(todayCost.value ?? 0)
 })
-const sidebarRechargeMethods = computed(() => {
-  if (authStore.isSimpleMode) return []
-  const methods: Array<{ id: string; label: string; description: string; icon: string; to: string }> = []
-  if (isFeatureFlagEnabled(FeatureFlags.payment)) {
-    methods.push({
-      id: 'payment',
-      label: t('connectHub.sidebar.rechargeOnline'),
-      description: t('connectHub.sidebar.rechargeOnlineDesc'),
-      icon: 'i-lucide-credit-card',
-      to: '/purchase',
-    })
-  }
-  if (isFeatureFlagEnabled(FeatureFlags.crypto)) {
-    methods.push({
-      id: 'crypto',
-      label: t('connectHub.sidebar.rechargeUsdt'),
-      description: t('connectHub.sidebar.rechargeUsdtDesc'),
-      icon: 'i-lucide-wallet',
-      to: '/deposit',
-    })
-  }
-  methods.push({
-    id: 'redeem',
-    label: t('connectHub.sidebar.rechargeRedeem'),
-    description: t('connectHub.sidebar.rechargeRedeemDesc'),
-    icon: 'i-lucide-gift',
-    to: '/redeem',
-  })
-  return methods
-})
-const sidebarRechargePath = computed(() => sidebarRechargeMethods.value[0]?.to ?? '')
-const isRechargeRouteActive = computed(
-  () => isActive('/purchase') || isActive('/deposit') || isActive('/redeem'),
-)
-function handleQuickRechargeClick() {
-  openSubPanel('account')
-  void router.push('/billing')
-  closeMobile()
-}
-function handleBalanceCardClick() {
-  if (activeSubPanel.value !== 'account') {
-    openSubPanel('account')
-  }
-  closeMobile()
-}
 const showSidebarBalanceCard = computed(
   () => Boolean(authStore.user) && !isAdmin.value && !authStore.isSimpleMode && !appStore.backendModeEnabled,
 )
@@ -442,7 +381,7 @@ const customMenuItemsForUser = computed(() => {
     .sort((a, b) => a.sort_order - b.sort_order)
 })
 
-// Focused Level-2 sub-sidebar state (shared clean L1 main rail + L2 focused rail for both users and admins).
+// Admin sidebar panel state.
 const subPanelOverride = ref<SidebarSubPanel | 'main' | null>(null)
 const isAdminOpsRoute = computed(() =>
   operationsNavigation.value.some(area => area.items.some(item => isOperationsPageActive(item.path, route.path))) ||
@@ -492,60 +431,19 @@ const isAdminPersonalRoute = computed(() =>
   customMenuItemsForUser.value.some(item => isActive(`/custom/${item.id}`)),
 )
 const routeSubPanel = computed<SidebarSubPanel | null>(() => {
-  if (isAdmin.value) {
-    if (authStore.isAdminObserver) return null
-    if (isAdminOpsRoute.value) return 'admin-ops'
-    if (isAdminCommerceRoute.value) return 'admin-commerce'
-    if (isAdminSecurityRoute.value) return 'admin-security'
-    if (isAdminPersonalRoute.value) return 'admin-personal'
-    return null
-  }
-  if (
-    isActive('/infinite-canvas') ||
-    isActive('/batch-image') ||
-    isActive('/available-channels') ||
-    isActive('/monitor') ||
-    isActive('/teams')
-  ) {
-    return 'tools'
-  }
-  if (
-    isActive('/billing') ||
-    isActive('/orders') ||
-    isActive('/purchase') ||
-    isActive('/deposit') ||
-    isActive('/redeem') ||
-    isActive('/profile') ||
-    isActive('/security') ||
-    isActive('/affiliate')
-  ) {
-    return 'account'
-  }
+  if (!isAdmin.value || authStore.isAdminObserver) return null
+  if (isAdminOpsRoute.value) return 'admin-ops'
+  if (isAdminCommerceRoute.value) return 'admin-commerce'
+  if (isAdminSecurityRoute.value) return 'admin-security'
+  if (isAdminPersonalRoute.value) return 'admin-personal'
   return null
 })
 const activeSubPanel = computed<SidebarSubPanel | null>(() => {
-  if (authStore.isSimpleMode || sidebarCollapsed.value) {
-    return null
-  }
-  if (isAdmin.value) {
-    if (authStore.isAdminObserver) return null
-    if (subPanelOverride.value === 'main') return null
-    const candidate = subPanelOverride.value ?? routeSubPanel.value
-    return candidate && isAdminSubPanel(candidate) ? candidate : null
-  }
-  if (appStore.backendModeEnabled) {
-    return null
-  }
-  if (subPanelOverride.value === 'main') return null
-  const candidate = subPanelOverride.value ?? routeSubPanel.value
-  return candidate && !isAdminSubPanel(candidate) ? candidate : null
+  if (!isAdmin.value || authStore.isAdminObserver || authStore.isSimpleMode || sidebarCollapsed.value || subPanelOverride.value === 'main') return null
+  return subPanelOverride.value ?? routeSubPanel.value
 })
 const activeSubPanelTitle = computed(() => {
   switch (activeSubPanel.value) {
-    case 'account':
-      return t('connectHub.sidebar.entryBillingAccount')
-    case 'tools':
-      return t('connectHub.sidebar.entryTools')
     case 'admin-ops':
       return t('opsCenter.title')
     case 'admin-commerce':
@@ -599,21 +497,14 @@ interface NavSection {
   items: NavItem[]
 }
 
-// buildSelfNavItems 构造用户自己的导航项（用户端主菜单和管理员的"我的账户"子菜单共享这组声明）。
-// withDashboard=true 时包含仪表盘（用户端），false 时不含（管理员的个人区已经有独立仪表盘入口）。
-//
-// 分组结构：工作台 → AI 工具与渠道 → 计费与额度 → 账户与支持；
-// 精简模式或折叠栏下隐藏分组标题，保持导航简洁。
-function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDashboard): NavItem[] {
-  const tickets: NavItem = { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' }
+// Personal navigation inside the admin sidebar.
+function buildAdminPersonalNavItems(): NavItem[] {
   const sections: NavSection[] = [
     {
       id: '#section-workspace',
       label: t('nav.sectionWorkspace'),
       items: [
-        ...(withDashboard ? [{ path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' }] : []),
         { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
-        ...(withDashboard ? [tickets] : []),
         { path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', hideInSimpleMode: true },
         { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
       ],
@@ -626,20 +517,6 @@ function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDas
         { path: '/connect/magpie', label: t('nav.connectMagpie'), brandIcon: 'magpie' },
       ],
     },
-    ...(withDashboard
-      ? [
-          {
-            id: '#section-quickstart',
-            label: t('nav.sectionQuickStart'),
-            items: [
-              { path: '/connect/claude-code', label: t('nav.connectClaudeCode'), brandIcon: 'claude-code' },
-              { path: '/connect/codex', label: t('nav.connectCodex'), brandIcon: 'codex' },
-              { path: '/connect/deepseek-harness', label: t('nav.connectDeepSeekHarness'), brandIcon: 'deepseek-harness' },
-              { path: '/connect/pi', label: t('nav.connectPi'), brandIcon: 'pi' },
-            ],
-          },
-        ]
-      : []),
     {
       id: '#section-tools',
       label: t('nav.sectionTools'),
@@ -666,7 +543,7 @@ function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDas
       id: '#section-account',
       label: t('nav.sectionAccount'),
       items: [
-        ...(withDashboard ? [] : [tickets]),
+        { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
         { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
         { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
         ...customUserNavItems.value,
@@ -674,14 +551,15 @@ function buildSelfNavItems(withDashboard: boolean, includeFirstSection = withDas
     },
   ]
 
-  if (authStore.isSimpleMode) {
-    return finalizeNav(sections.flatMap(section => section.items))
-  }
+  return sectionNavItems(sections)
+}
 
-  return sections.flatMap((section, index) => {
+function sectionNavItems(sections: NavSection[]): NavItem[] {
+  if (authStore.isSimpleMode) return finalizeNav(sections.flatMap(section => section.items))
+
+  return sections.flatMap((section) => {
     const visible = finalizeNav(section.items)
     if (visible.length === 0) return []
-    if (!includeFirstSection && index === 0) return visible
     return [{ path: section.id, label: section.label, section: true }, ...visible]
   })
 }
@@ -692,141 +570,54 @@ function finalizeNav(items: NavItem[]): NavItem[] {
   return authStore.isSimpleMode ? visible.filter(item => !item.hideInSimpleMode) : visible
 }
 
-// Focused regular-user sidebar: L1 stays minimal (Features + Connect + Quick Start);
-// clicking Tools/Channels or Billing/Account switches into a dedicated L2 sub-sidebar with ← Back.
-const userToolsSubPanelItems = computed<NavItem[]>(() =>
-  finalizeNav([
-    { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame' },
-    { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
-    { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
-    { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
-    { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
-  ]),
-)
-
-function buildFocusedUserNavItems(): NavItem[] {
-  if (authStore.isSimpleMode || sidebarCollapsed.value) {
-    return buildSelfNavItems(true)
-  }
-
-  if (activeSubPanel.value === 'tools') {
-    const visible = userToolsSubPanelItems.value
-    return visible.length
-      ? [{ path: '#sub-tools', label: t('connectHub.sidebar.subPanelTools'), section: true }, ...visible]
-      : []
-  }
-
-  // Unified Billing & Account L2 panel: switching between /billing, /profile, /security,
-  // /affiliate, /purchase, /deposit, and /redeem keeps the exact same stable menu with zero renaming
-  // or disappearing items.
-  if (activeSubPanel.value === 'account') {
-    const rechargeItems = finalizeNav([
-      {
-        path: '/purchase',
-        label: t('billing.rechargeChannels.onlineTitle'),
-        icon: 'i-lucide-credit-card',
-        hideInSimpleMode: true,
-        featureFlag: flagPayment,
-      },
-      {
-        path: '/deposit',
-        label: t('billing.rechargeChannels.usdtTitle'),
-        icon: 'i-lucide-wallet',
-        hideInSimpleMode: true,
-        featureFlag: flagCrypto,
-      },
-      {
-        path: '/redeem',
-        label: t('billing.rechargeChannels.redeemTitle'),
-        icon: 'i-lucide-gift',
-        hideInSimpleMode: true,
-      },
-    ])
-    const accountItems = finalizeNav([
-      {
-        path: '/billing',
-        label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'),
-        icon: 'i-lucide-receipt',
-        hideInSimpleMode: true,
-        active: isActive('/billing') || isActive('/orders'),
-      },
-      { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
-      { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
-      { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
-      { path: '/subsite-admin', label: t('nav.subsiteAdmin'), icon: 'i-lucide-store', hideInSimpleMode: true, featureFlag: flagSubsiteOwner },
-    ])
-    const result: NavItem[] = []
-    if (rechargeItems.length) {
-      result.push({ path: '#sub-account-recharge', label: t('connectHub.sidebar.subPanelBillingRecharge'), section: true }, ...rechargeItems)
-    }
-    if (accountItems.length) {
-      result.push({ path: '#sub-account', label: t('connectHub.sidebar.subPanelAccount'), section: true }, ...accountItems)
-    }
-    return result
-  }
-
-  // Level-1 Main Sidebar: minimal core features + direct Connect & Quick Start entries
-  const mainSections: NavSection[] = [
-    {
-      id: '#main-features',
-      label: t('connectHub.sidebar.groupFeatures'),
-      items: [
-        { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
-        { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
-        { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
-        ...(userToolsSubPanelItems.value.length > 0
-          ? [{
-              path: '#panel-tools',
-              label: t('connectHub.sidebar.entryTools'),
-              icon: 'i-lucide-sparkles',
-              subPanel: 'tools' as const,
-              active: routeSubPanel.value === 'tools',
-              customBadge: teamsBadge(),
-            }]
-          : []),
-        {
-          path: '#panel-account',
-          label: t('connectHub.sidebar.entryBillingAccount'),
-          icon: 'i-lucide-sliders-vertical',
-          subPanel: 'account' as const,
-          active: routeSubPanel.value === 'account' && !isRechargeRouteActive.value,
-        },
-        ...customUserNavItems.value,
-      ],
-    },
-    {
-      id: '#main-connect',
-      label: t('nav.sectionConnect'),
-      items: [
+const userNavItems = computed<NavItem[]>(() => sectionNavItems([
+  {
+    id: '#user-workspace', label: t('nav.sectionWorkspace'), items: [
+      { path: '/dashboard', label: t('nav.dashboard'), icon: 'i-lucide-layout-dashboard' },
+      { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round' },
+      { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
+      ...(sidebarCollapsed.value ? [{ path: '/usage', label: t('nav.usage'), icon: 'i-lucide-chart-column', hideInSimpleMode: true }] : []),
+    ],
+  },
+  {
+    id: '#user-billing', label: t('nav.sectionRechargeBilling'), items: [
+      { path: '/purchase', label: t('billing.rechargeChannels.onlineTitle'), icon: 'i-lucide-credit-card', hideInSimpleMode: true, featureFlag: flagPayment },
+      { path: '/deposit', label: t('billing.rechargeChannels.usdtTitle'), icon: 'i-lucide-wallet', featureFlag: flagCrypto },
+      { path: '/redeem', label: t('billing.rechargeChannels.redeemTitle'), icon: 'i-lucide-gift', hideInSimpleMode: true },
+      { path: '/billing', label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'), icon: 'i-lucide-receipt', hideInSimpleMode: true, active: isActive('/billing') || isActive('/orders') },
+    ],
+  },
+  {
+    id: '#user-tools', label: t('nav.sectionTools'), items: [
+      { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame' },
+      { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
+      { path: '#connect-guides', label: t('nav.connectGuides'), icon: 'i-lucide-plug', children: [
         { path: '/connect/cc-switch', label: t('nav.connectCcSwitch'), brandIcon: 'ccswitch', featureFlag: flagCcsImportVisible },
         { path: '/connect/magpie', label: t('nav.connectMagpie'), brandIcon: 'magpie' },
-      ],
-    },
-    {
-      id: '#main-quickstart',
-      label: t('nav.sectionQuickStart'),
-      items: [
         { path: '/connect/claude-code', label: t('nav.connectClaudeCode'), brandIcon: 'claude-code' },
         { path: '/connect/codex', label: t('nav.connectCodex'), brandIcon: 'codex' },
         { path: '/connect/deepseek-harness', label: t('nav.connectDeepSeekHarness'), brandIcon: 'deepseek-harness' },
         { path: '/connect/pi', label: t('nav.connectPi'), brandIcon: 'pi' },
-      ],
-    },
-  ]
-
-  return mainSections.flatMap((section) => {
-    const visible = finalizeNav(section.items)
-    return visible.length ? [{ path: section.id, label: section.label, section: true }, ...visible] : []
-  })
-}
-
-// User navigation items (for regular users)
-const userNavItems = computed((): NavItem[] => buildFocusedUserNavItems())
+      ] },
+      { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
+      { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
+      ...customUserNavItems.value,
+    ],
+  },
+  {
+    id: '#user-account', label: t('nav.sectionAccount'), items: [
+      { path: '/tickets', label: t('tickets.title'), icon: 'i-lucide-message-circle' },
+      { path: '/affiliate', label: t('nav.affiliate'), icon: 'i-lucide-user-plus', hideInSimpleMode: true, featureFlag: flagAffiliate },
+      { path: '/profile', label: t('nav.profile'), icon: 'i-lucide-user' },
+      { path: '/security', label: t('nav.securityRecords'), icon: 'i-lucide-shield-check' },
+    ],
+  },
+]))
 
 // Personal navigation items (for admin's "My Account" L2 sub-panel & collapsed rail flyout, without Dashboard).
 // Admins access 可用渠道 from this section just like regular users — there is no
 // separate admin entry, since the page is purely a user-facing view.
-const personalNavItems = computed((): NavItem[] => buildSelfNavItems(false, true))
+const personalNavItems = computed((): NavItem[] => buildAdminPersonalNavItems())
 
 const customUserNavItems = computed<NavItem[]>(() =>
   customMenuItemsForUser.value.map((item): NavItem => ({
@@ -1282,6 +1073,7 @@ function toMenuItems(items: NavItem[], collapsed: boolean): NavigationMenuItem[]
           ? { type: 'label', label: child.label, value: child.path, class: 'sidebar-child-section' }
           : {
               label: child.label,
+              brandIcon: child.brandIcon,
               to: child.path,
               value: child.path,
               active: child.active ?? isActive(child.path),
@@ -1322,6 +1114,7 @@ function toMenuItems(items: NavItem[], collapsed: boolean): NavigationMenuItem[]
 }
 
 interface FlyoutRow {
+  brandIcon?: string
   key: string
   label: string
   path: string
@@ -1332,6 +1125,7 @@ interface FlyoutRow {
 /** Rows of a group's flyout on the collapsed rail: tier headers and child links. */
 function flyoutRows(item: NavigationMenuItem): FlyoutRow[] {
   return (item.children ?? []).map((child, index) => ({
+    brandIcon: typeof child.brandIcon === 'string' ? child.brandIcon : undefined,
     key: String(child.value ?? index),
     label: String(child.label ?? ''),
     path: typeof child.to === 'string' ? child.to : '',

@@ -242,6 +242,8 @@ export default {
     contentModeration: '内容审计',
     promptAudit: '提示词审计',
     auditLogs: '操作日志',
+    sectionRechargeBilling: '充值与账单',
+    connectGuides: '接入指南',
     sectionWorkspace: '工作台',
     sectionConnect: '接入',
     sectionQuickStart: '开始使用',

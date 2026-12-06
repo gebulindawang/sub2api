@@ -332,7 +332,7 @@ function mountSidebar(initialPath = '/') {
   }
   const NavigationMenuStub = {
     props: ['items'],
-    template: `<ul data-testid="nav-menu"><li v-for="item in items" :key="item.value || item.label" class="nav-entry" :data-label="item.label" :data-to="typeof item.to === 'string' ? item.to : item.to?.path" :data-icon="item.icon" :data-brand-icon-prop="item.brandIcon || ''" :data-badge="item.badge?.label ?? ''" :data-target="item.target || ''" :data-rel="item.rel || ''" :data-type="item.type || ''" :data-active="String(Boolean(item.active))" :data-subpanel="item['data-subpanel'] || undefined" :data-children-count="item.children?.length || 0" @click="item.onSelect?.()"><slot name="item-leading" :item="item" :active="Boolean(item.active)" :ui="{ linkLeadingIcon: () => 'size-5 text-dimmed' }" />{{ item.label }}</li></ul>`,
+    template: `<ul data-testid="nav-menu"><li v-for="item in items" :key="item.value || item.label" class="nav-entry" :data-label="item.label" :data-to="typeof item.to === 'string' ? item.to : item.to?.path" :data-icon="item.icon" :data-brand-icon-prop="item.brandIcon || ''" :data-badge="item.badge?.label ?? ''" :data-target="item.target || ''" :data-rel="item.rel || ''" :data-type="item.type || ''" :data-active="String(Boolean(item.active))" :data-subpanel="item['data-subpanel'] || undefined" :data-children-count="item.children?.length || 0" @click="item.onSelect?.()"><slot name="item-leading" :item="item" :active="Boolean(item.active)" :ui="{ linkLeadingIcon: () => 'size-5 text-dimmed' }" />{{ item.label }}<span v-for="child in item.children" :key="child.value" :data-to="child.to"><slot name="item-leading" :item="child" :active="Boolean(child.active)" :ui="{ linkLeadingIcon: () => 'size-5 text-dimmed' }" /></span></li></ul>`,
   }
   return {
     router,
@@ -521,7 +521,7 @@ describe('AppSidebar secondary subsite application entry', () => {
     expect(wrapper.get('.sidebar-top-slot').classes()).toContain('h-9')
     expect(balanceCard.classes()).toContain('shrink-0')
 
-    // L1 main sidebar exposes CC Switch & magpie directly and keeps secondary tools collapsed into L2 sub-panels
+    // Connection guides are grouped, and usage is available from the balance card.
     const mainMenu = wrapper.findAll('[data-testid="nav-menu"]')[0]
     expect(mainMenu.find('[data-to="/connect/cc-switch"]').exists()).toBe(true)
     expect(mainMenu.find('[data-to="/connect/magpie"]').exists()).toBe(true)
@@ -530,150 +530,35 @@ describe('AppSidebar secondary subsite application entry', () => {
     wrapper.unmount()
   })
 
-  it('switches into focused Level-2 billing sub-sidebar on quick-recharge click without popover and returns to Level-1 via back button', async () => {
-    // R3: No UDropdownMenu popover wraps sidebar-quick-recharge; smooth CSS keyframe animation wraps L1<->L2 swap
-    expect(componentSource).not.toMatch(/<UDropdownMenu[\s\S]{0,400}sidebar-quick-recharge/)
-    expect(componentSource).toContain('sidebar-subpanel-enter')
-    expect(componentSource).toContain('@keyframes sidebar-subpanel-in')
-    expect(componentSource).toContain('@media (prefers-reduced-motion: reduce)')
-
-    const { wrapper, router } = mountSidebar('/dashboard')
-    await router.isReady()
-    await flushPromises()
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
-
-    // L1: quick-recharge is a button with trailing chevron, no popover/aria-haspopup
-    const l1Recharge = wrapper.get('[data-testid="sidebar-quick-recharge"]')
-    expect(l1Recharge.element.tagName.toLowerCase()).toBe('button')
-    expect(l1Recharge.attributes('aria-haspopup')).toBeUndefined()
-    expect(l1Recharge.find('.size-3\\.5').exists()).toBe(true)
-
-    // Clicking quick-recharge switches directly into the unified L2 Billing & Account panel + /billing
-    await l1Recharge.trigger('click')
-    await flushPromises()
-
-    expect(router.currentRoute.value.path).toBe('/billing')
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="sidebar-subpanel-title"]').text()).toBe('connectHub.sidebar.entryBillingAccount')
-
-    // Unified L2 'account': top quick-recharge collapses into the expanded recharge methods section
-    // so /purchase is not duplicated and active states never double-highlight.
-    expect(wrapper.find('[data-testid="sidebar-quick-recharge"]').exists()).toBe(false)
-
-    // Unified L2 'account': surfaces recharge methods (/purchase, /redeem; /deposit gated by crypto_enabled)
-    // alongside account items (/billing, /profile, /security) with NO /orders duplicate.
-    const subMenu = wrapper.findAll('[data-testid="nav-menu"]')[0]
-    expect(subMenu.find('[data-to="/purchase"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/redeem"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/deposit"]').exists()).toBe(false)
-    expect(subMenu.find('[data-to="/billing"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/profile"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/security"]').exists()).toBe(true)
-    expect(subMenu.find('[data-to="/tickets"]').exists()).toBe(false)
-    expect(subMenu.find('[data-to="/orders"]').exists()).toBe(false)
-    expect(subMenu.find('[data-to="/connect/magpie"]').exists()).toBe(false)
-
-    // Enabling crypto_enabled exposes /deposit right inside unified L2 recharge methods
-    const prevSettings = sidebarAppState.cachedPublicSettings
-    sidebarAppState.cachedPublicSettings = { ...prevSettings, crypto_enabled: true }
-    const cryptoMount = mountSidebar('/dashboard')
-    await cryptoMount.router.isReady()
-    await cryptoMount.router.push('/billing')
-    await flushPromises()
-    expect(cryptoMount.wrapper.findAll('[data-testid="nav-menu"]')[0].find('[data-to="/deposit"]').exists()).toBe(true)
-    cryptoMount.wrapper.unmount()
-    sidebarAppState.cachedPublicSettings = prevSettings
-
-    // /orders still activates unified L2 and highlights /billing without any duplicate /orders entry
-    await router.push('/orders')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
-    expect(wrapper.findAll('[data-testid="nav-menu"]')[0].get('[data-to="/billing"]').attributes('data-active')).toBe('true')
-
-    // Clicking Back restores Level-1 with reverse glide direction and no double highlight on /orders
-    await wrapper.get('[data-testid="sidebar-subpanel-back"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
-    expect(wrapper.get('.sidebar-nav .sidebar-subpanel-enter').classes()).toContain('sidebar-subpanel-enter--back')
-    const restoredMain = wrapper.findAll('[data-testid="nav-menu"]')[0]
-    expect(restoredMain.find('[data-to="/connect/magpie"]').exists()).toBe(true)
-    expect(restoredMain.get('[data-subpanel="account"]').attributes('data-active')).toBe('true')
-
-    // Clicking the Balance Card while already on /billing smoothly re-enters the unified L2 panel
-    await router.push('/billing')
-    await flushPromises()
-    await wrapper.get('[data-testid="sidebar-subpanel-back"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
-    await wrapper.get('[data-testid="sidebar-balance-link"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(true)
-    wrapper.unmount()
-  })
-
-  it('keeps the unified account/billing L2 sidebar stable with zero remount, renaming, or missing items across /profile, /billing, /security, and recharge routes', async () => {
-    sidebarAppState.cachedPublicSettings = {
-      ...sidebarAppState.cachedPublicSettings,
-      crypto_enabled: true,
-      invoice_enabled: true,
-      affiliate_enabled: true,
-    }
-    const { wrapper, router } = mountSidebar('/dashboard')
-    await router.isReady()
-    await router.push('/profile')
-    await flushPromises()
-
-    const snapshotItems = () =>
-      wrapper
-        .findAll('[data-testid="nav-menu"]')[0]
-        .findAll('li')
-        .map((li) => `${li.attributes('data-to') ?? ''}:${li.attributes('data-label') ?? ''}`)
-
-    const initialPanelEl = wrapper.get('.sidebar-nav .sidebar-subpanel-enter').element
-    const initialItems = snapshotItems()
-    expect(initialItems).toContain('/purchase:billing.rechargeChannels.onlineTitle')
-    expect(initialItems).toContain('/deposit:billing.rechargeChannels.usdtTitle')
-    expect(initialItems).toContain('/redeem:billing.rechargeChannels.redeemTitle')
-    expect(initialItems).toContain('/billing:connectHub.sidebar.viewBillingInvoices')
-    expect(initialItems).toContain('/profile:nav.profile')
-    expect(initialItems).toContain('/security:nav.securityRecords')
-    expect(initialItems).toContain('/affiliate:nav.affiliate')
-
-    for (const nextPath of ['/billing', '/security', '/affiliate', '/purchase', '/deposit', '/redeem', '/profile']) {
-      await router.push(nextPath)
-      await flushPromises()
-      expect(wrapper.get('.sidebar-nav .sidebar-subpanel-enter').element).toBe(initialPanelEl)
-      expect(snapshotItems()).toEqual(initialItems)
-      expect(wrapper.get('[data-testid="sidebar-subpanel-title"]').text()).toBe('connectHub.sidebar.entryBillingAccount')
-    }
-    wrapper.unmount()
-  })
-
-  it('shows tickets in Features with the unread badge and highlights ticket details on the main sidebar', async () => {
+  it('keeps the four user sections in order with tickets first under Account & Support', async () => {
     sidebarTicketState.unreadUser = 4
+    sidebarAppState.cachedPublicSettings = { ...sidebarAppState.cachedPublicSettings, payment_enabled: true, crypto_enabled: true, affiliate_enabled: true, teams_enabled: true, channel_monitor_enabled: true }
     const { wrapper, router } = mountSidebar('/dashboard')
     await router.isReady()
     await flushPromises()
     const menu = () => wrapper.findAll('[data-testid="nav-menu"]')[0]
-    const labels = menu().findAll('.nav-entry').map(entry => entry.attributes('data-label'))
-    expect(labels.indexOf('tickets.title')).toBeGreaterThan(labels.indexOf('connectHub.sidebar.groupFeatures'))
-    expect(labels.indexOf('tickets.title')).toBeLessThan(labels.indexOf('nav.sectionConnect'))
+    const entries = () => menu().findAll('.nav-entry').map(entry => entry.attributes('data-to') || entry.attributes('data-label'))
+    const order = entries()
+    expect(order.filter(item => item?.startsWith('nav.section'))).toEqual(['nav.sectionWorkspace', 'nav.sectionRechargeBilling', 'nav.sectionTools', 'nav.sectionAccount'])
+    expect(order.slice(0, 4)).toEqual(['nav.sectionWorkspace', '/dashboard', '/keys', '/monitor'])
+    expect(order.slice(order.indexOf('nav.sectionRechargeBilling') + 1, order.indexOf('nav.sectionTools'))).toEqual(['/purchase', '/deposit', '/redeem', '/billing'])
+    expect(order.slice(order.indexOf('nav.sectionTools') + 1, order.indexOf('nav.sectionTools') + 4)).toEqual(['/infinite-canvas', '/teams', 'nav.connectGuides'])
+    expect(order.slice(order.indexOf('nav.sectionAccount') + 1)).toEqual(['/tickets', '/affiliate', '/profile', '/security'])
     expect(menu().get('[data-to="/tickets"]').attributes('data-badge')).toBe('4')
-    expect(menu().get('[data-subpanel="account"]').attributes('data-badge')).toBe('')
-    for (const path of ['/tickets', '/tickets/42']) {
+    expect(wrapper.get('[data-testid="sidebar-quick-recharge"]').attributes('href')).toBe('/billing')
+    for (const path of ['/billing', '/profile', '/tickets/42']) {
       await router.push(path)
       await flushPromises()
+      expect(entries()).toEqual(order)
       expect(wrapper.find('[data-testid="sidebar-subpanel-back"]').exists()).toBe(false)
-      expect(menu().get('[data-to="/tickets"]').attributes('data-active')).toBe('true')
     }
+    expect(menu().get('[data-to="/tickets"]').attributes('data-active')).toBe('true')
     wrapper.unmount()
   })
 
-  it('#870: labels the account sub-panel billing entry by invoice_enabled', async () => {
+  it('#870: labels the billing entry by invoice_enabled', async () => {
     const accountBillingLabel = async () => {
       const { wrapper } = mountSidebar('/dashboard')
-      await flushPromises()
-      await wrapper.get('[data-subpanel="account"]').trigger('click')
       await flushPromises()
       const label = wrapper.findAll('[data-testid="nav-menu"]')[0].get('[data-to="/billing"]').attributes('data-label')
       wrapper.unmount()
