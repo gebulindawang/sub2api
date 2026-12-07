@@ -32,6 +32,15 @@
                 </span>
               </template>
               <span v-else class="wrap-anywhere text-sm font-semibold text-highlighted">{{ m.name }}</span>
+              <button
+                type="button"
+                class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
+                :aria-label="t('common.copy') + ' ' + m.name"
+                :title="t('common.copy')"
+                @click="emit('copyModel', m.name)"
+              >
+                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+              </button>
               <span
                 v-if="platform && m.platform !== platform"
                 :class="[
@@ -76,7 +85,6 @@
             >
               <span>{{ t('modelPlaza.table.billingLabel') }}:</span>
               <code class="rounded bg-elevated px-1.5 py-px font-mono text-[10.5px] text-muted">{{ m.name }}</code>
-                <button type="button" class="text-xs text-muted underline" :aria-label="t('common.copy') + ' ' + m.name" @click="emit('copyModel', m.name)">{{ t('common.copy') }}</button>
             </div>
 
             <!-- 元数据与能力芯片 -->
@@ -408,6 +416,15 @@
                 </span>
               </template>
               <span v-else class="font-medium text-highlighted">{{ m.name }}</span>
+              <button
+                type="button"
+                class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
+                :aria-label="t('common.copy') + ' ' + m.name"
+                :title="t('common.copy')"
+                @click="emit('copyModel', m.name)"
+              >
+                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+              </button>
               <span
                 v-if="platform && m.platform !== platform"
                 :class="[
@@ -452,7 +469,6 @@
             >
               <span>{{ t('modelPlaza.table.billingLabel') }}:</span>
               <code class="rounded bg-elevated px-1.5 py-px font-mono text-[10.5px] text-muted">{{ m.name }}</code>
-                <button type="button" class="text-xs text-muted underline" :aria-label="t('common.copy') + ' ' + m.name" @click="emit('copyModel', m.name)">{{ t('common.copy') }}</button>
             </div>
             <!-- 元数据:上下文/最大输出 + 能力芯片;描述默认收起,点击展开 -->
             <div
