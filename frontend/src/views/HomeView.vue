@@ -231,10 +231,10 @@
           <div data-home-reveal class="home-hero-copy">
             <p class="home-eyebrow">{{ t('home.chapters.gateway') }}</p>
             <h1 id="home-intro-title" class="home-hero-title">
-              {{ t('home.heroSubtitle') }}
-              <span>{{ t('home.chapters.heroAccent') }}</span>
+              <template v-if="usePublicSeoCopy">{{ homeSeo.heading }}</template>
+              <template v-else>{{ t('home.heroSubtitle') }} <span>{{ t('home.chapters.heroAccent') }}</span></template>
             </h1>
-            <p class="home-hero-description">{{ heroDescription }}</p>
+            <p class="home-hero-description">{{ usePublicSeoCopy ? homeSeo.intro : heroDescription }}</p>
             <div class="home-actions">
               <UButton data-testid="home-hero-cta" :to="primaryCta.to" class="home-primary-button">
                 {{ primaryCta.label }}
@@ -249,6 +249,13 @@
                 class="home-secondary-button"
               >{{ t('home.viewDocs') }}</UButton>
             </div>
+            <nav v-if="usePublicSeoCopy" aria-label="模型和 API 接入" class="mt-4 flex flex-wrap gap-3 text-sm">
+              <RouterLink to="/model-plaza" class="underline">查看全部模型与价格</RouterLink>
+              <RouterLink to="/docs?page=codex" class="underline">Codex 接入</RouterLink>
+              <RouterLink to="/docs?page=claude-code" class="underline">Claude Code 接入</RouterLink>
+              <RouterLink to="/docs?page=gemini" class="underline">Gemini API 接入</RouterLink>
+              <RouterLink to="/docs?page=deepseek" class="underline">DeepSeek API 接入</RouterLink>
+            </nav>
           </div>
           <a href="#home-models" class="home-next-chapter" @click.prevent="goToChapter('home-models', true)">
             <span class="home-scroll-mark" aria-hidden="true"></span>
@@ -610,6 +617,7 @@ import HomeGatewayArt from '@/components/home/HomeGatewayArt.vue'
 import { hasUnsafeControlOrBackslash, sanitizeHttpsUrl, sanitizeUrl } from '@/utils/url'
 import { sanitizeHtml } from '@/utils/sanitize'
 import { INTERNAL_DOCS_URL, resolveDocsUrl } from '@/utils/docsUrl'
+import { publicHomepage } from '@/data/publicSeo'
 import { apiSiteRoot } from '@/utils/apiBaseUrl'
 import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/siteBrand'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
@@ -655,6 +663,9 @@ const hasHomeContent = computed(() => homeContent.value.trim().length > 0)
 const compactHomeEnabled = computed(() => appStore.cachedPublicSettings?.compact_home_enabled === true)
 const hideCcsImport = computed(() => appStore.cachedPublicSettings?.hide_ccs_import_button === true)
 const modelPlazaEnabled = computed(() => isFeatureFlagEnabled(FeatureFlags.modelPlaza))
+const homeSeo = computed(() => publicHomepage(siteName.value))
+const usePublicSeoCopy = computed(() => !isSubsite.value && !hasHomeContent.value &&
+  activeLocale.value.startsWith('zh') && modelPlazaEnabled.value && appStore.cachedPublicSettings?.model_plaza_require_auth !== true)
 
 // Check if homeContent is a URL (for iframe display)
 const safeHomeContent = computed(() => sanitizeHtml(homeContent.value))

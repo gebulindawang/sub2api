@@ -1077,6 +1077,10 @@ export default {
   // Model Plaza (public group/model pricing showcase)
   modelPlaza: {
     title: 'Model Plaza',
+    families: 'Model families',
+    resources: 'Model and pricing resources',
+    integrationGuide: 'Integration guide',
+    pricingGuide: 'How model pricing works',
     description: 'Browse available models and pricing by group',
     loading: 'Loading...',
     empty: 'No groups to display',

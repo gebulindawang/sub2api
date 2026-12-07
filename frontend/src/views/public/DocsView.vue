@@ -200,6 +200,7 @@
           <div class="mb-10 border-b border-default pb-8">
             <h1 class="text-[32px] font-semibold leading-[1.16] tracking-[-0.028em] text-highlighted sm:text-[38px]">{{ page.title }}</h1>
             <p class="mt-4 max-w-3xl text-[16px] leading-8 text-toned sm:text-[17px]">{{ page.description }}</p>
+            <router-link v-if="publicModelGuide" :to="{ path: '/model-plaza', query: { family: publicModelGuide.id } }" class="mt-3 inline-block text-sm text-primary underline">{{ publicModelGuide.name }} · {{ t('docs.agentSetup.browseModelPlaza') }}</router-link>
             <div v-if="page.quickActions?.length" class="mt-6 flex flex-wrap items-center gap-3" data-testid="docs-quick-actions">
               <router-link
                 v-for="(action, idx) in page.quickActions"
@@ -445,6 +446,7 @@ import DocsCallout from '@/components/docs/DocsCallout.vue'
 import DocsCodeBlock from '@/components/docs/DocsCodeBlock.vue'
 import DocsMobileToc from '@/components/docs/DocsMobileToc.vue'
 import DocsSearchModal from '@/components/docs/DocsSearchModal.vue'
+import { docsSeo, modelFamilies } from '@/data/publicSeo'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useClipboard } from '@/composables/useClipboard'
@@ -492,6 +494,11 @@ const pages = computed(() =>
   getApiDocs(locale.value, agentSetupOrigin.value, { isSubsite: isSubsite.value }),
 )
 const page = computed(() => resolveDocsPage(pages.value, route.query.page))
+const publicModelGuide = computed(() => {
+  const settings = appStore.cachedPublicSettings
+  if (isSubsite.value || !settings?.model_plaza_enabled || settings?.model_plaza_require_auth || appStore.backendModeEnabled) return undefined
+  return modelFamilies.find(item => item.guide === page.value.id && ['gpt', 'claude', 'gemini', 'deepseek'].includes(item.id))
+})
 const isAgentSetupPage = computed(() => page.value.id === 'agent-setup')
 const selectedAgentId = computed(() => (typeof route.query.agent === 'string' ? route.query.agent : ''))
 const selectedDeviceMode = computed(() => normalizeDeviceMode(route.query.device))
@@ -938,7 +945,11 @@ watch(() => route.query.page, async () => {
   await nextTick()
   if (route.hash) document.getElementById(route.hash.slice(1))?.scrollIntoView({ block: 'start' })
 })
-watch([() => page.value.title, siteName], () => { if (typeof document !== 'undefined') document.title = `${page.value.title} · ${t('docs.title')} - ${siteName.value}` }, { immediate: true })
+watch([() => page.value.title, siteName, locale], () => {
+  if (typeof document === 'undefined') return
+  const title = !isSubsite.value && locale.value.startsWith('zh') && docsSeo[page.value.id]?.title
+  document.title = (title || page.value.title + ' · ' + t('docs.title')) + ' - ' + siteName.value
+}, { immediate: true })
 onMounted(() => {
   wideQuery?.addEventListener?.('change', syncWideLayout)
   document.addEventListener('keydown', handleGlobalKeydown)

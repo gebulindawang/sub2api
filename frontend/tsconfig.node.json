@@ -1,10 +1,11 @@
 {
   "compilerOptions": {
     "composite": true,
+    "outDir": ".cache/vite-types",
     "skipLibCheck": true,
     "module": "ESNext",
     "moduleResolution": "bundler",
     "allowSyntheticDefaultImports": true
   },
-  "include": ["vite.config.ts", "nuxt-ui.config.ts"]
+  "include": ["vite.config.ts", "nuxt-ui.config.ts", "scripts/public-seo-manifest.ts", "src/data/apiDocs.ts", "src/data/publicSeo.ts"]
 }

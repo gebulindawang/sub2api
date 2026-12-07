@@ -55,6 +55,7 @@
       <PlazaModelPricingTable
         v-if="group.models.length > 0"
         :models="group.models"
+        @copy-model="emit('copyModel', $event)"
         :platform="group.platform"
         :rate-multiplier="group.rate_multiplier"
         :user-rate-multiplier="group.user_rate_multiplier ?? null"
@@ -89,6 +90,7 @@ const props = defineProps<{
   group: ModelPlazaGroup
 }>()
 
+const emit = defineEmits<{ copyModel: [name: string] }>()
 const { t } = useI18n()
 const appStore = useAppStore()
 

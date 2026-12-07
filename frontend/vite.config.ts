@@ -4,6 +4,7 @@ import ui from '@nuxt/ui/vite'
 import checker from 'vite-plugin-checker'
 import { resolve } from 'path'
 import { nuxtUiOptions } from './nuxt-ui.config'
+import { publicSeoManifest } from './scripts/public-seo-manifest'
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (character) => ({
@@ -183,7 +184,8 @@ export default defineConfig(({ mode, command }) => {
       (command === 'build' || env.VITE_DEV_TYPECHECK !== 'false') && checker({
         vueTsc: true
       }),
-      injectPublicSettings(backendUrl)
+      injectPublicSettings(backendUrl),
+      publicSeoManifest(resolve(__dirname, 'src/router/records.ts'))
     ],
   resolve: {
     alias: {

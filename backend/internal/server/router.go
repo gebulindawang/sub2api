@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -323,6 +324,15 @@ func SetupRouter(
 			r.Use(web.ServeEmbeddedFrontend())
 			settingService.SetOnUpdateCallback(refreshFrameOrigins)
 		} else {
+			if origin := strings.TrimSpace(os.Getenv("PUBLIC_SEO_ORIGIN")); origin != "" {
+				var models web.PublicModelIDsProvider
+				if handlers != nil && handlers.ModelPlaza != nil {
+					models = handlers.ModelPlaza.PublicModelIDs
+				}
+				if err := frontendServer.ConfigurePublicSEO(origin, models); err != nil {
+					log.Printf("Public SEO disabled: %v", err)
+				}
+			}
 			// Register combined callback: invalidate HTML cache + refresh frame origins
 			settingService.SetOnUpdateCallback(func() {
 				frontendServer.InvalidateCache()

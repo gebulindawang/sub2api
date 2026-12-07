@@ -76,6 +76,7 @@
             >
               <span>{{ t('modelPlaza.table.billingLabel') }}:</span>
               <code class="rounded bg-elevated px-1.5 py-px font-mono text-[10.5px] text-muted">{{ m.name }}</code>
+                <button type="button" class="text-xs text-muted underline" :aria-label="t('common.copy') + ' ' + m.name" @click="emit('copyModel', m.name)">{{ t('common.copy') }}</button>
             </div>
 
             <!-- 元数据与能力芯片 -->
@@ -451,6 +452,7 @@
             >
               <span>{{ t('modelPlaza.table.billingLabel') }}:</span>
               <code class="rounded bg-elevated px-1.5 py-px font-mono text-[10.5px] text-muted">{{ m.name }}</code>
+                <button type="button" class="text-xs text-muted underline" :aria-label="t('common.copy') + ' ' + m.name" @click="emit('copyModel', m.name)">{{ t('common.copy') }}</button>
             </div>
             <!-- 元数据:上下文/最大输出 + 能力芯片;描述默认收起,点击展开 -->
             <div
@@ -765,6 +767,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const emit = defineEmits<{ copyModel: [name: string] }>()
 
 const desktopViewportQuery = '(min-width: 768px)'
 const isDesktopViewport = ref(
