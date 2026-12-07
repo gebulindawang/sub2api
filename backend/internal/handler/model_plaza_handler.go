@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 
@@ -259,6 +260,30 @@ func (h *ModelPlazaHandler) Get(c *gin.Context) {
 		CustomDescription: descriptionIsSubsite,
 		Groups:            out,
 	})
+}
+
+// PublicModelIDs returns only the models an anonymous visitor can see on the main site.
+func (h *ModelPlazaHandler) PublicModelIDs(ctx context.Context) ([]string, error) {
+	if h == nil || h.settingService == nil || h.plazaService == nil || h.settingService.IsBackendModeEnabled(ctx) {
+		return nil, nil
+	}
+	runtime := h.settingService.GetModelPlazaRuntime(ctx)
+	if !runtime.Enabled || runtime.RequireAuth {
+		return nil, nil
+	}
+	groups, err := h.plazaService.ListGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visible := filterPlazaVisibleGroups(groups, nil, false)
+	visible, _ = h.apiKeyService.FilterAndOverlaySubsitePlazaGroups(ctx, 0, nil, visible, nil, nil)
+	ids := make([]string, 0)
+	for _, group := range visible {
+		for _, model := range group.Models {
+			ids = append(ids, model.Name)
+		}
+	}
+	return ids, nil
 }
 
 // AdminGet 返回全部活跃分组与模型的实收定价，不做用户可见性裁剪。

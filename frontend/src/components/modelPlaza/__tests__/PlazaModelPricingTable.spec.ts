@@ -60,6 +60,23 @@ function mountTable(
 }
 
 describe('PlazaModelPricingTable', () => {
+  it.each([true, false])('copies the exact model ID (desktop: %s)', async (matches) => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({
+      matches,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    })))
+    const name = 'provider/gpt-6.2-sol'
+    const wrapper = mountTable([tokenModel({ name, platform: 'openai' })], 1)
+    try {
+      await wrapper.get('button[aria-label="common.copy ' + name + '"]').trigger('click')
+      expect(wrapper.emitted('copyModel')).toEqual([[name]])
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('倍率为 1 时展示渠道单价原值($/1M),价格保底 2 位小数', () => {
     const wrapper = mountTable([tokenModel()], 1)
     const text = wrapper.text()

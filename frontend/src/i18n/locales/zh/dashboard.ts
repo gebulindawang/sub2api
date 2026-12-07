@@ -1081,6 +1081,10 @@ export default {
   // Model Plaza (public group/model pricing showcase)
   modelPlaza: {
     title: '模型广场',
+    families: '模型系列',
+    resources: '模型与计费资源',
+    integrationGuide: '接入指南',
+    pricingGuide: '模型价格怎么算',
     description: '按分组浏览可用模型与价格',
     loading: '加载中...',
     empty: '暂无可展示的分组',

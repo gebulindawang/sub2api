@@ -1,6 +1,6 @@
 <template>
   <div class="model-plaza-content space-y-5">
-    <UserPageHeader flush :title="t('modelPlaza.title')" :description="t('modelPlaza.description')" />
+    <UserPageHeader flush :title="title || t('modelPlaza.title')" :description="intro || t('modelPlaza.description')" />
 
     <!-- 全局价格说明(管理员配置,Markdown) -->
     <div
@@ -46,7 +46,7 @@
 
       <!-- 分组分节的模型清单(默认按生效倍率升序) -->
       <div v-if="filteredGroups.length > 0" class="space-y-5">
-        <PlazaGroupSection v-for="g in filteredGroups" :key="g.id" :group="g" />
+        <PlazaGroupSection v-for="g in filteredGroups" :key="g.id" :group="g" @copy-model="emit('copyModel', $event)" />
       </div>
       <div
         v-else
@@ -73,12 +73,15 @@ import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
   response: ModelPlazaResponse | null
+  title?: string
+  intro?: string
   loading: boolean
   error?: boolean
   /** 后台内嵌形态(AppLayout 内):隐藏页头。 */
   embedded?: boolean
 }>()
 
+const emit = defineEmits<{ copyModel: [name: string] }>()
 const { t } = useI18n()
 const authStore = useAuthStore()
 const isAuthenticated = computed(() => authStore.isAuthenticated)

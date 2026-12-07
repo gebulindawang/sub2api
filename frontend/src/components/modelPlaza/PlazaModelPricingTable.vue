@@ -32,6 +32,15 @@
                 </span>
               </template>
               <span v-else class="wrap-anywhere text-sm font-semibold text-highlighted">{{ m.name }}</span>
+              <button
+                type="button"
+                class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
+                :aria-label="t('common.copy') + ' ' + m.name"
+                :title="t('common.copy')"
+                @click="emit('copyModel', m.name)"
+              >
+                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+              </button>
               <span
                 v-if="platform && m.platform !== platform"
                 :class="[
@@ -407,6 +416,15 @@
                 </span>
               </template>
               <span v-else class="font-medium text-highlighted">{{ m.name }}</span>
+              <button
+                type="button"
+                class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
+                :aria-label="t('common.copy') + ' ' + m.name"
+                :title="t('common.copy')"
+                @click="emit('copyModel', m.name)"
+              >
+                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+              </button>
               <span
                 v-if="platform && m.platform !== platform"
                 :class="[
@@ -765,6 +783,7 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+const emit = defineEmits<{ copyModel: [name: string] }>()
 
 const desktopViewportQuery = '(min-width: 768px)'
 const isDesktopViewport = ref(

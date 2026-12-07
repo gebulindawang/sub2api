@@ -81,7 +81,8 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false, title: 'Agent setup', titleKey: 'docs.agentSetup.title' }
   },
   {
-    path: '/home',
+    path: '/',
+    alias: '/home',
     name: 'Home',
     component: () => import('@/views/HomeView.vue'),
     meta: {
@@ -252,10 +253,6 @@ export const routes: RouteRecordRaw[] = [
   },
 
   // ==================== User Routes ====================
-  {
-    path: '/',
-    redirect: '/home'
-  },
   {
     path: '/dashboard',
     name: 'Dashboard',

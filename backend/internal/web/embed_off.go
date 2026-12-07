@@ -20,6 +20,10 @@ type PublicSettingsProvider interface {
 // FrontendServer is a stub for non-embed builds
 type FrontendServer struct{}
 
+type PublicModelIDsProvider func(context.Context) ([]string, error)
+
+func (s *FrontendServer) ConfigurePublicSEO(string, PublicModelIDsProvider) error { return nil }
+
 // NewFrontendServer returns an error when frontend is not embedded
 func NewFrontendServer(settingsProvider PublicSettingsProvider) (*FrontendServer, error) {
 	return nil, errors.New("frontend not embedded")
