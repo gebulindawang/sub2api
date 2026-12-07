@@ -33,13 +33,15 @@
       </UserPageHeader>
 
       <!-- Initial Loading Skeleton -->
-      <div v-if="initialLoading" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" data-testid="subsite-loading">
+      <div v-if="showInitialSkeleton" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" data-testid="subsite-loading">
         <div v-for="n in 4" :key="n" class="surface-card space-y-3 p-5">
           <Skeleton variant="text" width="48%" height="14px" />
           <Skeleton variant="text" width="64%" height="28px" />
           <Skeleton variant="text" width="76%" height="12px" />
         </div>
       </div>
+
+      <div v-else-if="initialLoading && !overview" class="min-h-36" aria-busy="true" />
 
       <!-- Not a Subsite Owner / Access Denied State -->
       <div
@@ -2162,6 +2164,14 @@
               </div>
             </div>
 
+            <SubsiteAutoSyncRuleBar
+              :rule="autoSyncRule"
+              :unconfigured-count="unconfiguredGroupsCount"
+              :disabled="isSubsiteReadOnly || !autoSyncRuleLoaded || autoSyncRuleLoading || autoSyncRuleLoadFailed"
+              :saving="savingAutoSyncRule"
+              @save="handleSaveAutoSyncRule"
+            />
+
             <div
               v-if="groups.length > 0"
               class="flex flex-col gap-3 border-b border-default bg-elevated/40 px-4 py-3.5"
@@ -3845,6 +3855,7 @@ import UserPageHeader from '@/components/user/UserPageHeader.vue'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import SubsiteAffiliatePanel from '@/components/user/subsite/SubsiteAffiliatePanel.vue'
 import SubsiteAnnouncementsPanel from '@/components/user/subsite/SubsiteAnnouncementsPanel.vue'
+import SubsiteAutoSyncRuleBar from '@/components/user/subsite/SubsiteAutoSyncRuleBar.vue'
 import SubsiteBatchBar from '@/components/user/subsite/SubsiteBatchBar.vue'
 import SubsiteBonusCodesPanel from '@/components/user/subsite/SubsiteBonusCodesPanel.vue'
 import SubsiteClawbackDialog, { type SubsiteClawbackCompletedEvent } from '@/components/user/subsite/SubsiteClawbackDialog.vue'
@@ -3871,7 +3882,15 @@ import Icon from '@/components/icons/Icon.vue'
 import type { Column } from '@/components/common/types'
 import { useAppStore, useAuthStore } from '@/stores'
 import { useClipboard } from '@/composables/useClipboard'
+import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useTableSelection } from '@/composables/useTableSelection'
+import {
+  getViewCache,
+  getViewCacheGeneration,
+  invalidateViewCache,
+  isViewCacheGenerationCurrent,
+  setViewCache,
+} from '@/utils/viewCache'
 import { extractApiErrorCode } from '@/utils/apiError'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
 import { notifySubsiteBatchResult } from '@/utils/subsiteBatchFeedback'
@@ -3889,9 +3908,11 @@ import {
   type SubsiteDomainCNAMECheckResult,
   type SubsiteDownstreamUser,
   type SubsiteDownstreamUserApiKey,
+  type SubsiteGroupAutoSyncRule,
   type SubsiteGroupConfig,
   type SubsiteOverview,
   type SubsiteRedeemCode,
+  type UpdateSubsiteGroupAutoSyncRuleRequest,
 } from '@/api/subsiteAdmin'
 import {
   cleanSubsiteDomainCandidate,
@@ -3985,11 +4006,18 @@ const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 const isWideNavbar = useMediaQuery(NAVBAR_ACTIONS_QUERY)
 const tabsScrollRef = ref<HTMLElement | null>(null)
 const mobileNavOpen = ref(false)
-const initialLoading = ref(true)
+const SUBSITE_ADMIN_OVERVIEW_CACHE_KEY = 'user:subsite-admin:overview'
+const cachedOverview = getViewCache<SubsiteOverview>(SUBSITE_ADMIN_OVERVIEW_CACHE_KEY)
+
+const initialLoading = ref(!cachedOverview)
 const refreshingCurrentTab = ref(false)
 const notOwnerError = ref(false)
 const loadError = ref('')
-const overview = ref<SubsiteOverview | null>(null)
+const overview = ref<SubsiteOverview | null>(cachedOverview ?? null)
+const showInitialSkeleton = useDelayedLoading(initialLoading, {
+  delayMs: 180,
+  hasData: () => overview.value !== null,
+})
 const isSubsiteReadOnly = computed(() => {
   const st = overview.value?.subsite?.status
   return st === 'suspended' || st === 'closed'
@@ -5324,17 +5352,141 @@ async function loadAssignableGroups(force = false) {
   }
 }
 
+const autoSyncRule = ref<SubsiteGroupAutoSyncRule>({
+  enabled: false,
+  visibility: 'show',
+  pricing_mode: 'percent',
+  pricing_value: 0,
+})
+const autoSyncRuleLoaded = ref(false)
+const autoSyncRuleLoading = ref(false)
+const autoSyncRuleLoadFailed = ref(false)
+const savingAutoSyncRule = ref(false)
+let groupsReadSeq = 0
+let autoSyncRuleGen = 0
+let autoSyncRuleReadSeq = 0
+const unconfiguredGroupsCount = computed(() =>
+  groups.value.filter((g) => g.configured === false).length,
+)
+
+async function reconcileAutoSyncRuleFromServer() {
+  const readGen = autoSyncRuleGen
+  const readSeq = ++autoSyncRuleReadSeq
+  autoSyncRuleLoading.value = true
+  try {
+    const latest = await subsiteAdminAPI.getGroupAutoSyncRule()
+    if (readGen !== autoSyncRuleGen || readSeq !== autoSyncRuleReadSeq) return
+    if (latest) {
+      autoSyncRule.value = latest
+      autoSyncRuleLoaded.value = true
+      autoSyncRuleLoadFailed.value = false
+    } else {
+      autoSyncRuleLoadFailed.value = true
+    }
+  } catch {
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoadFailed.value = true
+    }
+  } finally {
+    if (readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoading.value = false
+    }
+  }
+}
+
 async function loadGroups() {
+  const groupsSeq = ++groupsReadSeq
+  const readGen = autoSyncRuleGen
+  const readSeq = ++autoSyncRuleReadSeq
   groupsLoading.value = true
+  autoSyncRuleLoading.value = true
   try {
     const res = await subsiteAdminAPI.listGroups()
-    groups.value = res.items
-    groupsLoaded.value = true
-    syncOverviewActiveGroupsCount()
+    if (groupsSeq === groupsReadSeq) {
+      groups.value = res.items
+      groupsLoaded.value = true
+      syncOverviewActiveGroupsCount()
+    }
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      if (res.auto_sync_rule) {
+        autoSyncRule.value = res.auto_sync_rule
+        autoSyncRuleLoaded.value = true
+        autoSyncRuleLoadFailed.value = false
+      } else if (typeof subsiteAdminAPI.getGroupAutoSyncRule === 'function') {
+        try {
+          const fallbackRule = await subsiteAdminAPI.getGroupAutoSyncRule()
+          if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+            if (fallbackRule) {
+              autoSyncRule.value = fallbackRule
+              autoSyncRuleLoaded.value = true
+              autoSyncRuleLoadFailed.value = false
+            }
+          }
+        } catch {
+          if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+            autoSyncRuleLoadFailed.value = true
+          }
+        }
+      }
+    }
   } catch (error) {
-    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    if (readGen === autoSyncRuleGen && readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoadFailed.value = true
+    }
+    if (groupsSeq === groupsReadSeq) {
+      appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    }
   } finally {
-    groupsLoading.value = false
+    if (groupsSeq === groupsReadSeq) {
+      groupsLoading.value = false
+    }
+    if (readSeq === autoSyncRuleReadSeq) {
+      autoSyncRuleLoading.value = false
+    }
+  }
+}
+
+async function handleSaveAutoSyncRule(payload: UpdateSubsiteGroupAutoSyncRuleRequest) {
+  if (
+    savingAutoSyncRule.value ||
+    isSubsiteReadOnly.value ||
+    !autoSyncRuleLoaded.value ||
+    autoSyncRuleLoading.value ||
+    autoSyncRuleLoadFailed.value
+  ) {
+    return
+  }
+  const saveGen = ++autoSyncRuleGen
+  savingAutoSyncRule.value = true
+  try {
+    const res = await subsiteAdminAPI.updateGroupAutoSyncRule(payload)
+    if (saveGen === autoSyncRuleGen && res?.rule) {
+      // Advance generation again on commit so any listGroups/getGroupAutoSyncRule
+      // started while the save was in flight cannot overwrite the committed rule.
+      autoSyncRuleGen += 1
+      autoSyncRule.value = res.rule
+      autoSyncRuleLoaded.value = true
+      autoSyncRuleLoadFailed.value = false
+    }
+    if (res?.synced_count && res.synced_count > 0) {
+      await loadGroups()
+      appStore.showSuccess(
+        t('subsiteAdmin.pricing.autoSync.savedWithSynced', { count: res.synced_count }),
+      )
+    } else {
+      appStore.showSuccess(
+        autoSyncRule.value.enabled
+          ? t('subsiteAdmin.pricing.autoSync.savedEnabled')
+          : t('subsiteAdmin.pricing.autoSync.savedDisabled'),
+      )
+    }
+  } catch (error) {
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    // Rule persistence commits before optional apply_existing; reconcile live server state.
+    await reconcileAutoSyncRuleFromServer()
+  } finally {
+    savingAutoSyncRule.value = false
   }
 }
 
@@ -6460,16 +6612,22 @@ async function handleUsageViewUser(userId: number) {
 async function loadOverview() {
   loadError.value = ''
   notOwnerError.value = false
+  const cacheGen = getViewCacheGeneration()
   try {
     const data = await subsiteAdminAPI.getOverview()
+    if (!isViewCacheGenerationCurrent(cacheGen)) return
     overview.value = data
+    setViewCache(SUBSITE_ADMIN_OVERVIEW_CACHE_KEY, data, { generation: cacheGen })
     erroredCountSource.value = 'overview'
     if (data.cname_target) domainCnameTarget.value = data.cname_target
     if (data.subsite?.id) hydrateOnboardingFlags(data.subsite.id)
   } catch (error) {
+    if (!isViewCacheGenerationCurrent(cacheGen)) return
     const code = extractApiErrorCode(error)
     if (code === 'SUBSITE_NOT_OWNER') {
+      overview.value = null
       notOwnerError.value = true
+      invalidateViewCache('user:subsite-admin')
     } else {
       loadError.value = extractSubsiteErrorMessage(error, t('subsiteAdmin.states.loadFailed'), t)
     }
@@ -6514,7 +6672,7 @@ watch(activeTab, (tab) => {
   if (!overview.value) return
   if (tab === 'domains' && !domainsLoaded.value && !domainsLoading.value) void loadDomains()
   else if (tab === 'brand' && (!brandLoaded.value || !announcementsLoaded.value)) void loadBrandAndAnnouncements()
-  else if (tab === 'pricing' && !groupsLoaded.value) void loadGroups()
+  else if (tab === 'pricing' && (!groupsLoaded.value || autoSyncRuleLoadFailed.value)) void loadGroups()
   else if (tab === 'selfOperated') void selfOperatedPanelRef.value?.ensureLoaded()
   else if (tab === 'affiliate') void affiliatePanelRef.value?.ensureLoaded()
   else if (tab === 'users' && !usersLoaded.value) void loadUsers()
@@ -6527,6 +6685,10 @@ watch(activeTab, (tab) => {
 })
 
 onMounted(() => {
+  if (cachedOverview) {
+    if (cachedOverview.cname_target) domainCnameTarget.value = cachedOverview.cname_target
+    if (cachedOverview.subsite?.id) hydrateOnboardingFlags(cachedOverview.subsite.id)
+  }
   void loadOverview()
 })
 

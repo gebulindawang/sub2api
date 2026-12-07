@@ -1113,8 +1113,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		}
 		// 客户端断开/取消请求时，上游读取往往会返回 context canceled。
 		// /v1/responses 的 SSE 事件必须符合 OpenAI 协议；这里不注入自定义 error event，避免下游 SDK 解析失败。
-		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
-			if ctx.Err() == nil && (c.Request == nil || c.Request.Context().Err() == nil) && !clientDisconnected {
+		// 但若客户端仍在线且尚未向客户端写出任何输出，上游自身的 DeadlineExceeded 应交由下方走 failover 换号。
+		clientCtxEnded := ctx.Err() != nil || (c != nil && c.Request != nil && c.Request.Context().Err() != nil)
+		if errors.Is(scanErr, context.Canceled) ||
+			(errors.Is(scanErr, context.DeadlineExceeded) && (clientDisconnected || clientCtxEnded || openAIStreamClientOutputStarted(c, clientOutputStarted) || eventShouldFlush)) {
+			if !clientCtxEnded && !clientDisconnected {
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, false)
 			}
 			if eventShouldFlush {
@@ -2115,6 +2118,74 @@ func normalizeOpenAIResponsesFunctionCallArguments(data []byte) ([]byte, bool) {
 	if len(bytes.TrimSpace(data)) == 0 || !bytes.Contains(data, []byte(`"arguments"`)) {
 		return data, false
 	}
+	// Fast single-pass top-level probe: skip non-matching events (such as
+	// response.function_call_arguments.delta) without running 5 separate gjson scans.
+	var (
+		hasItem, hasResponse, hasOutput bool
+		eventTypeRaw                    string
+		hasType                         bool
+	)
+	if jsonForEachMember(jsonView(data), func(key, val string) bool {
+		switch key {
+		case "type":
+			if !hasType {
+				eventTypeRaw = val
+				hasType = true
+			}
+		case "item":
+			hasItem = true
+		case "response":
+			hasResponse = true
+		case "output":
+			hasOutput = true
+		}
+		return true
+	}) {
+		var eventType string
+		if hasType && len(eventTypeRaw) >= 2 && eventTypeRaw[0] == '"' {
+			eventType = strings.TrimSpace(extractJSONMemberString(eventTypeRaw, false))
+		}
+		if eventType != "response.function_call_arguments.done" && !hasItem && !hasResponse && !hasOutput {
+			return data, false
+		}
+		if !gjson.ValidBytes(data) {
+			return data, false
+		}
+		updated := data
+		changed := false
+		setDedupedArgument := func(path string) {
+			arg := gjson.GetBytes(updated, path)
+			if !arg.Exists() || arg.Type != gjson.String {
+				return
+			}
+			deduped, ok := dedupeRepeatedJSONArgumentString(arg.Str)
+			if !ok {
+				return
+			}
+			next, err := sjson.SetBytes(updated, path, deduped)
+			if err != nil {
+				return
+			}
+			updated = next
+			changed = true
+		}
+		if eventType == "response.function_call_arguments.done" {
+			setDedupedArgument("arguments")
+		}
+		if hasItem {
+			if itemType := strings.TrimSpace(gjson.GetBytes(updated, "item.type").String()); isResponsesFunctionCallItemType(itemType) {
+				setDedupedArgument("item.arguments")
+			}
+		}
+		if hasResponse {
+			dedupeResponsesFunctionCallOutputArguments(updated, "response.output", setDedupedArgument)
+		}
+		if hasOutput {
+			dedupeResponsesFunctionCallOutputArguments(updated, "output", setDedupedArgument)
+		}
+		return updated, changed
+	}
+
 	if !gjson.ValidBytes(data) {
 		return data, false
 	}
@@ -2997,8 +3068,9 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		}
 		// When the terminal event has an empty output array, reconstruct
 		// output from accumulated delta events so the client gets full content.
+		// Never re-inject cleared text/thinking when upstream stopped on content_filter.
 		// gjson Array() returns empty slice for null, missing, or empty arrays.
-		if len(gjson.GetBytes(finalResponse, "output").Array()) == 0 {
+		if len(gjson.GetBytes(finalResponse, "output").Array()) == 0 && !isResponsesContentFilterIncompleteJSON(gjson.ParseBytes(finalResponse)) {
 			if outputJSON, reconstructed := reconstructResponseOutputFromSSE(bodyText); reconstructed {
 				if patched, err := sjson.SetRawBytes(finalResponse, "output", outputJSON); err == nil {
 					finalResponse = patched
@@ -3429,7 +3501,7 @@ func extractCodexFinalResponse(body string) ([]byte, bool) {
 		if normalized, changed := normalizeCompletedImageGenerationStatus(data); changed {
 			data = normalized
 		}
-		if eventType == "response.done" || eventType == "response.completed" {
+		if eventType == "response.done" || eventType == "response.completed" || eventType == "response.incomplete" {
 			if response := gjson.GetBytes(data, "response"); response.Exists() && response.Type == gjson.JSON && response.Raw != "" {
 				finalResponse = []byte(response.Raw)
 			}
@@ -3692,6 +3764,11 @@ func (r *responsesStreamOutputItems) buildOutputWithImages(imageOutputs []json.R
 	return encoded, true
 }
 
+func isResponsesContentFilterIncompleteJSON(resp gjson.Result) bool {
+	return resp.Get("status").String() == "incomplete" &&
+		resp.Get("incomplete_details.reason").String() == "content_filter"
+}
+
 func normalizeResponsesStreamingTerminalOutput(data []byte, acc *apicompat.BufferedResponseAccumulator, doneItems *responsesStreamOutputItems, imageOutputs []json.RawMessage) ([]byte, bool) {
 	return normalizeResponsesStreamingTerminalFrameOutput(parseOpenAISSEDataFrame(data, ""), acc, doneItems, imageOutputs)
 }
@@ -3704,6 +3781,13 @@ func normalizeResponsesStreamingTerminalFrameOutput(frame openAISSEDataFrame, ac
 	switch frame.eventType {
 	case "response.completed", "response.done", "response.incomplete", "response.cancelled", "response.canceled":
 	default:
+		return data, false
+	}
+
+	// Upstream safety moderation clears response.output on response.incomplete
+	// (reason="content_filter"); strictly respect the cleared output and never
+	// re-inject accumulated streaming deltas.
+	if isResponsesContentFilterIncompleteJSON(frame.root.Get("response")) {
 		return data, false
 	}
 

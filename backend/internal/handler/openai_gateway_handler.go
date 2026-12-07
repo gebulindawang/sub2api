@@ -2068,7 +2068,17 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					retainedUsage.settle(openAISettleUsage(result, submitMessagesUsage))
 					return
 				}
-				h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				if failoverClientGone(c) {
+					reqLog.Info("openai_messages.client_disconnected",
+						zap.Int64("account_id", account.ID),
+						zap.Error(err),
+					)
+					retainedUsage.settle(openAISettleUsage(result, submitMessagesUsage))
+					return
+				}
+				if openAIForwardFailureCountsAsAccountFailure(err) {
+					h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), false, nil, err)
+				}
 				wroteFallback := h.ensureAnthropicErrorResponse(c, streamStarted)
 				reqLog.Warn("openai_messages.forward_failed",
 					zap.Int64("account_id", account.ID),
@@ -4834,6 +4844,15 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 		h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", service.OpenAISilentRefusalClientMessage(), streamStarted)
 		return
 	}
+	if service.IsUpstreamCorruptedGzipRequestBody400(statusCode, responseBody) {
+		service.SetOpsUpstreamError(c, statusCode, service.ExtractUpstreamErrorMessage(responseBody), "")
+		msg := strings.TrimSpace(failoverErr.ClientMessage)
+		if msg == "" {
+			msg = service.UpstreamCorruptedGzipClientMessage
+		}
+		h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", msg, streamStarted)
+		return
+	}
 
 	// 先检查透传规则
 	if h.errorPassthroughService != nil && len(responseBody) > 0 {
@@ -5051,7 +5070,11 @@ func (h *OpenAIGatewayHandler) ensureForwardErrorResponse(c *gin.Context, stream
 // the selected account: counting them would raise the account error rate and feed
 // the sticky-escape loop that produced the failure.
 func openAIForwardFailureCountsAsAccountFailure(err error) bool {
-	return err != nil && !service.IsOpenAIInvalidEncryptedContentError(err)
+	return err != nil &&
+		!errors.Is(err, context.Canceled) &&
+		!service.IsOpenAIInvalidEncryptedContentError(err) &&
+		!service.IsKimiMediaValidationError(err) &&
+		!service.IsDeepSeekContentExistsRiskError(err)
 }
 
 func shouldLogOpenAIForwardFailureAsWarn(c *gin.Context, wroteFallback bool) bool {

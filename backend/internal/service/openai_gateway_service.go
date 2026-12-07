@@ -725,6 +725,7 @@ func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.C
 }
 
 func (s *OpenAIGatewayService) checkChannelPricingRestriction(ctx context.Context, groupID *int64, requestedModel string) bool {
+	requestedModel = channelPricingRequestedModelFromContext(ctx, requestedModel)
 	if groupID == nil || s.channelService == nil || requestedModel == "" {
 		return false
 	}
@@ -1380,7 +1381,7 @@ func hashSensitiveValueForLog(raw string) string {
 // GetAccessToken gets the access token for an OpenAI account
 func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Account) (string, string, error) {
 	if account.IsShadow() {
-		credAccount, err := resolveCredentialAccount(ctx, s.accountRepo, account)
+		credAccount, err := resolveCredentialAccountReadOnly(ctx, s.accountRepo, account)
 		if err != nil {
 			return "", "", err
 		}

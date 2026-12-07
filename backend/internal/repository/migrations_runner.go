@@ -141,19 +141,33 @@ var migrationChecksumCompatibilityRules = map[string]migrationChecksumCompatibil
 
 // These files shipped under their previous names before e73536827 renumbered
 // them without changing their SQL. Only that exact content may reuse history.
-type renamedMigration struct {
+type migrationHistory struct {
 	previousName string
-	fileChecksum string
 	checksum     string
+}
+
+type renamedMigration struct {
+	previousName      string
+	fileChecksum      string
+	checksum          string
+	additionalHistory []migrationHistory
+}
+
+func (r renamedMigration) histories() []migrationHistory {
+	return append([]migrationHistory{{previousName: r.previousName, checksum: r.checksum}}, r.additionalHistory...)
 }
 
 var renamedMigrations = map[string]renamedMigration{
 	// Keep existing observer-role conversions in the migration journal. The new
 	// file adds a transaction lock timeout for databases applying it for the first time.
-	"418_explicit_observer_role.sql": {
+	"431_explicit_observer_role.sql": {
 		previousName: "408_explicit_observer_role.sql",
 		checksum:     "9426e84a96e2477e4932bfc55cf01580c345b62112ac1fd5ac984bf8eb5aeea4",
 		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
+		additionalHistory: []migrationHistory{{
+			previousName: "418_explicit_observer_role.sql",
+			checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
+		}},
 	},
 	"324_user_debt.sql": {
 		previousName: "323_user_debt.sql",
@@ -177,7 +191,7 @@ var renamedMigrations = map[string]renamedMigration{
 	},
 }
 
-func (r renamedMigration) checkHistory(name, recordedChecksum string) error {
+func (r migrationHistory) checkHistory(name, recordedChecksum string) error {
 	if recordedChecksum != r.checksum {
 		return fmt.Errorf("migration %s checksum mismatch for previous name %s (db=%s expected=%s)",
 			name, r.previousName, recordedChecksum, r.checksum)
@@ -278,10 +292,16 @@ func checkMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 		dbChecksum, ok := applied[name]
 		if !ok {
 			if rename, known := renamedMigrations[name]; known {
-				if previous, found := applied[rename.previousName]; found {
-					if err := rename.checkHistory(name, previous); err != nil {
-						return err
+				matched := false
+				for _, history := range rename.histories() {
+					if previous, found := applied[history.previousName]; found {
+						if err := history.checkHistory(name, previous); err != nil {
+							return err
+						}
+						matched = true
 					}
+				}
+				if matched {
 					continue
 				}
 			}
@@ -397,16 +417,22 @@ func applyMigrationsFS(ctx context.Context, db *sql.DB, fsys fs.FS) error {
 			return fmt.Errorf("check migration %s: %w", name, rowErr)
 		}
 		if rename, known := renamedMigrations[name]; known {
-			err := lockConn.QueryRowContext(ctx, "SELECT checksum FROM schema_migrations WHERE filename = $1", rename.previousName).Scan(&existing)
-			switch {
-			case err == nil:
-				if err := rename.checkHistory(name, existing); err != nil {
-					return err
+			matched := false
+			for _, history := range rename.histories() {
+				err := lockConn.QueryRowContext(ctx, "SELECT checksum FROM schema_migrations WHERE filename = $1", history.previousName).Scan(&existing)
+				switch {
+				case err == nil:
+					if err := history.checkHistory(name, existing); err != nil {
+						return err
+					}
+					matched = true
+				case !errors.Is(err, sql.ErrNoRows):
+					return fmt.Errorf("check previous migration %s for %s: %w", history.previousName, name, err)
 				}
-				continue // Keep the verified history as-is and do not execute the SQL again.
-			case !errors.Is(err, sql.ErrNoRows):
-				return fmt.Errorf("check previous migration %s for %s: %w", rename.previousName, name, err)
 			}
+			if matched {
+				continue
+			} // Keep verified history without executing the SQL again.
 		}
 
 		nonTx, err := validateMigrationExecutionMode(name, content)

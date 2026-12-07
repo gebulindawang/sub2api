@@ -406,6 +406,7 @@ type UpdateSettingsRequest struct {
 	AuthSourceDingTalkPlatformQuotas map[string]*service.DefaultPlatformQuotaSetting `json:"auth_source_default_dingtalk_platform_quotas"`
 
 	AllowUserViewErrorRequests *bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled    *bool `json:"usage_user_ranking_enabled"`
 	TeamsEnabled               *bool `json:"teams_enabled"`
 	SubsiteEnabled             *bool `json:"subsite_enabled"`
 }
@@ -504,7 +505,7 @@ func omittedSettingKeys(sentFields map[string]json.RawMessage) service.OmittedSe
 	return omitted
 }
 
-func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.SMTPRelayConfig) ([]service.SMTPRelayConfig, string) {
+func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.SMTPRelayConfig, fallbackFrom string) ([]service.SMTPRelayConfig, string) {
 	if len(inputs) > 20 {
 		return nil, "smtp_relays cannot exceed 20 relays"
 	}
@@ -544,6 +545,9 @@ func mergeAndValidateSMTPRelays(inputs []dto.SMTPRelayInput, previous []service.
 		if provider == service.EmailRelayProviderCloudflare {
 			if !service.IsValidCloudflareAccountID(accountID) {
 				return nil, "smtp_relays[" + strconv.Itoa(idx) + "].account_id must be a valid Cloudflare account ID"
+			}
+			if in.Enabled && from == "" && strings.TrimSpace(fallbackFrom) == "" {
+				return nil, "smtp_relays[" + strconv.Itoa(idx) + "].from is required when Cloudflare relay is enabled and primary SMTP from is empty"
 			}
 			host = "api.cloudflare.com"
 			port = 443
@@ -901,7 +905,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	if req.SMTPRelays == nil {
 		omitted[service.SettingKeySMTPRelays] = struct{}{}
 	} else {
-		mergedRelays, errMsg := mergeAndValidateSMTPRelays(*req.SMTPRelays, previousSettings.SMTPRelays)
+		fallbackFrom := ""
+		if strings.TrimSpace(req.SMTPHost) != "" {
+			_, fromEmailSent := sentFields["smtp_from_email"]
+			_, fromKeySent := sentFields[service.SettingKeySMTPFrom]
+			if fromEmailSent || fromKeySent {
+				fallbackFrom = strings.TrimSpace(req.SMTPFrom)
+			} else {
+				fallbackFrom = strings.TrimSpace(previousSettings.SMTPFrom)
+			}
+		}
+		mergedRelays, errMsg := mergeAndValidateSMTPRelays(*req.SMTPRelays, previousSettings.SMTPRelays, fallbackFrom)
 		if errMsg != "" {
 			response.BadRequest(c, errMsg)
 			return
@@ -1981,6 +1995,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.AllowUserViewErrorRequests
 		}(),
+		UsageUserRankingEnabled: func() bool {
+			if req.UsageUserRankingEnabled != nil {
+				return *req.UsageUserRankingEnabled
+			}
+			return previousSettings.UsageUserRankingEnabled
+		}(),
 		TeamsEnabled: func() bool {
 			if req.TeamsEnabled != nil {
 				return *req.TeamsEnabled
@@ -2853,6 +2873,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		CyberSessionBlockTTLSeconds: updatedSettings.CyberSessionBlockTTLSeconds,
 		AccountSchedulingThresholds: updatedSettings.AccountSchedulingThresholds,
 		AllowUserViewErrorRequests:  updatedSettings.AllowUserViewErrorRequests,
+		UsageUserRankingEnabled:     updatedSettings.UsageUserRankingEnabled,
 		TeamsEnabled:                updatedSettings.TeamsEnabled,
 		SubsiteEnabled:              updatedSettings.SubsiteEnabled,
 	}

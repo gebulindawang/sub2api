@@ -125,6 +125,12 @@ func (s *GatewayService) ForwardAsChatCompletions(
 	// （"requires adaptive thinking"）。这里按映射后的出站模型名统一修正；
 	// 「请求整流器」里的改写开关默认关闭，关闭时不碰 thinking，原样透传。
 	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, mappedModel)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, mappedModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointChatCompletions, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		anthropicBody = inlinedBody
+	}
 
 	// 8. Get access token
 	token, tokenType, err := s.GetAccessToken(ctx, account)
@@ -356,11 +362,17 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		if event.Type == "message_delta" {
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
+				if finalResp != nil && event.Usage.OutputTokensDetails != nil {
+					finalResp.Usage.OutputTokensDetails = event.Usage.OutputTokensDetails
+				}
 			}
 			if event.Delta != nil {
 				usage.noteStopReason(event.Delta.StopReason)
 				if event.Delta.StopReason != "" && finalResp != nil {
 					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
+				if event.Delta.StopDetails != nil && finalResp != nil {
+					finalResp.StopDetails = event.Delta.StopDetails
 				}
 			}
 		}
@@ -456,7 +468,11 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 	}
 
 	// Update usage from accumulated delta
+	savedOutputDetails := finalResp.Usage.OutputTokensDetails
 	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
+	if savedOutputDetails != nil {
+		finalResp.Usage.OutputTokensDetails = savedOutputDetails
+	}
 
 	// Chain: Anthropic → Responses → Chat Completions
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
@@ -608,7 +624,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 	}
 
 	processAnthropicEvent := func(event *apicompat.AnthropicStreamEvent) bool {
-		if !clientDisconnected && clientWatch.isGone() {
+		if !clientDisconnected && clientWatch.isGoneFast() {
 			markClientGone("request context ended")
 		}
 		if event.Type == "ping" {

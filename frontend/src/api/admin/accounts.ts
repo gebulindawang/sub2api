@@ -53,6 +53,7 @@ export async function list(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -96,6 +97,7 @@ export async function getUpstreamBillingRatesWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     sort_by?: string
     sort_order?: 'asc' | 'desc'
   },
@@ -130,6 +132,7 @@ export async function listWithEtag(
     group?: string
     search?: string
     privacy_mode?: string
+    upstream_host?: string
     lite?: string
     include_scheduler_score?: string
     sort_by?: string
@@ -685,6 +688,9 @@ export interface SyncUpstreamPreviewParams {
   api_key: string
   api_protocol?: string
   api_base_urls?: Record<string, string>
+  account_mode?: string
+  anthropic_apikey_auth_scheme?: string
+  proxy_id?: number | null
   model_mapping?: Record<string, string>
 }
 

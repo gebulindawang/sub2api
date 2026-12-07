@@ -125,6 +125,12 @@ describe('local demo API contracts', () => {
     expect(snapshot.models).toEqual(expect.arrayContaining([expect.objectContaining({ model: 'gpt-5' })]))
     expect(api.handle('GET', '/api/v1/admin/dashboard/users-trend', query('limit=4'))).toMatchObject({ trend: expect.any(Array) })
     expect(api.handle('GET', '/api/v1/admin/dashboard/users-ranking', query('limit=5'))).toMatchObject({ ranking: expect.any(Array) })
+
+    const refreshed = api.handle('GET', '/api/v1/admin/dashboard/snapshot-v2', query('include_stats=true&include_trend=false&refresh=true')) as {
+      stats: DashboardStats; generated_at: string
+    }
+    expect(refreshed.stats.today_requests).toBe(snapshot.stats.today_requests + 1)
+    expect(refreshed.stats.stats_updated_at).not.toBe(snapshot.stats.stats_updated_at)
   })
 
   it('paginates and filters admin accounts, groups, users, keys and usage', () => {
@@ -1910,5 +1916,32 @@ describe('local custom usage fixtures', () => {
     expect(() => api.handle('POST', '/api/v1/payment/invoices/preview', query(), {
       redeem_code_ids: [9105], category: 'normal', seller: 'default', tax_rate: 'EXEMPT',
     })).toThrow(expect.objectContaining({ reason: 'INVOICE_DISABLED' }))
+  })
+
+  it('supports bare ID and #ID search with exact-ID-first ordering across admin users, usage search-users, and accounts', () => {
+    const api = createMockApi(date)
+    const allUsers = api.handle('GET', '/api/v1/admin/users', query('page=1&page_size=50')) as PaginatedResponse<{ id: number; email: string }>
+    expect(allUsers.items.length).toBeGreaterThan(1)
+    const targetUser = allUsers.items[allUsers.items.length - 1]
+
+    for (const search of [String(targetUser.id), `#${targetUser.id}`, `  #${targetUser.id}  `]) {
+      const usersPage = api.handle('GET', '/api/v1/admin/users', query(`search=${encodeURIComponent(search)}&sort_by=email&sort_order=asc`)) as PaginatedResponse<{ id: number }>
+      expect(usersPage.items.length).toBeGreaterThan(0)
+      expect(usersPage.items[0].id).toBe(targetUser.id)
+
+      const autocomplete = api.handle('GET', '/api/v1/admin/usage/search-users', query(`q=${encodeURIComponent(search)}`)) as Array<{ id: number }>
+      expect(autocomplete.length).toBeGreaterThan(0)
+      expect(autocomplete[0].id).toBe(targetUser.id)
+    }
+
+    const allAccounts = api.handle('GET', '/api/v1/admin/accounts', query('page=1&page_size=50')) as PaginatedResponse<{ id: number; name: string }>
+    expect(allAccounts.items.length).toBeGreaterThan(1)
+    const targetAccount = allAccounts.items[allAccounts.items.length - 1]
+
+    for (const search of [String(targetAccount.id), `#${targetAccount.id}`]) {
+      const accountsPage = api.handle('GET', '/api/v1/admin/accounts', query(`search=${encodeURIComponent(search)}&sort_by=name&sort_order=asc`)) as PaginatedResponse<{ id: number }>
+      expect(accountsPage.items.length).toBeGreaterThan(0)
+      expect(accountsPage.items[0].id).toBe(targetAccount.id)
+    }
   })
 })

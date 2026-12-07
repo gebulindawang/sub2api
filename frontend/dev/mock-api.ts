@@ -58,20 +58,37 @@ const demoSharedReceiveAddress = '0x' + 'ab'.repeat(20)
 // lifelike animation instead of a placeholder.
 const qualityDemoArtwork = readFileSync(new URL('./quality-demo-artwork.html', import.meta.url), 'utf8')
 const qualityDemoEvents = [
-  { id: 906, minutesAgo: 6, status: 'success', errorMessage: '' },
-  { id: 905, minutesAgo: 14, status: 'degraded', errorMessage: 'feet do not plausibly contact crank pedals; pedaling and wheel motion are not coordinated' },
-  { id: 904, minutesAgo: 26, status: 'success', errorMessage: '' },
-  { id: 903, minutesAgo: 41, status: 'success', errorMessage: '' },
-  { id: 902, minutesAgo: 58, status: 'success', errorMessage: '' },
-  { id: 901, minutesAgo: 73, status: 'degraded', errorMessage: 'bicycle structure is disconnected or incomplete' },
+  { id: 914, minutesAgo: 6, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 100, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 913, minutesAgo: 19, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'feet do not plausibly contact crank pedals; pedaling and wheel motion are not coordinated' },
+  { id: 912, minutesAgo: 35, provider: 'chanshui' as const, model: 'claude-opus-5-5', status: 'success' as const, score: 96, candidate: 'claude-opus-5-5', errorMessage: '' },
+  { id: 911, minutesAgo: 54, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 910, minutesAgo: 82, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'degraded' as const, score: 42, candidate: 'gpt-5.6-luna', errorMessage: 'reasoning depth and tool-call structure diverged from baseline' },
+  { id: 909, minutesAgo: 120, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 908, minutesAgo: 185, provider: 'chanshui' as const, model: 'claude-sonnet-5-5', status: 'success' as const, score: 98, candidate: 'claude-sonnet-5-5', errorMessage: '' },
+  { id: 907, minutesAgo: 260, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 906, minutesAgo: 420, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 95, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 905, minutesAgo: 780, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'bicycle structure is disconnected or incomplete' },
+  { id: 904, minutesAgo: 1480, provider: 'chanshui' as const, model: 'claude-opus-5-5', status: 'success' as const, score: 99, candidate: 'claude-opus-5-5', errorMessage: '' },
+  { id: 903, minutesAgo: 1620, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'success' as const, score: 0, candidate: '', errorMessage: '' },
+  { id: 902, minutesAgo: 1790, provider: 'chanshui' as const, model: 'gpt-6-astra', status: 'success' as const, score: 97, candidate: 'gpt-6-astra', errorMessage: '' },
+  { id: 901, minutesAgo: 1940, provider: 'pelican' as const, model: 'gpt-5.6-sol', status: 'degraded' as const, score: 0, candidate: '', errorMessage: 'wheel spokes misaligned and frame proportions distorted' },
 ].map((entry, index) => ({
   id: entry.id,
   group_id: 1,
   account_id: 29170 - index,
-  model_id: index === 0 ? 'gpt-6-astra' : 'gpt-5.6-sol',
-  quality_provider: index === 0 ? 'chanshui' : 'pelican',
+  model_id: entry.model,
+  quality_provider: entry.provider,
   // Synthetic public summary; no external audit request or private report.
-  audit_summary: index === 0 ? { score: 100, candidate_model: 'gpt-6-astra', sections: [{ name: 'fingerprint', status: '', score: null }] } : undefined,
+  audit_summary: entry.provider === 'chanshui'
+    ? {
+        score: entry.score,
+        candidate_model: entry.candidate,
+        sections: [
+          { name: 'fingerprint', status: '', score: null },
+          { name: 'thinking', status: entry.status === 'degraded' ? 'degraded' : 'pass', score: entry.score },
+        ],
+      }
+    : undefined,
   status: entry.status,
   error_message: entry.errorMessage,
   created_at: new Date(Date.now() - entry.minutesAgo * 60_000).toISOString(),
@@ -90,6 +107,21 @@ export class PreviewError extends Error {
     public reason?: string,
     public metadata?: Record<string, unknown>,
   ) { super(message) }
+}
+
+function parsePositiveSearchId(raw: string | null | undefined): number | null {
+  const trimmed = (raw ?? '').trim()
+  const match = /^#?([1-9]\d*)$/.exec(trimmed)
+  if (!match) return null
+  const parsed = Number(match[1])
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function prioritizeExactId<T extends { id: number }>(items: T[], exactId: number | null): T[] {
+  if (exactId === null) return items
+  const idx = items.findIndex(item => item.id === exactId)
+  if (idx <= 0) return items
+  return [items[idx], ...items.slice(0, idx), ...items.slice(idx + 1)]
 }
 
 function integer(value: string | null, fallback: number, max: number) {
@@ -796,6 +828,52 @@ export function createMockApi(now = new Date()) {
       return true
     })
   }
+  let dashboardRefreshCount = 0
+  function isDashboardManualRefresh(query: URLSearchParams) {
+    const refresh = query.get('refresh')?.trim().toLowerCase()
+    const nocache = query.get('nocache')?.trim().toLowerCase()
+    return refresh === 'true' || refresh === '1' || nocache === 'true' || nocache === '1'
+  }
+  function currentDashboardTimestamp() {
+    return dashboardRefreshCount > 0
+      ? new Date(now.getTime() + dashboardRefreshCount * 1000).toISOString()
+      : data.now
+  }
+  function maybeRecordManualDashboardRefresh(query: URLSearchParams) {
+    if (!isDashboardManualRefresh(query)) return
+    dashboardRefreshCount += 1
+    const base = data.adminUsage[data.adminUsage.length - 1]
+    if (!base) return
+    const nextId = base.id + dashboardRefreshCount
+    const input = 12_400 + dashboardRefreshCount * 500
+    const output = 3_200 + dashboardRefreshCount * 150
+    const cacheRead = 6_400
+    const cacheCreation = 400
+    const inputCost = input * 3 / 1_000_000
+    const outputCost = output * 12 / 1_000_000
+    const cacheReadCost = cacheRead * 0.3 / 1_000_000
+    const cacheCreationCost = cacheCreation * 3.75 / 1_000_000
+    const totalCost = inputCost + outputCost + cacheReadCost + cacheCreationCost
+    data.adminUsage.push({
+      ...base,
+      id: nextId,
+      request_id: `admin-preview-refresh-${dashboardRefreshCount}`,
+      upstream_request_id: `upstream-refresh-${dashboardRefreshCount}`,
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_tokens: cacheRead,
+      cache_creation_tokens: cacheCreation,
+      cache_creation_5m_tokens: cacheCreation,
+      input_cost: inputCost,
+      output_cost: outputCost,
+      cache_read_cost: cacheReadCost,
+      cache_creation_cost: cacheCreationCost,
+      total_cost: totalCost,
+      actual_cost: totalCost,
+      account_stats_cost: totalCost * (base.account_rate_multiplier ?? 1),
+      created_at: data.now,
+    })
+  }
   function adminCharts(query: URLSearchParams) {
     const rows = filteredAdminUsage(query)
     const timezone = timezoneOf(query)
@@ -815,7 +893,7 @@ export function createMockApi(now = new Date()) {
       account_cost: items.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0),
     }))
     return {
-      generated_at: data.now,
+      generated_at: currentDashboardTimestamp(),
       start_date: query.get('start_date') || dateLabel(data.adminUsage[0].created_at, timezone),
       end_date: query.get('end_date') || dateLabel(data.now, timezone),
       granularity,
@@ -837,7 +915,7 @@ export function createMockApi(now = new Date()) {
       hourly_active_users: new Set(todayRows.filter(row => Date.parse(row.created_at) > now.getTime() - 60 * 60_000).map(row => row.user_id)).size,
       users_with_balance: data.adminUsers.filter(user => (user.balance ?? 0) > 0).length,
       users_with_balance_total: data.adminUsers.reduce((sum, user) => sum + Math.max(user.balance ?? 0, 0), 0),
-      stats_updated_at: data.now,
+      stats_updated_at: currentDashboardTimestamp(),
       stats_stale: false,
       total_api_keys: data.adminKeys.length,
       active_api_keys: data.adminKeys.filter(key => key.status === 'active').length,
@@ -1551,6 +1629,7 @@ export function createMockApi(now = new Date()) {
         if (path === '/api/v1/settings/public') {
           return {
             ...settings,
+            usage_user_ranking_enabled: true,
             affiliate_enabled: settings.affiliate_enabled && subsiteMock.getAffiliateEnabled(),
             subsite_self_apply_enabled: subsiteMock.getSelfApplyEnabled(),
           }
@@ -2292,11 +2371,17 @@ export function createMockApi(now = new Date()) {
           return { data: addr }
         }
         if (path === '/api/v1/admin/crypto/hot-wallet') return { data: [] }
-        if (path === '/api/v1/admin/dashboard/stats') return adminDashboardStats()
+        if (path === '/api/v1/admin/dashboard/stats') {
+          maybeRecordManualDashboardRefresh(query)
+          return adminDashboardStats()
+        }
         if (path === '/api/v1/admin/dashboard/realtime') return {
           active_requests: 7, requests_per_minute: 42, average_response_time: 1380, error_rate: 0.018,
         }
         if (path === '/api/v1/admin/dashboard/snapshot-v2') {
+          if (query.get('include_stats') !== 'false') {
+            maybeRecordManualDashboardRefresh(query)
+          }
           const snapshot = adminCharts(query)
           return {
             ...snapshot,
@@ -2334,14 +2419,17 @@ export function createMockApi(now = new Date()) {
           })), start_date: ranking.start_date, end_date: ranking.end_date }
         }
         if (path === '/api/v1/admin/accounts') {
-          const search = query.get('search')?.toLowerCase()
+          const rawSearch = query.get('search')?.trim() ?? ''
+          const search = rawSearch.toLowerCase()
+          const searchId = parsePositiveSearchId(rawSearch)
           const items = data.adminAccounts.filter(account =>
-            (!search || `${account.name} ${account.notes ?? ''}`.toLowerCase().includes(search)) &&
+            (!search || (searchId !== null && account.id === searchId) || `${account.name} ${account.notes ?? ''}`.toLowerCase().includes(search)) &&
             (!query.get('platform') || account.platform === query.get('platform')) &&
             (!query.get('type') || account.type === query.get('type')) &&
             (!query.get('status') || account.status === query.get('status')) &&
             (!query.get('group') || account.group_ids?.includes(Number(query.get('group')))))
-          return page(sort(items, query, ['id', 'name', 'platform', 'type', 'status', 'priority', 'created_at', 'last_used_at'], 'id'), query)
+          const sorted = sort(items, query, ['id', 'name', 'platform', 'type', 'status', 'priority', 'created_at', 'last_used_at'], 'id')
+          return page(prioritizeExactId(sorted, searchId), query)
         }
         if (path === '/api/v1/admin/accounts/upstream-billing-rates') {
           const result = page(data.adminAccounts.map(account => ({
@@ -2468,16 +2556,19 @@ export function createMockApi(now = new Date()) {
           return group
         }
         if (path === '/api/v1/admin/users') {
-          const search = query.get('search')?.toLowerCase()
+          const rawSearch = query.get('search')?.trim() ?? ''
+          const search = rawSearch.toLowerCase()
+          const searchId = parsePositiveSearchId(rawSearch)
           const groupName = query.get('group_name')?.toLowerCase()
           const keyGroup = Number(query.get('api_key_group_id') || 0)
           const items = data.adminUsers.filter(user =>
-            (!search || `${user.email} ${user.username} ${user.notes}`.toLowerCase().includes(search)) &&
+            (!search || (searchId !== null && user.id === searchId) || `${user.email} ${user.username} ${user.notes}`.toLowerCase().includes(search)) &&
             (!query.get('status') || user.status === query.get('status')) &&
             (!query.get('role') || user.role === query.get('role')) &&
             (!groupName || data.adminGroups.some(group => user.allowed_groups?.includes(group.id) && group.name.toLowerCase().includes(groupName))) &&
             (!keyGroup || data.adminKeys.some(key => key.user_id === user.id && key.group_ids?.includes(keyGroup))))
-          return page(sort(items, query, ['id', 'email', 'username', 'balance', 'status', 'role', 'created_at', 'last_active_at'], 'id'), query)
+          const sorted = sort(items, query, ['id', 'email', 'username', 'balance', 'status', 'role', 'created_at', 'last_active_at'], 'id')
+          return page(prioritizeExactId(sorted, searchId), query)
         }
         const userApiKeys = path.match(/^\/api\/v1\/admin\/users\/(\d+)\/api-keys$/)
         if (userApiKeys) return page(data.adminKeys.filter(key => key.user_id === Number(userApiKeys[1])), query)
@@ -2515,13 +2606,16 @@ export function createMockApi(now = new Date()) {
           return { ...summarize(rows), total_account_cost: rows.reduce((sum, row) => sum + (row.account_stats_cost ?? row.total_cost), 0), endpoints, upstream_endpoints: [], endpoint_paths: [] }
         }
         if (path === '/api/v1/admin/usage/search-users') {
-          const keyword = (query.get('q') ?? '').trim().toLowerCase()
-          return data.adminUsers.filter(user =>
+          const rawKeyword = (query.get('q') ?? '').trim()
+          const keyword = rawKeyword.toLowerCase()
+          const searchId = parsePositiveSearchId(rawKeyword)
+          const matched = data.adminUsers.filter(user =>
             !keyword ||
+            (searchId !== null && user.id === searchId) ||
             user.email.toLowerCase().includes(keyword) ||
-            (user.username || '').toLowerCase().includes(keyword) ||
-            String(user.id) === keyword
-          ).slice(0, 30)
+            (user.username || '').toLowerCase().includes(keyword)
+          )
+          return prioritizeExactId(matched, searchId).slice(0, 30)
             .map(user => ({ id: user.id, email: user.email, username: user.username || '', deleted: Boolean(user.deleted_at) }))
         }
         if (path === '/api/v1/admin/usage/search-api-keys') {
@@ -3454,6 +3548,20 @@ export function createMockApi(now = new Date()) {
             rpm: recent.total_requests / 5, tpm: recent.total_tokens / 5, by_platform: byPlatform }
         }
         if (['/api/v1/usage/dashboard/trend', '/api/v1/usage/dashboard/models', '/api/v1/usage/dashboard/snapshot-v2'].includes(path)) return charts(query)
+        if (path === '/api/v1/usage/dashboard/ranking') {
+          const start = query.get('start_date') || new Date(now.getTime() - 6 * 86_400_000).toISOString().slice(0, 10)
+          const end = query.get('end_date') || now.toISOString().slice(0, 10)
+          return {
+            self_rank: 2,
+            start_date: start,
+            end_date: end,
+            users: [
+              { rank: 1, display_label: 'a***e@e***.test', is_self: false, requests: 186, input_tokens: 420_000, output_tokens: 185_000, cache_tokens: 92_000, total_tokens: 697_000, actual_cost: 12.48 },
+              { rank: 2, display_label: 'c***w@e***.test', is_self: true, requests: 94, input_tokens: 210_000, output_tokens: 88_000, cache_tokens: 41_000, total_tokens: 339_000, actual_cost: 5.92 },
+              { rank: 3, display_label: 'd***v@e***.test', is_self: false, requests: 52, input_tokens: 118_000, output_tokens: 46_000, cache_tokens: 19_000, total_tokens: 183_000, actual_cost: 3.15 },
+            ],
+          }
+        }
         const daily = path.match(/^\/api\/v1\/user\/api-keys\/(\d+)\/usage\/daily$/)
         if (daily) {
           const days = integer(query.get('days'), 30, 90)

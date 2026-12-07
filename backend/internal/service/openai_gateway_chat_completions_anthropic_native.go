@@ -63,6 +63,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// 3. Convert CC → Responses → Anthropic (chained conversion)
 	anthropicReq, err := apicompat.ChatCompletionsToAnthropicRequestWithOptions(&ccReq, &apicompat.ChatCompletionsToResponsesOptions{
 		PreserveReasoningContent: account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:      account.Platform == PlatformDeepseek,
 		TargetModel:              upstreamModel,
 	})
 	if err != nil {
@@ -96,6 +97,12 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 	// reasoning.effort 落成 enabled+budget_tokens，出站前按模型名修正。
 	// 改写开关默认关闭：关闭时不碰 thinking，原样透传。
 	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, upstreamModel)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointChatCompletions, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		anthropicBody = inlinedBody
+	}
 
 	apiKey := strings.TrimSpace(account.GetOpenAIProtocolAPIKey())
 	if apiKey == "" {
@@ -147,8 +154,25 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		if clientErr := openAIClientErr(clientCtx); clientErr != nil {
 			return nil, clientErr
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
+		}
+		if isDeepSeekSafetyInputBlocked400(account, billingModel, upstreamModel, resp.StatusCode, respBody) {
+			defer GuardUpstreamFinancialError(c, resp.StatusCode, respBody)()
+			redactedBody := s.redactAgentIdentitySensitiveBody(ctx, account, respBody)
+			return s.handleDeepSeekSafetyInputBlocked400(c, resp, account, anthropicBody, redactedBody, deepSeekSafetyRequestMeta{
+				RequestBody:      anthropicBody,
+				OriginalModel:    originalModel,
+				BillingModel:     billingModel,
+				UpstreamModel:    upstreamModel,
+				UpstreamEndpoint: "/v1/messages",
+				Stream:           clientStream,
+				HasStream:        true,
+				StartTime:        startTime,
+				ReasoningEffort:  reasoningEffort,
+			}, func(c *gin.Context, clientMsg string) {
+				writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", clientMsg)
+			})
 		}
 		writeChatCompletionsError(c, mapUpstreamStatusCode(resp.StatusCode), "server_error", upstreamMsg)
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
@@ -286,9 +310,17 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		if event.Type == "message_delta" {
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
+				if finalResp != nil {
+					finalResp.Usage.Merge(*event.Usage)
+				}
 			}
-			if event.Delta != nil && event.Delta.StopReason != "" && finalResp != nil {
-				finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+			if event.Delta != nil && finalResp != nil {
+				if event.Delta.StopReason != "" {
+					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
+				if event.Delta.StopDetails != nil {
+					finalResp.StopDetails = event.Delta.StopDetails
+				}
 			}
 		}
 		if event.Type == "content_block_start" && event.ContentBlock != nil && finalResp != nil {
@@ -374,7 +406,9 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		return nil, fmt.Errorf("upstream stream ended without response")
 	}
 
+	outputTokensDetails := finalResp.Usage.OutputTokensDetails
 	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
+	finalResp.Usage.OutputTokensDetails = outputTokensDetails
 
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
 	ccResp := apicompat.ResponsesToChatCompletionsWithOptions(responsesResp, originalModel, len(requireReasoningContent) > 0 && requireReasoningContent[0])

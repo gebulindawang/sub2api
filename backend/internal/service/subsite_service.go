@@ -44,32 +44,35 @@ const (
 // --- Domain Models (M1–M4) ---
 
 type Subsite struct {
-	ID                      int64      `json:"id"`
-	OwnerUserID             int64      `json:"owner_user_id"`
-	OwnerEmail              string     `json:"owner_email,omitempty"`
-	OwnerUsername           string     `json:"owner_username,omitempty"`
-	Status                  string     `json:"status"`
-	SiteName                string     `json:"site_name"`
-	SiteSubtitle            string     `json:"site_subtitle"`
-	LogoURL                 string     `json:"logo_url"`
-	ContactURL              string     `json:"contact_url"`
-	FooterText              string     `json:"footer_text"`
-	ModelPlazaDescription   string     `json:"model_plaza_description"`
-	ShowMainAnnouncements   bool       `json:"show_main_announcements"`
-	AutoApproveDomains      bool       `json:"auto_approve_domains"`
-	RebateMode              string     `json:"rebate_mode"`
-	InviteRebateEnabled     *bool      `json:"invite_rebate_enabled,omitempty"`
-	InviteRebateRatePercent *float64   `json:"invite_rebate_rate_percent,omitempty"`
-	MaxMarkupRatio          float64    `json:"max_markup_ratio"`
-	CommissionFreezeDays    int        `json:"commission_freeze_days"`
-	DailyTransferLimit      float64    `json:"daily_transfer_limit"`
-	AdminNote               string     `json:"admin_note"`
-	ApprovedAt              *time.Time `json:"approved_at,omitempty"`
-	ApprovedBy              *int64     `json:"approved_by,omitempty"`
-	SuspendedAt             *time.Time `json:"suspended_at,omitempty"`
-	ClosedAt                *time.Time `json:"closed_at,omitempty"`
-	CreatedAt               time.Time  `json:"created_at"`
-	UpdatedAt               time.Time  `json:"updated_at"`
+	ID                        int64                    `json:"id"`
+	OwnerUserID               int64                    `json:"owner_user_id"`
+	OwnerEmail                string                   `json:"owner_email,omitempty"`
+	OwnerUsername             string                   `json:"owner_username,omitempty"`
+	Status                    string                   `json:"status"`
+	SiteName                  string                   `json:"site_name"`
+	SiteSubtitle              string                   `json:"site_subtitle"`
+	LogoURL                   string                   `json:"logo_url"`
+	ContactURL                string                   `json:"contact_url"`
+	FooterText                string                   `json:"footer_text"`
+	ModelPlazaDescription     string                   `json:"model_plaza_description"`
+	ShowMainAnnouncements     bool                     `json:"show_main_announcements"`
+	ShowSelfOperatedMonitor   bool                     `json:"show_self_operated_monitor"`
+	UsageRankingPublicEnabled bool                     `json:"usage_ranking_public_enabled"`
+	AutoApproveDomains        bool                     `json:"auto_approve_domains"`
+	RebateMode                string                   `json:"rebate_mode"`
+	InviteRebateEnabled       *bool                    `json:"invite_rebate_enabled,omitempty"`
+	InviteRebateRatePercent   *float64                 `json:"invite_rebate_rate_percent,omitempty"`
+	MaxMarkupRatio            float64                  `json:"max_markup_ratio"`
+	CommissionFreezeDays      int                      `json:"commission_freeze_days"`
+	DailyTransferLimit        float64                  `json:"daily_transfer_limit"`
+	GroupAutoSyncRule         SubsiteGroupAutoSyncRule `json:"group_auto_sync_rule"`
+	AdminNote                 string                   `json:"admin_note"`
+	ApprovedAt                *time.Time               `json:"approved_at,omitempty"`
+	ApprovedBy                *int64                   `json:"approved_by,omitempty"`
+	SuspendedAt               *time.Time               `json:"suspended_at,omitempty"`
+	ClosedAt                  *time.Time               `json:"closed_at,omitempty"`
+	CreatedAt                 time.Time                `json:"created_at"`
+	UpdatedAt                 time.Time                `json:"updated_at"`
 }
 
 func (s *Subsite) ToTenant(domain, domainStatus string) *SubsiteTenant {
@@ -77,25 +80,29 @@ func (s *Subsite) ToTenant(domain, domainStatus string) *SubsiteTenant {
 		return nil
 	}
 	showMain := s.ShowMainAnnouncements
+	showSelfOpMonitor := s.ShowSelfOperatedMonitor
+	usageRankingPublic := s.UsageRankingPublicEnabled
 	return &SubsiteTenant{
-		ID:                      s.ID,
-		OwnerUserID:             s.OwnerUserID,
-		Status:                  s.Status,
-		Domain:                  domain,
-		DomainStatus:            domainStatus,
-		SiteName:                s.SiteName,
-		SiteSubtitle:            s.SiteSubtitle,
-		LogoURL:                 s.LogoURL,
-		ContactURL:              s.ContactURL,
-		FooterText:              s.FooterText,
-		ModelPlazaDescription:   s.ModelPlazaDescription,
-		ShowMainAnnouncements:   &showMain,
-		RebateMode:              s.RebateMode,
-		InviteRebateEnabled:     s.IsInviteRebateEnabled(),
-		InviteRebateRatePercent: s.InviteRebateRatePercent,
-		MaxMarkupRatio:          s.MaxMarkupRatio,
-		CommissionFreezeDays:    s.CommissionFreezeDays,
-		DailyTransferLimit:      s.DailyTransferLimit,
+		ID:                        s.ID,
+		OwnerUserID:               s.OwnerUserID,
+		Status:                    s.Status,
+		Domain:                    domain,
+		DomainStatus:              domainStatus,
+		SiteName:                  s.SiteName,
+		SiteSubtitle:              s.SiteSubtitle,
+		LogoURL:                   s.LogoURL,
+		ContactURL:                s.ContactURL,
+		FooterText:                s.FooterText,
+		ModelPlazaDescription:     s.ModelPlazaDescription,
+		ShowMainAnnouncements:     &showMain,
+		ShowSelfOperatedMonitor:   &showSelfOpMonitor,
+		UsageRankingPublicEnabled: &usageRankingPublic,
+		RebateMode:                s.RebateMode,
+		InviteRebateEnabled:       s.IsInviteRebateEnabled(),
+		InviteRebateRatePercent:   s.InviteRebateRatePercent,
+		MaxMarkupRatio:            s.MaxMarkupRatio,
+		CommissionFreezeDays:      s.CommissionFreezeDays,
+		DailyTransferLimit:        s.DailyTransferLimit,
 	}
 }
 
@@ -400,13 +407,15 @@ type SubsiteRedeemCodeFilter struct {
 }
 
 type SubsiteBrandUpdateInput struct {
-	SiteName              *string
-	SiteSubtitle          *string
-	LogoURL               *string
-	ContactURL            *string
-	FooterText            *string
-	ModelPlazaDescription *string
-	ShowMainAnnouncements *bool
+	SiteName                  *string
+	SiteSubtitle              *string
+	LogoURL                   *string
+	ContactURL                *string
+	FooterText                *string
+	ModelPlazaDescription     *string
+	ShowMainAnnouncements     *bool
+	ShowSelfOperatedMonitor   *bool
+	UsageRankingPublicEnabled *bool
 }
 
 type SubsiteAdminConfigUpdateInput struct {
@@ -452,6 +461,7 @@ type SubsiteCommissionCreditInput struct {
 	SpreadAmount decimal.Decimal
 	FreezeDays   int
 	Note         string
+	OccurredAt   time.Time
 }
 
 type SubsiteUsageDeltaInput struct {
@@ -763,6 +773,7 @@ type SubsiteRepository interface {
 type cachedSubsiteTenantEntry struct {
 	found  bool
 	tenant *SubsiteTenant
+	gen    uint64
 }
 
 type cachedSubsiteBrandEntry struct {
@@ -793,6 +804,7 @@ type SubsiteService struct {
 	distGroupsCache     *gocache.Cache
 	ownerSubsiteCache   *gocache.Cache
 	cnameTargetCache    *gocache.Cache
+	tenantCacheGen      atomic.Uint64
 	cnameCacheGen       atomic.Uint64
 	sf                  singleflight.Group
 
@@ -806,6 +818,20 @@ type SubsiteService struct {
 	subMu     sync.Mutex
 	subCancel context.CancelFunc
 	subDone   chan struct{}
+
+	spreadRetryMu          sync.Mutex
+	spreadRetryCancel      context.CancelFunc
+	spreadRetryDone        chan struct{}
+	spreadRetryCh          chan pendingSubsiteSpreadCredit
+	spreadCreditRetryWait  time.Duration
+	spreadCreditSyncBudget time.Duration
+
+	autoSyncRetryMu       sync.Mutex
+	autoSyncRetrySem      chan struct{}
+	autoSyncRetryCtx      context.Context
+	autoSyncRetryCancel   context.CancelFunc
+	autoSyncRetryStopped  bool
+	autoSyncRetryBackoffs []time.Duration
 }
 
 // SetBonusRepository attaches the optional SubsiteBonusRepository used by R3/R4 wallet lookups.
@@ -1311,6 +1337,7 @@ func (s *SubsiteService) InvalidateLocalCaches() {
 	if s == nil {
 		return
 	}
+	s.tenantCacheGen.Add(1)
 	if s.tenantByDomainCache != nil {
 		s.tenantByDomainCache.Flush()
 	}
@@ -1366,9 +1393,14 @@ func (s *SubsiteService) InvalidateCaches(ctx context.Context) {
 }
 
 // StartInvalidationSubscriber starts the background Redis Pub/Sub subscriber so
-// domain/brand/status mutations propagate to every replica within milliseconds.
+// domain/brand/status mutations propagate to every replica within milliseconds,
+// and starts the bounded async retry worker for transient spread credit failures.
 func (s *SubsiteService) StartInvalidationSubscriber() {
-	if s == nil || s.cacheBus == nil {
+	if s == nil {
+		return
+	}
+	s.startSpreadRetryWorker()
+	if s.cacheBus == nil {
 		return
 	}
 	s.subMu.Lock()
@@ -1411,7 +1443,7 @@ func (s *SubsiteService) StartInvalidationSubscriber() {
 	}()
 }
 
-// Stop stops the background cache invalidation subscriber.
+// Stop stops the background cache invalidation subscriber and spread retry worker.
 func (s *SubsiteService) Stop() {
 	if s == nil {
 		return
@@ -1431,6 +1463,25 @@ func (s *SubsiteService) Stop() {
 		case <-time.After(3 * time.Second):
 		}
 	}
+
+	s.spreadRetryMu.Lock()
+	retryCancel := s.spreadRetryCancel
+	retryDone := s.spreadRetryDone
+	s.spreadRetryCancel = nil
+	s.spreadRetryDone = nil
+	s.spreadRetryCh = nil
+	s.spreadRetryMu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
+	if retryDone != nil {
+		select {
+		case <-retryDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+
+	s.stopAutoSyncRetries()
 }
 
 // --- Hot-path Cached Resolution (0 PG queries on cache hit, negative-cached) ---
@@ -1451,8 +1502,9 @@ func (s *SubsiteService) ResolveTenantForMiddleware(ctx context.Context, rawHost
 		return nil, false, nil
 	}
 
+	curGen := s.tenantCacheGen.Load()
 	if cached, hit := s.tenantByDomainCache.Get(domain); hit {
-		if entry, ok := cached.(*cachedSubsiteTenantEntry); ok && entry != nil {
+		if entry, ok := cached.(*cachedSubsiteTenantEntry); ok && entry != nil && entry.gen == curGen {
 			if !entry.found || entry.tenant == nil {
 				return nil, false, nil
 			}
@@ -1461,21 +1513,26 @@ func (s *SubsiteService) ResolveTenantForMiddleware(ctx context.Context, rawHost
 		}
 	}
 
-	val, sfErr, _ := s.sf.Do("domain:"+domain, func() (any, error) {
+	gen := s.tenantCacheGen.Load()
+	val, sfErr, _ := s.sf.Do(fmt.Sprintf("domain:%s:g%d", domain, gen), func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		tenant, lookupErr := s.repo.GetTenantByDomain(sfCtx, domain)
 		if lookupErr != nil {
 			if errors.Is(lookupErr, ErrSubsiteDomainNotFound) || errors.Is(lookupErr, ErrSubsiteNotFound) {
-				entry := &cachedSubsiteTenantEntry{found: false}
-				s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+				entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+				if s.tenantCacheGen.Load() == gen {
+					s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+				}
 				return entry, nil
 			}
 			return nil, lookupErr
 		}
 		if tenant == nil {
-			entry := &cachedSubsiteTenantEntry{found: false}
-			s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+			entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+			if s.tenantCacheGen.Load() == gen {
+				s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+			}
 			return entry, nil
 		}
 		// Suspended/closed subsites on any previously verified/active domain MUST return
@@ -1484,19 +1541,25 @@ func (s *SubsiteService) ResolveTenantForMiddleware(ctx context.Context, rawHost
 		// disables all domains on the closed subsite).
 		if tenant.IsBlocked() && tenant.DomainStatus != SubsiteDomainStatusPendingDNS {
 			cp := *tenant
-			entry := &cachedSubsiteTenantEntry{found: true, tenant: &cp}
-			s.tenantByDomainCache.Set(domain, entry, subsiteTenantCachePositiveTTL)
+			entry := &cachedSubsiteTenantEntry{found: true, tenant: &cp, gen: gen}
+			if s.tenantCacheGen.Load() == gen {
+				s.tenantByDomainCache.Set(domain, entry, subsiteTenantCachePositiveTTL)
+			}
 			return entry, nil
 		}
 		// Revoked/disabled/unverified domains on non-blocked subsites are treated as unregistered.
 		if tenant.DomainStatus == SubsiteDomainStatusRevoked || tenant.DomainStatus == SubsiteDomainStatusDisabled || tenant.DomainStatus == SubsiteDomainStatusPendingDNS {
-			entry := &cachedSubsiteTenantEntry{found: false}
-			s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+			entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+			if s.tenantCacheGen.Load() == gen {
+				s.tenantByDomainCache.Set(domain, entry, subsiteTenantCacheNegativeTTL)
+			}
 			return entry, nil
 		}
 		cp := *tenant
-		entry := &cachedSubsiteTenantEntry{found: true, tenant: &cp}
-		s.tenantByDomainCache.Set(domain, entry, subsiteTenantCachePositiveTTL)
+		entry := &cachedSubsiteTenantEntry{found: true, tenant: &cp, gen: gen}
+		if s.tenantCacheGen.Load() == gen {
+			s.tenantByDomainCache.Set(domain, entry, subsiteTenantCachePositiveTTL)
+		}
 		return entry, nil
 	})
 	if sfErr != nil {
@@ -1534,8 +1597,9 @@ func (s *SubsiteService) GetActiveTenantByID(ctx context.Context, subsiteID int6
 		return nil, false
 	}
 	cacheKey := fmt.Sprintf("id:%d", subsiteID)
+	curGen := s.tenantCacheGen.Load()
 	if cached, hit := s.tenantByIDCache.Get(cacheKey); hit {
-		if entry, ok := cached.(*cachedSubsiteTenantEntry); ok && entry != nil {
+		if entry, ok := cached.(*cachedSubsiteTenantEntry); ok && entry != nil && entry.gen == curGen {
 			if !entry.found || entry.tenant == nil {
 				return nil, false
 			}
@@ -1544,22 +1608,27 @@ func (s *SubsiteService) GetActiveTenantByID(ctx context.Context, subsiteID int6
 		}
 	}
 
-	val, err, _ := s.sf.Do(cacheKey, func() (any, error) {
+	gen := s.tenantCacheGen.Load()
+	val, err, _ := s.sf.Do(fmt.Sprintf("%s:g%d", cacheKey, gen), func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		sub, subErr := s.repo.GetSubsiteByID(sfCtx, subsiteID)
 		if subErr != nil {
 			if errors.Is(subErr, ErrSubsiteNotFound) {
-				entry := &cachedSubsiteTenantEntry{found: false}
-				s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCacheNegativeTTL)
+				entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+				if s.tenantCacheGen.Load() == gen {
+					s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCacheNegativeTTL)
+				}
 				return entry, nil
 			}
 			// Never negative-cache transient DB failures.
 			return nil, subErr
 		}
 		if sub == nil || sub.Status != SubsiteStatusActive {
-			entry := &cachedSubsiteTenantEntry{found: false}
-			s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCacheNegativeTTL)
+			entry := &cachedSubsiteTenantEntry{found: false, gen: gen}
+			if s.tenantCacheGen.Load() == gen {
+				s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCacheNegativeTTL)
+			}
 			return entry, nil
 		}
 		primaryDomain, domErr := s.repo.GetPrimaryActiveDomain(sfCtx, subsiteID)
@@ -1574,8 +1643,10 @@ func (s *SubsiteService) GetActiveTenantByID(ctx context.Context, subsiteID int6
 			domainStatus = SubsiteDomainStatusActive
 		}
 		tenant := sub.ToTenant(primaryDomain, domainStatus)
-		entry := &cachedSubsiteTenantEntry{found: true, tenant: tenant}
-		s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCachePositiveTTL)
+		entry := &cachedSubsiteTenantEntry{found: true, tenant: tenant, gen: gen}
+		if s.tenantCacheGen.Load() == gen {
+			s.tenantByIDCache.Set(cacheKey, entry, subsiteTenantCachePositiveTTL)
+		}
 		return entry, nil
 	})
 	if err != nil {
@@ -1854,18 +1925,19 @@ func (s *SubsiteService) ApplySubsite(ctx context.Context, ownerUserID int64, si
 	}
 
 	sub := &Subsite{
-		OwnerUserID:           ownerUserID,
-		Status:                SubsiteStatusPending,
-		SiteName:              cleanName,
-		SiteSubtitle:          cleanSubtitle,
-		ContactURL:            cleanContact,
-		FooterText:            cleanFooter,
-		ShowMainAnnouncements: true,
-		AutoApproveDomains:    true,
-		RebateMode:            SubsiteDefaultRebateMode,
-		MaxMarkupRatio:        SubsiteDefaultMaxMarkupRatio,
-		CommissionFreezeDays:  SubsiteDefaultCommissionFreezeDay,
-		DailyTransferLimit:    SubsiteDefaultDailyTransferLimit,
+		OwnerUserID:             ownerUserID,
+		Status:                  SubsiteStatusPending,
+		SiteName:                cleanName,
+		SiteSubtitle:            cleanSubtitle,
+		ContactURL:              cleanContact,
+		FooterText:              cleanFooter,
+		ShowMainAnnouncements:   true,
+		ShowSelfOperatedMonitor: true,
+		AutoApproveDomains:      true,
+		RebateMode:              SubsiteDefaultRebateMode,
+		MaxMarkupRatio:          SubsiteDefaultMaxMarkupRatio,
+		CommissionFreezeDays:    SubsiteDefaultCommissionFreezeDay,
+		DailyTransferLimit:      SubsiteDefaultDailyTransferLimit,
 	}
 	if err := s.clearOwnerPriorSubsiteMembership(ctx, ownerUserID); err != nil {
 		return nil, err
@@ -2028,8 +2100,21 @@ func (s *SubsiteService) UpdateSubsiteBranding(ctx context.Context, subsiteID in
 		v := *input.ShowMainAnnouncements
 		sanitized.ShowMainAnnouncements = &v
 	}
+	if input.ShowSelfOperatedMonitor != nil {
+		v := *input.ShowSelfOperatedMonitor
+		sanitized.ShowSelfOperatedMonitor = &v
+	}
+	if input.UsageRankingPublicEnabled != nil {
+		v := *input.UsageRankingPublicEnabled
+		sanitized.UsageRankingPublicEnabled = &v
+	}
 	sub, err := s.repo.UpdateSubsiteBranding(ctx, subsiteID, sanitized)
 	if err != nil {
+		if !errors.Is(err, ErrSubsiteNotFound) {
+			// The UPDATE may have committed before a transient post-update read-back
+			// failure; flush caches defensively so no stale visibility decision survives.
+			s.InvalidateCaches(ctx)
+		}
 		return nil, err
 	}
 	s.InvalidateCaches(ctx)

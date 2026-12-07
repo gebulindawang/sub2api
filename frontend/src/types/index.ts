@@ -332,6 +332,7 @@ export interface PublicSettings {
   service_quota_enabled?: boolean
   affiliate_enabled: boolean
   allow_user_view_error_requests?: boolean
+  usage_user_ranking_enabled?: boolean
   theme_primary?: string
   theme_neutral?: string
   theme_radius?: number
@@ -1480,6 +1481,7 @@ export interface UpstreamBalanceSnapshot {
 export interface UpstreamBillingProbeSettings {
   enabled: boolean
   interval_minutes: number
+  balance_interval_minutes?: number
 }
 
 export interface UpstreamBillingProbeResult {
@@ -1491,6 +1493,7 @@ export interface UpstreamBillingProbeResult {
 export interface UpstreamBillingRateSnapshotItem {
   account_id: number
   snapshot?: UpstreamBillingProbeSnapshot | null
+  balance_alert_state?: UpstreamBalanceAlertState | null
 }
 
 export interface UpstreamBillingRatesResponse {
@@ -1569,6 +1572,26 @@ export interface UpstreamRateGuardPause {
   group_name?: string
 }
 
+export interface UpstreamBalanceAlertConfig {
+  enabled: boolean
+  threshold?: number | null
+  cooldown_minutes?: number
+  notify_email?: boolean
+  notify_bark?: boolean
+  custom_emails?: string[]
+}
+
+export interface UpstreamBalanceAlertState {
+  alerting: boolean
+  recovery_pending?: boolean
+  last_notified_at?: string
+  last_balance?: number | null
+  unit?: string
+  observed_at?: string
+  last_recovered_at?: string
+  last_error?: string
+}
+
 export interface ModelWhitelistAutoSyncSettings {
   enabled: boolean
   default_interval_hours: number
@@ -1642,6 +1665,8 @@ export interface Account {
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
     upstream_rate_guard?: UpstreamRateGuardConfig
     upstream_rate_guard_pause?: UpstreamRateGuardPause
+    upstream_balance_alert?: UpstreamBalanceAlertConfig
+    upstream_balance_alert_state?: UpstreamBalanceAlertState
     model_whitelist_auto_sync?: ModelWhitelistAutoSyncConfig
     model_whitelist_auto_sync_state?: ModelWhitelistAutoSyncState
     schedulable_manual_off?: { at?: string; by?: number | null; source?: string }

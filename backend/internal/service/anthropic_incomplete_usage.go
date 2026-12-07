@@ -368,6 +368,9 @@ func newAnthropicClientWatch(ctx context.Context, c *gin.Context, closer io.Clos
 	w := &anthropicClientWatch{closer: closer, contexts: anthropicClientContexts(ctx, c)}
 	for _, clientCtx := range w.contexts {
 		w.stops = append(w.stops, context.AfterFunc(clientCtx, w.markGone))
+		if clientCtx.Err() != nil {
+			w.markGone()
+		}
 	}
 	return w
 }
@@ -379,6 +382,14 @@ func (w *anthropicClientWatch) markGone() {
 	if w.closer != nil {
 		_ = w.closer.Close()
 	}
+}
+
+// isGoneFast checks the atomic flag populated by context.AfterFunc and
+// markGone, avoiding per-SSE-frame interface dispatch onto context.Err().
+// Terminal/EOF/error paths continue to call isGone() so any AfterFunc
+// scheduling lag is closed before classifying the stream outcome.
+func (w *anthropicClientWatch) isGoneFast() bool {
+	return w != nil && w.gone.Load()
 }
 
 func (w *anthropicClientWatch) isGone() bool {
@@ -488,7 +499,17 @@ func (u *anthropicUpstreamCall) departedClient(err error) bool {
 	if errors.As(err, &failoverErr) {
 		return false
 	}
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		for _, clientCtx := range u.clients {
+			if errors.Is(clientCtx.Err(), context.DeadlineExceeded) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (u *anthropicUpstreamCall) close() {

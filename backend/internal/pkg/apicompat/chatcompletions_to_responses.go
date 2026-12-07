@@ -18,6 +18,7 @@ type chatMessageContent struct {
 // target platform (for example DeepSeek), not from a client model alias.
 type ChatCompletionsToResponsesOptions struct {
 	PreserveReasoningContent bool
+	PreserveSafetyCheck      bool
 	TargetModel              string
 }
 
@@ -53,6 +54,7 @@ func ChatCompletionsToAnthropicRequestWithOptions(req *ChatCompletionsRequest, o
 	}
 	return ResponsesToAnthropicRequestWithOptions(responses, &ResponsesToAnthropicOptions{
 		PreserveReasoningText: opts != nil && opts.PreserveReasoningContent,
+		PreserveSafetyCheck:   opts != nil && opts.PreserveSafetyCheck,
 		TargetModel:           targetModel,
 	})
 }
@@ -145,6 +147,10 @@ func chatCompletionsToResponses(req *ChatCompletionsRequest, anthropic bool, opt
 			return nil, fmt.Errorf("convert function_call: %w", err)
 		}
 		out.ToolChoice = tc
+	}
+
+	if opts != nil && opts.PreserveSafetyCheck {
+		out.SafetyCheck = cloneRawSafetyCheck(req.SafetyCheck)
 	}
 
 	return out, nil
@@ -489,13 +495,22 @@ func convertChatContentPartsToResponses(parts []ChatContentPart, anthropic bool)
 					Text:                  p.Text,
 				})
 			}
-		case "image_url":
+		case "image_url", "input_image":
 			if p.ImageURL != nil && p.ImageURL.URL != "" && !isEmptyBase64DataURI(p.ImageURL.URL) {
 				responseParts = append(responseParts, ResponsesContentPart{
 					CacheControl:          cacheControlForAnthropic(p.CacheControl, anthropic),
 					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
 					Type:                  "input_image",
 					ImageURL:              p.ImageURL.URL,
+				})
+			}
+		case "video_url", "input_video":
+			if p.VideoURL != nil && p.VideoURL.URL != "" && !isEmptyBase64DataURI(p.VideoURL.URL) {
+				responseParts = append(responseParts, ResponsesContentPart{
+					CacheControl:          cacheControlForAnthropic(p.CacheControl, anthropic),
+					PromptCacheBreakpoint: p.PromptCacheBreakpoint,
+					Type:                  "input_video",
+					VideoURL:              p.VideoURL.URL,
 				})
 			}
 		case "file":

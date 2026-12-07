@@ -115,7 +115,10 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			}
 			chatReq, err := apicompat.ResponsesToChatCompletionsRequestWithOptions(
 				&responsesReq,
-				&apicompat.ResponsesToChatOptions{ReasoningContentByID: s.reasoningContentByID},
+				&apicompat.ResponsesToChatOptions{
+					ReasoningContentByID: s.reasoningContentByID,
+					PreserveSafetyCheck:  account.Platform == PlatformDeepseek,
+				},
 			)
 			if err != nil {
 				return nil, fmt.Errorf("convert responses-shaped chat completions request: %w", err)
@@ -165,6 +168,14 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	if err := validateGPT61SolCompatRequest(body, upstreamModel); err != nil {
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
+	}
+	if !isResponsesShape && shouldInlineKimiMediaURLs(account, upstreamModel) && kimiChatBodyHasVideoPart(body) {
+		if kimiAccountCanFallbackToRawChatCompletionsForVideo(account) {
+			return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+		}
+		videoErr := newKimiUpstreamResponsesVideoUnsupportedError()
+		writeKimiMediaValidationError(c, kimiMediaEndpointChatCompletions, videoErr)
+		return nil, videoErr
 	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
@@ -222,6 +233,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
 		responsesReq, convErr := apicompat.ChatCompletionsToResponsesWithOptions(&chatReq, &apicompat.ChatCompletionsToResponsesOptions{
 			PreserveReasoningContent: account.Platform == PlatformDeepseek,
+			PreserveSafetyCheck:      account.Platform == PlatformDeepseek,
 		})
 		if convErr != nil {
 			return nil, fmt.Errorf("convert chat completions to responses: %w", convErr)
@@ -322,6 +334,12 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		return nil, policyErr
 	}
 	responsesBody = updatedBody
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, responsesBody, kimiMediaEndpointResponses, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointChatCompletions, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		responsesBody = inlinedBody
+	}
 
 	// 5. Get access token
 	token, _, err := s.GetAccessToken(context.WithoutCancel(ctx), account)
@@ -406,9 +424,24 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			)
 			return s.forwardAsRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
 		}
+		var reqReasoningEffort *string
+		if requestedReasoningEffort != "" {
+			re := requestedReasoningEffort
+			reqReasoningEffort = &re
+		}
+		stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+			RequestBody:     responsesBody,
+			OriginalModel:   originalModel,
+			BillingModel:    billingModel,
+			UpstreamModel:   upstreamModel,
+			Stream:          clientStream,
+			StartTime:       startTime,
+			ReasoningEffort: reqReasoningEffort,
+			ServiceTier:     resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(c, responsesBody)),
+		})
 		return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 	}
 
@@ -1271,8 +1304,10 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		}
 		if err := scanner.Err(); err != nil {
 			handleScanErr(err)
-			gone := clientDisconnected || watch.Gone() ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+			// Only treat client disconnect or explicit cancellation as client-gone;
+			// an upstream DeadlineExceeded while the client is still attached must
+			// stay eligible for pre-output failover.
+			gone := clientDisconnected || watch.Gone() || errors.Is(err, context.Canceled)
 			return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
 				"OpenAI chat_completions stream disconnected before completion",
 				!gone && !clientOutputStarted,
@@ -1350,8 +1385,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 			}
 			if ev.err != nil {
 				handleScanErr(ev.err)
-				gone := clientDisconnected || watch.Gone() ||
-					errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded)
+				gone := clientDisconnected || watch.Gone() || errors.Is(ev.err, context.Canceled)
 				return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
 					"OpenAI chat_completions stream disconnected before completion",
 					!gone && !clientOutputStarted,

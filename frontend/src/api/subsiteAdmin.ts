@@ -16,6 +16,8 @@ import type {
   CreateChannelRequest,
   ModelDefaultPricing,
   SyncPricingModelsResult,
+  SyncUpstreamTimePricingRequest,
+  SyncUpstreamTimePricingResult,
   UpdateChannelRequest
 } from './admin/channels'
 import type { AdminUsageStatsResponse, SimpleApiKey } from './admin/usage'
@@ -26,6 +28,8 @@ import type {
   ModelStat,
   PaginatedResponse,
   TrendDataPoint,
+  UpstreamBalanceAlertConfig,
+  UpstreamBalanceAlertState,
   UpstreamBillingProbeResult,
   UpstreamBillingProbeSnapshot,
   UpstreamBillingRatesResponse,
@@ -59,6 +63,8 @@ export interface SubsiteProfile {
   footer_text: string
   model_plaza_description?: string
   show_main_announcements?: boolean
+  show_self_operated_monitor?: boolean
+  usage_ranking_public_enabled?: boolean
   rebate_mode: SubsiteRebateMode
   max_markup_ratio: number
   commission_freeze_days: number
@@ -123,6 +129,8 @@ export interface SubsiteBrandConfig {
   footer_text: string
   model_plaza_description?: string
   show_main_announcements?: boolean
+  show_self_operated_monitor?: boolean
+  usage_ranking_public_enabled?: boolean
 }
 
 export interface SubsiteDomain {
@@ -183,6 +191,25 @@ export interface SubsiteGroupConfig {
   description: string
   sort_order: number
   updated_at?: string
+}
+
+export type SubsiteGroupAutoSyncVisibility = 'show' | 'hide'
+export type SubsiteGroupAutoSyncPricingMode = 'percent' | 'fixed_delta' | 'floor'
+
+export interface SubsiteGroupAutoSyncRule {
+  enabled: boolean
+  visibility: SubsiteGroupAutoSyncVisibility
+  pricing_mode: SubsiteGroupAutoSyncPricingMode
+  pricing_value: number
+}
+
+export interface UpdateSubsiteGroupAutoSyncRuleRequest extends SubsiteGroupAutoSyncRule {
+  apply_existing?: boolean
+}
+
+export interface UpdateSubsiteGroupAutoSyncRuleResponse {
+  rule: SubsiteGroupAutoSyncRule
+  synced_count: number
 }
 
 export interface SubsiteAssignableGroup {
@@ -578,7 +605,7 @@ export async function getBrand(): Promise<SubsiteBrandConfig> {
   return data
 }
 
-export async function updateBrand(payload: SubsiteBrandConfig): Promise<SubsiteBrandConfig> {
+export async function updateBrand(payload: Partial<SubsiteBrandConfig>): Promise<SubsiteBrandConfig> {
   const { data } = await apiClient.put<SubsiteBrandConfig>('/subsite-admin/brand', payload)
   return data
 }
@@ -618,17 +645,42 @@ export async function deleteDomain(id: number): Promise<{ message: string }> {
   return data
 }
 
-export async function listGroups(): Promise<{ items: SubsiteGroupConfig[]; max_markup_ratio?: number }> {
-  const { data } = await apiClient.get<{ items?: SubsiteGroupConfig[]; max_markup_ratio?: number } | SubsiteGroupConfig[]>(
-    '/subsite-admin/groups',
-  )
+export async function listGroups(): Promise<{
+  items: SubsiteGroupConfig[]
+  max_markup_ratio?: number
+  auto_sync_rule?: SubsiteGroupAutoSyncRule
+}> {
+  const { data } = await apiClient.get<
+    | {
+        items?: SubsiteGroupConfig[]
+        max_markup_ratio?: number
+        auto_sync_rule?: SubsiteGroupAutoSyncRule
+      }
+    | SubsiteGroupConfig[]
+  >('/subsite-admin/groups')
   if (Array.isArray(data)) {
     return { items: data }
   }
   return {
     items: Array.isArray(data?.items) ? data.items : [],
     max_markup_ratio: data?.max_markup_ratio,
+    auto_sync_rule: data?.auto_sync_rule,
   }
+}
+
+export async function getGroupAutoSyncRule(): Promise<SubsiteGroupAutoSyncRule> {
+  const { data } = await apiClient.get<SubsiteGroupAutoSyncRule>('/subsite-admin/groups/auto-sync-rule')
+  return data
+}
+
+export async function updateGroupAutoSyncRule(
+  payload: UpdateSubsiteGroupAutoSyncRuleRequest,
+): Promise<UpdateSubsiteGroupAutoSyncRuleResponse> {
+  const { data } = await apiClient.put<UpdateSubsiteGroupAutoSyncRuleResponse>(
+    '/subsite-admin/groups/auto-sync-rule',
+    payload,
+  )
+  return data
 }
 
 export async function listAssignableGroups(): Promise<{ items: SubsiteAssignableGroup[] }> {
@@ -1069,6 +1121,7 @@ export interface SubsiteSecurityConfigDTO {
   smtp_from_name: string
   smtp_use_tls: boolean
   smtp_password_configured: boolean
+  email_verify_enabled?: boolean
   admin_disabled_captcha: boolean
   admin_disabled_oauth: boolean
   admin_disabled_smtp: boolean
@@ -1139,6 +1192,7 @@ export interface UpdateSubsiteSMTPSecurityRequest {
   smtp_from_name?: string
   smtp_use_tls?: boolean
   smtp_password?: string
+  email_verify_enabled?: boolean
 }
 
 export interface TestSubsiteSMTPSecurityRequest {
@@ -1301,6 +1355,8 @@ export interface SubsiteSelfOperatedAccount {
     upstream_billing_rate_sync_enabled?: boolean
     upstream_billing_probe_enabled?: boolean
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
+    upstream_balance_alert?: UpstreamBalanceAlertConfig
+    upstream_balance_alert_state?: UpstreamBalanceAlertState
   } & Record<string, unknown>)
   concurrency: number
   current_concurrency?: number | null
@@ -1790,6 +1846,16 @@ export async function syncSelfOperatedChannelPricingModels(
   return data
 }
 
+export async function syncSelfOperatedChannelUpstreamTimePricing(
+  payload: SyncUpstreamTimePricingRequest,
+): Promise<SyncUpstreamTimePricingResult> {
+  const { data } = await apiClient.post<SyncUpstreamTimePricingResult>(
+    '/subsite-admin/self-operated/channels/pricing/sync-upstream-time-pricing',
+    payload,
+  )
+  return data
+}
+
 // ==================== R3: Zero-Cost Bonus Redeem Codes ====================
 
 export interface SubsiteBonusRedeemCode {
@@ -1916,6 +1982,39 @@ export async function getUsageModels(
 ): Promise<SubsiteUsageModelsResponse> {
   const { data } = await apiClient.get<SubsiteUsageModelsResponse>(
     '/subsite-admin/usage/dashboard/models',
+    { params },
+  )
+  return data
+}
+
+export interface SubsiteUserBreakdownItem {
+  user_id: number
+  email: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_tokens: number
+  total_tokens: number
+  cost: number
+  actual_cost: number
+}
+
+export interface SubsiteUsageUserBreakdownParams extends SubsiteUsageChartParams {
+  sort_by?: string
+  limit?: number
+}
+
+export interface SubsiteUsageUserBreakdownResponse {
+  users: SubsiteUserBreakdownItem[]
+  start_date: string
+  end_date: string
+}
+
+export async function getUsageUserBreakdown(
+  params: SubsiteUsageUserBreakdownParams,
+): Promise<SubsiteUsageUserBreakdownResponse> {
+  const { data } = await apiClient.get<SubsiteUsageUserBreakdownResponse>(
+    '/subsite-admin/usage/dashboard/user-breakdown',
     { params },
   )
   return data
@@ -2201,6 +2300,8 @@ export const subsiteAdminAPI = {
   checkDomainHTTPS,
   deleteDomain,
   listGroups,
+  getGroupAutoSyncRule,
+  updateGroupAutoSyncRule,
   listAssignableGroups,
   updateGroup,
   batchUpdateGroups,
@@ -2279,6 +2380,7 @@ export const subsiteAdminAPI = {
   deleteSelfOperatedChannel,
   getSelfOperatedChannelModelPricing,
   syncSelfOperatedChannelPricingModels,
+  syncSelfOperatedChannelUpstreamTimePricing,
   listTickets,
   createTicket,
   getTicket,
@@ -2292,6 +2394,7 @@ export const subsiteAdminAPI = {
   getUsageStats,
   getUsageTrend,
   getUsageModels,
+  getUsageUserBreakdown,
   exportUsageCsv,
   searchUsageUsers,
   searchUsageApiKeys,

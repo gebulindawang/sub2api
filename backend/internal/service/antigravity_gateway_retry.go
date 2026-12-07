@@ -295,7 +295,7 @@ func (s *AntigravityGatewayService) handleSmartRetry(p antigravityRetryLoopParam
 				return &smartRetryResult{
 					action:     smartRetryActionBreakWithResp,
 					err:        geminiClientErr(p.ctx, p.c, retryErr),
-					dispatched: retryAttemptTrace.dispatched(),
+					dispatched: geminiClientCancelDispatched(p.ctx, p.c, retryErr, retryAttemptTrace),
 				}
 			}
 			if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
@@ -490,7 +490,7 @@ func (s *AntigravityGatewayService) handleSingleAccountRetryInPlace(
 			return &smartRetryResult{
 				action:     smartRetryActionBreakWithResp,
 				err:        geminiClientErr(p.ctx, p.c, retryErr),
-				dispatched: retryAttemptTrace.dispatched(),
+				dispatched: geminiClientCancelDispatched(p.ctx, p.c, retryErr, retryAttemptTrace),
 			}
 		}
 		if retryErr == nil && retryResp != nil && retryResp.StatusCode != http.StatusTooManyRequests && retryResp.StatusCode != http.StatusServiceUnavailable {
@@ -648,7 +648,7 @@ urlFallbackLoop:
 					if clientErr == nil && p.c != nil && p.c.Request != nil {
 						clientErr = p.c.Request.Context().Err()
 					}
-					return &antigravityRetryLoopResult{dispatched: attemptTrace.dispatched()}, clientErr
+					return &antigravityRetryLoopResult{dispatched: geminiClientCancelDispatched(p.ctx, p.c, err, attemptTrace)}, clientErr
 				}
 				safeErr := sanitizeUpstreamErrorMessage(err.Error())
 				appendOpsUpstreamError(p.c, OpsUpstreamErrorEvent{
@@ -1295,11 +1295,12 @@ func (s *AntigravityGatewayService) updateAccountModelRateLimitInCache(ctx conte
 		account.Extra = make(map[string]any)
 	}
 
-	limits, _ := account.Extra["model_rate_limits"].(map[string]any)
+	rawLimits, _ := account.Extra["model_rate_limits"].(map[string]any)
+	limits := cloneSnapshotJSONMap(rawLimits)
 	if limits == nil {
 		limits = make(map[string]any)
-		account.Extra["model_rate_limits"] = limits
 	}
+	account.Extra["model_rate_limits"] = limits
 
 	limits[modelKey] = map[string]any{
 		"rate_limited_at":     time.Now().UTC().Format(time.RFC3339),

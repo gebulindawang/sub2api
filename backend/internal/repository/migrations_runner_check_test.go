@@ -78,8 +78,9 @@ func TestCheckMigrationsFSChecksumMismatchFailsClosed(t *testing.T) {
 }
 
 func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
-	const current = "418_explicit_observer_role.sql"
+	const current = "431_explicit_observer_role.sql"
 	const previous = "408_explicit_observer_role.sql"
+	const previousRenumbered = "418_explicit_observer_role.sql"
 	const legacyChecksum = "9426e84a96e2477e4932bfc55cf01580c345b62112ac1fd5ac984bf8eb5aeea4"
 
 	content, err := migrations.FS.ReadFile(current)
@@ -87,18 +88,21 @@ func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
 	files := fstest.MapFS{current: {Data: content}}
 	for _, tc := range []struct {
 		name     string
+		previous string
 		checksum string
 		wantErr  string
 	}{
-		{name: "verified_legacy", checksum: legacyChecksum},
-		{name: "mismatched_legacy", checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "verified_408", previous: previous, checksum: legacyChecksum},
+		{name: "verified_418", previous: previousRenumbered, checksum: "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"},
+		{name: "mismatched_408", previous: previous, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "mismatched_418", previous: previousRenumbered, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer func() { _ = db.Close() }()
 			mock.ExpectQuery("SELECT filename, checksum FROM schema_migrations").
-				WillReturnRows(sqlmock.NewRows([]string{"filename", "checksum"}).AddRow(previous, tc.checksum))
+				WillReturnRows(sqlmock.NewRows([]string{"filename", "checksum"}).AddRow(tc.previous, tc.checksum))
 			err = checkMigrationsFS(t.Context(), db, files)
 			if tc.wantErr == "" {
 				require.NoError(t, err)

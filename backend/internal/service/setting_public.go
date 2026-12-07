@@ -310,6 +310,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyAffiliateEnabled,
 		SettingKeyRiskControlEnabled,
 		SettingKeyAllowUserViewErrorRequests,
+		SettingKeyUsageUserRankingEnabled,
 		SettingKeyTeamsEnabled,
 		SettingKeySubsiteEnabled,
 		SettingKeyCryptoConfig,
@@ -456,6 +457,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		RiskControlEnabled: settings[SettingKeyRiskControlEnabled] == "true",
 
 		AllowUserViewErrorRequests: settings[SettingKeyAllowUserViewErrorRequests] == "true",
+		UsageUserRankingEnabled:    settings[SettingKeyUsageUserRankingEnabled] == "true",
 
 		TeamsEnabled: !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
 
@@ -483,6 +485,8 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		pub.LoginAgreementEnabled = false
 		pub.LoginAgreementDocuments = []LoginAgreementDocument{}
 		pub.LoginAgreementUpdatedAt = ""
+		// Project subsite's own masked usage ranking toggle instead of main-site's.
+		pub.UsageUserRankingEnabled = tenant.ShouldEnableUsageRankingPublic()
 		pub.LoginAgreementRevision = ""
 		// B-6: Clear main-site branding/link fallbacks on subsite domains; subsite invite rebate
 		// requires both the platform affiliate switch and the subsite's invite_rebate_enabled toggle.
@@ -508,6 +512,16 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		pub.SiteLogo = strings.TrimSpace(tenant.LogoURL)
 		pub.ContactInfo = strings.TrimSpace(tenant.ContactURL)
 		pub.APIBaseURL = buildSubsiteAPIBaseURL(tenant.Domain, settings[SettingKeyAPIBaseURL])
+
+		// Subsite registration email verification isolation: always default to false
+		// (never inherit main-site email_verify_enabled). Subsites may opt in via
+		// subsite_security_configs; password reset remains available on subsites when
+		// platform password_reset_enabled is on, either the platform or the subsite
+		// has email verification enabled, and subsite email delivery is not disabled.
+		platformEmailVerifyEnabled := emailVerifyEnabled
+		platformPasswordResetSetting := settings[SettingKeyPasswordResetEnabled] == "true"
+		pub.EmailVerifyEnabled = false
+		pub.PasswordResetEnabled = platformEmailVerifyEnabled && platformPasswordResetSetting
 
 		// Subsite captcha isolation: always zero platform captcha keys first so
 		// subsites default to captcha-off and never inherit main-site Turnstile keys.
@@ -542,11 +556,18 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 			if secErr != nil || sec == nil {
 				if secErr != nil {
 					slog.Warn("failed to load subsite public security settings", "subsite_id", tenant.ID, "error", secErr)
+					pub.PasswordResetEnabled = false
 				}
 				// Fail-closed on OAuth when subsite security config is missing or cannot be loaded
 				// (covers both secErr != nil and the sec == nil edge case).
 				clearSubsiteOAuth()
 			} else {
+				pub.EmailVerifyEnabled = sec.EmailVerifyEnabled && !sec.SMTPDisabled
+				if sec.SMTPDisabled {
+					pub.PasswordResetEnabled = false
+				} else {
+					pub.PasswordResetEnabled = platformPasswordResetSetting && (pub.EmailVerifyEnabled || platformEmailVerifyEnabled)
+				}
 				if !sec.AdminDisabledCaptcha {
 					switch sec.CaptchaProvider {
 					case SubsiteCaptchaProviderTurnstile:
@@ -841,6 +862,20 @@ func (s *SettingService) IsUserErrorViewAllowed(ctx context.Context) bool {
 	return vals[SettingKeyAllowUserViewErrorRequests] == "true"
 }
 
+// IsUsageUserRankingEnabled reads the main-site customer masked usage ranking switch
+// directly from the settings store. Fail-closed: on error returns false.
+func (s *SettingService) IsUsageUserRankingEnabled(ctx context.Context) bool {
+	if s == nil || s.settingRepo == nil {
+		return false
+	}
+	vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyUsageUserRankingEnabled})
+	if err != nil {
+		slog.Warn("failed to get usage_user_ranking_enabled setting, defaulting to false", "error", err)
+		return false
+	}
+	return vals[SettingKeyUsageUserRankingEnabled] == "true"
+}
+
 // PublicSettingsInjectionPayload is the JSON shape embedded into HTML as
 // `window.__APP_CONFIG__` so the frontend can hydrate feature flags & site
 // config before the first XHR finishes.
@@ -939,6 +974,7 @@ type PublicSettingsInjectionPayload struct {
 	AffiliateEnabled              bool `json:"affiliate_enabled"`
 	RiskControlEnabled            bool `json:"risk_control_enabled"`
 	AllowUserViewErrorRequests    bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled       bool `json:"usage_user_ranking_enabled"`
 	TeamsEnabled                  bool `json:"teams_enabled"`
 
 	// Site theme: allowlisted names only; the frontend maps them to built-in palettes.
@@ -1058,6 +1094,7 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AffiliateEnabled:                     settings.AffiliateEnabled,
 		RiskControlEnabled:                   settings.RiskControlEnabled,
 		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
+		UsageUserRankingEnabled:              settings.UsageUserRankingEnabled,
 		TeamsEnabled:                         settings.TeamsEnabled,
 
 		ThemePrimary:     settings.SiteTheme.Primary,

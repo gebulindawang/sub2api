@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -111,6 +112,35 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
+	if shouldInlineKimiMediaURLs(account, upstreamModel) {
+		if kimiMessagesBodyHasVideoBlock(body) {
+			if kimiAccountCanFallbackToRawChatCompletionsForVideo(account) {
+				fastPolicyBody := body
+				if c != nil && c.Request != nil && containsBetaToken(c.GetHeader("anthropic-beta"), claude.BetaFastMode) {
+					if patched, setErr := sjson.SetBytes(fastPolicyBody, "service_tier", OpenAIFastTierPriority); setErr == nil {
+						fastPolicyBody = patched
+					}
+				}
+				if _, policyErr := s.applyOpenAIFastPolicyToBody(ctx, account, upstreamModel, fastPolicyBody); policyErr != nil {
+					var blocked *OpenAIFastBlockedError
+					if errors.As(policyErr, &blocked) {
+						MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+						writeAnthropicError(c, http.StatusForbidden, "forbidden_error", blocked.Message)
+					}
+					return nil, policyErr
+				}
+				SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
+				return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
+			}
+			videoErr := newKimiUpstreamResponsesVideoUnsupportedError()
+			writeKimiMediaValidationError(c, kimiMediaEndpointMessages, videoErr)
+			return nil, videoErr
+		}
+		if preErr := prevalidateKimiMessagesMediaBeforeConversion(account, upstreamModel, body); preErr != nil {
+			writeKimiMediaValidationError(c, kimiMediaEndpointMessages, preErr)
+			return nil, preErr
+		}
+	}
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	apiKeyID := getAPIKeyIDFromContext(c)
 	anthropicDigestChain := ""
@@ -164,6 +194,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
 	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, &apicompat.AnthropicToResponsesOptions{
 		PreserveThinkingContent: account.Platform == PlatformDeepseek,
+		PreserveSafetyCheck:     account.Platform == PlatformDeepseek,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
@@ -344,6 +375,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return nil, policyErr
 	}
 	responsesBody = updatedBody
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, upstreamModel, responsesBody, kimiMediaEndpointResponses, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointMessages, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		responsesBody = inlinedBody
+	}
 	responsesReq.ServiceTier = normalizedOpenAIServiceTierValue(gjson.GetBytes(responsesBody, "service_tier").String())
 	grokCacheIdentity := ""
 	if account.Platform == PlatformGrok {
@@ -539,9 +576,24 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				return s.ForwardAsAnthropic(markGrokEncryptedContentStripRetried(ctx), c, account, strippedBody, promptCacheKey, defaultMappedModel)
 			}
 		}
-		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel); foErr != nil {
+		if foErr := s.failoverOpenAIUpstreamHTTPError(ctx, c, account, resp, respBody, upstreamMsg, upstreamModel, billingModel); foErr != nil {
 			return nil, foErr
 		}
+		var reqReasoningEffort *string
+		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+			re := responsesReq.Reasoning.Effort
+			reqReasoningEffort = &re
+		}
+		stashDeepSeekSafetyRequestMeta(c, deepSeekSafetyRequestMeta{
+			RequestBody:     responsesBody,
+			OriginalModel:   originalModel,
+			BillingModel:    billingModel,
+			UpstreamModel:   upstreamModel,
+			Stream:          clientStream,
+			StartTime:       startTime,
+			ReasoningEffort: reqReasoningEffort,
+			ServiceTier:     resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(c, responsesBody)),
+		})
 		// Non-failover error: return Anthropic-formatted error to client
 		return s.handleAnthropicErrorResponse(resp, c, account, billingModel)
 	}
@@ -1884,8 +1936,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 		if err := scanner.Err(); err != nil {
 			handleScanErr(err)
-			gone := clientDisconnected || watch.Gone() ||
-				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+			// Only treat client disconnect or explicit cancellation as client-gone;
+			// an upstream DeadlineExceeded while the client is still attached must
+			// stay eligible for pre-output failover.
+			gone := clientDisconnected || watch.Gone() || errors.Is(err, context.Canceled)
 			return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
 				"OpenAI messages stream disconnected before completion",
 				!gone && !clientOutputStarted,
@@ -1964,8 +2018,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 			if ev.err != nil {
 				handleScanErr(ev.err)
-				gone := clientDisconnected || watch.Gone() ||
-					errors.Is(ev.err, context.Canceled) || errors.Is(ev.err, context.DeadlineExceeded)
+				gone := clientDisconnected || watch.Gone() || errors.Is(ev.err, context.Canceled)
 				return s.openAICompatStreamEnd(c, account, requestID, upstreamModel,
 					"OpenAI messages stream disconnected before completion",
 					!gone && !clientOutputStarted,

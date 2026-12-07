@@ -98,6 +98,10 @@ func (s *GatewayService) ForwardAsResponses(
 	// reasoning.effort 映射成 thinking/output_config，未映射字段丢弃，只放行 Anthropic
 	// 白名单键。原因：Anthropic 官方对未知顶层字段返回 400，且 400 不换号、不重试。
 	transparent := account.IsAnthropicAPIKeyPassthroughEnabled()
+	if err := prevalidateKimiResponsesMediaBeforeConversion(account, mappedModel, adaptedBody); err != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, err)
+		return nil, err
+	}
 	anthropicReq, passthroughFields, err := apicompat.ResponsesToAnthropicRequestWithPassthrough(&responsesReq, adaptedBody, &apicompat.ResponsesToAnthropicOptions{
 		PassthroughReasoning:      transparent,
 		PassthroughUnmappedFields: transparent,
@@ -159,6 +163,12 @@ func (s *GatewayService) ForwardAsResponses(
 	// 出站模型名统一修正（enabled/disabled/between_tools 三种取值）。
 	// 开关默认关闭：关闭时不碰 thinking，原样透传。
 	anthropicBody = s.settingService.RewriteAnthropicThinkingForModel(ctx, anthropicBody, mappedModel)
+	if inlinedBody, inlined, inlineErr := inlineKimiMediaURLsForRequest(ctx, c, account, mappedModel, anthropicBody, kimiMediaEndpointMessages, s.cfg); inlineErr != nil {
+		writeKimiMediaValidationError(c, kimiMediaEndpointResponses, inlineErr)
+		return nil, inlineErr
+	} else if inlined {
+		anthropicBody = inlinedBody
+	}
 
 	// 8. Get access token
 	token, tokenType, err := s.GetAccessToken(ctx, account)
@@ -548,11 +558,17 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		if event.Type == "message_delta" {
 			if event.Usage != nil {
 				mergeAnthropicUsage(&usage, *event.Usage)
+				if finalResp != nil && event.Usage.OutputTokensDetails != nil {
+					finalResp.Usage.OutputTokensDetails = event.Usage.OutputTokensDetails
+				}
 			}
 			if event.Delta != nil {
 				usage.noteStopReason(event.Delta.StopReason)
 				if event.Delta.StopReason != "" && finalResp != nil {
 					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+				}
+				if event.Delta.StopDetails != nil && finalResp != nil {
+					finalResp.StopDetails = event.Delta.StopDetails
 				}
 			}
 		}
@@ -650,7 +666,11 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	}
 
 	// Update usage from accumulated delta
+	savedOutputDetails := finalResp.Usage.OutputTokensDetails
 	finalResp.Usage = claudeUsageToAnthropicUsage(usage)
+	if savedOutputDetails != nil {
+		finalResp.Usage.OutputTokensDetails = savedOutputDetails
+	}
 
 	// Convert to Responses format
 	responsesResp := apicompat.AnthropicToResponsesResponse(finalResp)
@@ -784,7 +804,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 
 	// processEvent handles a single parsed Anthropic SSE event.
 	processEvent := func(event *apicompat.AnthropicStreamEvent) bool {
-		if !clientDisconnected && clientWatch.isGone() {
+		if !clientDisconnected && clientWatch.isGoneFast() {
 			markClientGone("request context ended")
 		}
 		if firstChunk {

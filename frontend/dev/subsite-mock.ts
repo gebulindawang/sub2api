@@ -457,6 +457,18 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
     active_subsites_count: idx < 4 ? 1 : 0,
   }))
 
+  let autoSyncRule: {
+    enabled: boolean
+    visibility: 'show' | 'hide'
+    pricing_mode: 'percent' | 'fixed_delta' | 'floor'
+    pricing_value: number
+  } = {
+    enabled: false,
+    visibility: 'show',
+    pricing_mode: 'percent',
+    pricing_value: 0,
+  }
+
   const subsiteGroups: SubsiteGroupConfig[] = distributableGroups
     .filter((g) => g.subsite_distributable)
     .map((g, idx) => {
@@ -698,6 +710,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       extra: {
         upstream_billing_probe_enabled: true,
         upstream_billing_rate_sync_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 50,
+          cooldown_minutes: 60,
+          notify_email: true,
+          notify_bark: true,
+        },
         upstream_billing_probe: {
           status: 'ok',
           received_at: at(-300_000),
@@ -763,6 +782,20 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       extra: {
         upstream_billing_probe_enabled: true,
         upstream_billing_rate_sync_enabled: true,
+        upstream_balance_alert: {
+          enabled: true,
+          threshold: 20,
+          cooldown_minutes: 30,
+          notify_email: true,
+          notify_bark: true,
+          custom_emails: ['alerts@partner.example.test'],
+        },
+        upstream_balance_alert_state: {
+          alerting: true,
+          last_notified_at: at(-600_000),
+          last_balance: 8.5,
+          unit: 'USD',
+        },
         upstream_billing_probe: {
           status: 'ok',
           received_at: at(-1800_000),
@@ -2245,7 +2278,56 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         return { message: 'deleted' }
       }
       if (method === 'GET' && path === '/api/v1/subsite-admin/groups') {
-        return { items: clone(subsiteGroups), max_markup_ratio: s.max_markup_ratio }
+        return {
+          items: clone(subsiteGroups),
+          max_markup_ratio: s.max_markup_ratio,
+          auto_sync_rule: clone(autoSyncRule),
+        }
+      }
+      if (method === 'GET' && path === '/api/v1/subsite-admin/groups/auto-sync-rule') {
+        return clone(autoSyncRule)
+      }
+      if (method === 'PUT' && path === '/api/v1/subsite-admin/groups/auto-sync-rule') {
+        const visibility = body.visibility === 'hide' ? 'hide' : 'show'
+        const pricingMode =
+          body.pricing_mode === 'fixed_delta' || body.pricing_mode === 'floor'
+            ? body.pricing_mode
+            : 'percent'
+        const rawVal = Number(body.pricing_value ?? 0)
+        if (!Number.isFinite(rawVal) || rawVal < 0 || (pricingMode === 'fixed_delta' && rawVal > 999999)) {
+          throw new PreviewError(400, '自动同步规则参数无效')
+        }
+        autoSyncRule = {
+          enabled: Boolean(body.enabled),
+          visibility,
+          pricing_mode: pricingMode,
+          pricing_value: pricingMode === 'floor' ? 0 : rawVal,
+        }
+        let syncedCount = 0
+        if (autoSyncRule.enabled && Boolean(body.apply_existing)) {
+          const now = new Date().toISOString()
+          for (const g of subsiteGroups) {
+            if (g.configured) continue
+            const floor = g.floor_rate_multiplier
+            let rate = floor
+            if (autoSyncRule.pricing_mode === 'percent') {
+              rate = Math.round(Math.max(floor, floor * (1 + autoSyncRule.pricing_value / 100)) * 10000) / 10000
+            } else if (autoSyncRule.pricing_mode === 'fixed_delta') {
+              rate = Math.round(Math.max(floor, floor + autoSyncRule.pricing_value) * 10000) / 10000
+            }
+            g.enabled = autoSyncRule.visibility === 'show'
+            g.configured = true
+            g.rate_multiplier = Math.min(999999, Math.max(floor, rate))
+            g.updated_at = now
+            syncedCount++
+          }
+        }
+        recordAudit(s.id, 'group_auto_sync_rule.update', 'subsite', String(s.id), {
+          ...autoSyncRule,
+          apply_existing: Boolean(body.apply_existing),
+          synced_count: syncedCount,
+        })
+        return { rule: clone(autoSyncRule), synced_count: syncedCount }
       }
       if (method === 'PUT' && path === '/api/v1/subsite-admin/groups/batch') {
         const items = Array.isArray(body.items) ? (body.items as Array<Record<string, unknown>>) : []
@@ -3854,6 +3936,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           if (rateSyncEnabled !== undefined) {
             persistedExtra.upstream_billing_rate_sync_enabled = rateSyncEnabled
           }
+          if (rawExtra?.upstream_balance_alert && typeof rawExtra.upstream_balance_alert === 'object' && !Array.isArray(rawExtra.upstream_balance_alert)) {
+            persistedExtra.upstream_balance_alert = clone(rawExtra.upstream_balance_alert) as NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_balance_alert']
+          }
 
           const createdAt = new Date().toISOString()
           const item: SubsiteSelfOperatedAccount = {
@@ -3932,6 +4017,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           created_at: nowIso,
           updated_at: nowIso,
         }
+        if (copyItem.extra) {
+          delete copyItem.extra.upstream_balance_alert_state
+        }
         selfOperatedAccounts.unshift(copyItem)
         syncSelfOperatedGroupCounts()
         if (cacheKey) {
@@ -4002,6 +4090,27 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             }
             if (requestedRateSyncEnabled !== undefined) {
               mergedExtra.upstream_billing_rate_sync_enabled = requestedRateSyncEnabled
+            }
+            if (nextExtraInput && 'upstream_balance_alert' in nextExtraInput) {
+              const incomingAlert = nextExtraInput.upstream_balance_alert
+              if (incomingAlert === null) {
+                mergedExtra.upstream_balance_alert = {
+                  enabled: false,
+                  cooldown_minutes: 60,
+                  notify_email: true,
+                  notify_bark: true,
+                }
+                delete mergedExtra.upstream_balance_alert_state
+              } else if (incomingAlert && typeof incomingAlert === 'object' && !Array.isArray(incomingAlert)) {
+                const clonedAlert = clone(incomingAlert) as NonNullable<SubsiteSelfOperatedAccount['extra']>['upstream_balance_alert']
+                mergedExtra.upstream_balance_alert = clonedAlert
+                if (!clonedAlert?.enabled) {
+                  delete mergedExtra.upstream_balance_alert_state
+                }
+              }
+            }
+            if (requestedProbeEnabled === false || nextType !== 'apikey') {
+              delete mergedExtra.upstream_balance_alert_state
             }
             acc.extra = mergedExtra
           }
@@ -4104,6 +4213,9 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           items: paged.items.map((acc) => ({
             account_id: acc.id,
             snapshot: acc.extra?.upstream_billing_probe ? clone(acc.extra.upstream_billing_probe) : null,
+            ...(acc.extra?.upstream_balance_alert_state
+              ? { balance_alert_state: clone(acc.extra.upstream_balance_alert_state) }
+              : {}),
           })),
           total: paged.total,
           page: paged.page,

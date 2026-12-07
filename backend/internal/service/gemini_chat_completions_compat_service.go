@@ -47,12 +47,7 @@ func (s *GeminiMessagesCompatService) ForwardAsChatCompletions(
 		mappedModel = account.GetMappedModel(originalModel)
 	}
 
-	responsesReq, err := apicompat.ChatCompletionsToResponses(&ccReq)
-	if err != nil {
-		return nil, s.writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
-	}
-
-	anthropicReq, err := apicompat.ResponsesToAnthropicRequestWithOptions(responsesReq, &apicompat.ResponsesToAnthropicOptions{
+	anthropicReq, err := apicompat.ChatCompletionsToAnthropicRequestWithOptions(&ccReq, &apicompat.ChatCompletionsToResponsesOptions{
 		TargetModel: mappedModel,
 	})
 	if err != nil {
@@ -144,7 +139,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 				if clientErr == nil && c != nil && c.Request != nil {
 					clientErr = c.Request.Context().Err()
 				}
-				if attemptTrace.dispatched() {
+				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
 					return geminiClientGoneForwardResult(
 						"gemini_usage.client_gone_estimated", account, originalChatBody, originalModel, mappedModel, clientStream, startTime,
 					), clientErr

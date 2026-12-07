@@ -133,8 +133,42 @@ export function getApiDocs(
   const selfServiceObjPrefix = isSubsite ? 'account' : 'sub2api'
   const selfServiceAccountObj = isSubsite ? 'account.summary' : 'sub2api.account'
   const textRequest = { model: 'YOUR_MODEL_ID', messages: [{ role: 'user', content: 'Hello!' }] }
+  const multimodalChatRequest = {
+    model: 'kimi-k3.1-pro',
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Describe this image and summarize the video clip.' },
+        { type: 'image_url', image_url: { url: 'https://example.test/photo.png' } },
+        { type: 'video_url', video_url: { url: 'https://example.test/sample.mp4' } },
+      ],
+    }],
+  }
   const responseRequest = { model: 'YOUR_MODEL_ID', input: 'Hello!' }
+  const multimodalResponseRequest = {
+    model: 'kimi-k3.1-pro',
+    input: [{
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'What is shown in this image?' },
+        { type: 'input_image', image_url: 'https://example.test/photo.png' },
+      ],
+    }],
+  }
   const messageRequest = { ...textRequest, max_tokens: 1024 }
+  const multimodalMessageRequest = {
+    model: 'kimi-k3.1-pro',
+    max_tokens: 1024,
+    messages: [{
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Summarize this image and video.' },
+        { type: 'image', source: { type: 'url', url: 'https://example.test/photo.png' } },
+        { type: 'video', source: { type: 'url', url: 'https://example.test/sample.mp4' } },
+      ],
+    }],
+  }
   const imageGenerateRequest = { model: 'YOUR_IMAGE_MODEL', prompt: 'A red panda astronaut floating above a city at sunset', size: '1024x1024', n: 1 }
   const imageGifRequest = { model: 'gpt-image-2.6-sunburst', prompt: 'A small red fox running through a meadow, flat colors, seamless loop', size: '864x864', quality: 'high', output_format: 'gif', frame_count: 8, frame_duration_ms: 200 }
   const grokImageEditRequest = { model: 'grok-imagine-edit', prompt: 'Make it snow', image: { url: 'https://example.test/source.png' }, size: '1024x1024' }
@@ -165,7 +199,9 @@ export function getApiDocs(
         { id: 'before-you-start', title: l('开始之前', 'Before you start'), paragraphs: [l('确认密钥已启用、余额或订阅可用，并绑定了支持目标模型的分组。先请求 GET /v1/models 核对精确模型 ID。', 'Confirm that your key is enabled, has available balance or subscription access, and is assigned to a group supporting your model. Check the exact model ID with GET /v1/models first.')], examples: { shell: `export API_KEY="YOUR_API_KEY"\ncurl ${origin}/v1/models -H "Authorization: Bearer $API_KEY"` } },
         { id: 'first-request', title: l('发送第一条消息', 'Send a message'), examples: requestExamples(origin, '/v1/chat/completions', textRequest) },
         { id: 'read-response', title: l('读取响应', 'Read the response'), paragraphs: [l('Chat Completions 的文本通常位于 choices[0].message.content。读取 usage 获取上游报告的用量；本站最终扣费以使用记录中的账单为准。', 'Chat Completions text normally appears in choices[0].message.content. usage contains provider-reported consumption; your finalized charge is shown in this site’s usage records.')], examples: { json: JSON.stringify({ id: 'chatcmpl_example', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'Hello!' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }, null, 2) } },
-        { id: 'media-generation', title: l('图像、视频与原生协议', 'Image, video & native protocols'), paragraphs: [l('图像生成、Nano Banana 与视频生成使用与聊天不同的入口，并且是否可用取决于密钥绑定的分组平台。按任务继续阅读：Gemini 原生接口（/v1beta）、图像生成（OpenAI/Grok）、Nano Banana（Gemini 图像模型）与视频生成（Grok/MiniMax 异步任务）。', 'Image generation, Nano Banana, and video generation use endpoints separate from chat, and availability depends on the platform of the group bound to your key. Continue by task: Gemini Native API (/v1beta), image generation (OpenAI/Grok), Nano Banana (Gemini image models), and video generation (asynchronous Grok/MiniMax jobs).')], links: [
+        { id: 'media-generation', title: l('图像、视频与原生协议', 'Image, video & native protocols'), paragraphs: [l('图像生成、Nano Banana 与视频生成使用与聊天不同的入口，并且是否可用取决于密钥绑定的分组平台。若需让多模态对话模型（如 Kimi）理解图像或视频输入，请直接通过 Chat Completions、Responses（图像）或 Anthropic Messages 发送内容数组。按任务继续阅读：Gemini 原生接口（/v1beta）、图像生成（OpenAI/Grok）、Nano Banana（Gemini 图像模型）与视频生成（Grok/MiniMax 异步任务）。', 'Image generation, Nano Banana, and video generation use endpoints separate from chat, and availability depends on the platform of the group bound to your key. For multimodal image/video understanding (such as Kimi), pass media content blocks directly to Chat Completions, Responses (images), or Anthropic Messages. Continue by task: Gemini Native API (/v1beta), image generation (OpenAI/Grok), Nano Banana (Gemini image models), and video generation (asynchronous Grok/MiniMax jobs).')], links: [
+          { label: l('多模态图像与视频理解（Chat Completions）', 'Multimodal image & video understanding (Chat Completions)'), page: 'chat-completions' },
+          { label: l('多模态图像与视频理解（Anthropic Messages）', 'Multimodal image & video understanding (Anthropic Messages)'), page: 'messages' },
           { label: l('Gemini 原生接口（/v1beta）', 'Gemini Native API (/v1beta)'), page: 'gemini' },
           { label: l('图像生成', 'Image generation'), page: 'image-generation' },
           { label: l('Nano Banana 图像模型', 'Nano Banana image models'), page: 'nano-banana' },
@@ -212,6 +248,7 @@ export function getApiDocs(
           { label: l('语音识别 ASR', 'Speech recognition ASR'), page: 'deepseek-asr' },
           { label: l('语音合成 TTS', 'Speech synthesis TTS'), page: 'deepseek-tts' },
           { label: l('文档识别 OCR', 'Document recognition OCR'), page: 'deepseek-ocr' },
+          { label: l('内容安全审核 Safety', 'Content safety moderation'), page: 'deepseek-safety' },
         ] },
       ],
     },
@@ -708,19 +745,65 @@ print(response.json())`,
     },
     {
       id: 'chat-completions', category: 'reference', title: 'Chat Completions', description: 'POST /v1/chat/completions', sections: [
-        { id: 'chat-request', title: l('请求参数', 'Request parameters'), fields: [commonModel, { name: 'messages', type: 'array', required: true, description: l('按顺序提供 role 与 content；多轮请求携带应用需要保留的历史。', 'Provide ordered role/content messages, including the history your application needs.') }, streamField, { name: 'tools', type: 'array', description: l('模型支持的函数工具定义；实际支持范围由模型与上游决定。', 'Function tool definitions supported by the model and upstream.') }], examples: requestExamples(origin, '/v1/chat/completions', textRequest) },
+        { id: 'chat-request', title: l('请求参数', 'Request parameters'), fields: [commonModel, { name: 'messages', type: 'array', required: true, description: l('按顺序提供 role 与 content；content 可为纯文本或多模态内容数组（text / image_url / video_url）。多轮请求携带应用需要保留的历史。', 'Provide ordered role/content messages; content may be a plain string or a multimodal array (text / image_url / video_url). Include the history your application needs.') }, streamField, { name: 'tools', type: 'array', description: l('模型支持的函数工具定义；实际支持范围由模型与上游决定。', 'Function tool definitions supported by the model and upstream.') }], examples: requestExamples(origin, '/v1/chat/completions', textRequest) },
+        {
+          id: 'chat-multimodal',
+          title: l('多模态图像与视频输入（含 Kimi URL 自动内联）', 'Multimodal image & video inputs (Kimi URL auto-inlining)'),
+          paragraphs: [
+            l('在 messages[].content 数组中使用 type: "image_url" 与 type: "video_url" 传入视觉或视频输入（支持对象 { "url": "..." } 或纯字符串形式）。已编码的 data:<mime>;base64,... 与 Kimi 文件引用 ms://... 会原样透传。', 'Pass visual or video inputs in messages[].content using type: "image_url" and type: "video_url" (both { "url": "..." } objects and plain strings are accepted). Pre-encoded data:<mime>;base64,... URIs and Kimi ms://... references pass through unchanged.'),
+            l('Kimi 官方上游不直接抓取公网 HTTP(S) 媒体链接。当请求命中 Kimi 账号或 Kimi 模型时，网关会自动抓取并校验公网 HTTP/HTTPS 图片与视频链接，转换为 Base64 Data URI 后转发，无需客户端手工转码（签名 URL 路径与查询参数原样保留，不透传客户端认证头）。', 'Official Kimi upstreams do not fetch remote HTTP(S) media URLs directly. When a request routes to a Kimi account or Kimi model, the gateway automatically downloads, validates, and inlines public HTTP/HTTPS image and video URLs as Base64 data URIs (preserving signed URL paths/queries verbatim without forwarding client credentials).'),
+          ],
+          note: l('安全与限额（仅 Kimi 远程 URL 自动内联生效）：仅允许公网 http:// / https://（拦截内网/回环/元数据地址、userinfo 与非 HTTP 协议，禁止 HTTPS→HTTP 降级）；单张图片 ≤ 15 MiB（仅 PNG/JPEG/WebP/GIF，经解码校验，拒绝 SVG/HTML）；单个视频 ≤ 30 MiB（仅 MP4/MOV/WebM/MKV/AVI/OGG/FLV）；单次请求最多 8 个不重复远程媒体 URL（最多 8 张图片、最多 2 个视频），原始媒体总大小 ≤ 40 MiB。超限或格式不合法直接返回 HTTP 400。', 'Limits & security (Kimi remote URL auto-inlining): public http:// and https:// URLs only (blocks private/loopback/metadata hosts, embedded userinfo, non-HTTP schemes, and HTTPS→HTTP downgrades); max 15 MiB per image (PNG/JPEG/WebP/GIF only, decoded and verified, SVG/HTML rejected); max 30 MiB per video (MP4/MOV/WebM/MKV/AVI/OGG/FLV only); max 8 unique remote media URLs per request (up to 8 images and up to 2 videos) and 40 MiB combined raw media bytes. Violations return HTTP 400.'),
+          fields: [
+            { name: 'image_url', type: 'object | string', description: l('{ "url": "https://... 或 data:image/png;base64,... 或 ms://..." }，可选 detail。Kimi 远程图片限 15 MiB，支持 PNG/JPEG/WebP/GIF。', '{ "url": "https://..., data:image/png;base64,..., or ms://..." }, with optional detail. Kimi remote images are capped at 15 MiB (PNG/JPEG/WebP/GIF).') },
+            { name: 'video_url', type: 'object | string', description: l('{ "url": "https://... 或 data:video/mp4;base64,... 或 ms://..." }。Kimi 远程视频限 30 MiB、单次最多 2 个，支持 MP4/MOV/WebM/MKV/AVI/OGG/FLV。', '{ "url": "https://..., data:video/mp4;base64,..., or ms://..." }. Kimi remote videos are capped at 30 MiB and max 2 per request (MP4/MOV/WebM/MKV/AVI/OGG/FLV).') },
+          ],
+          examples: requestExamples(origin, '/v1/chat/completions', multimodalChatRequest),
+          links: [
+            { label: l('Anthropic Messages 图像与视频块', 'Anthropic Messages image & video blocks'), page: 'messages' },
+            { label: l('Responses 图像输入说明', 'Responses image input notes'), page: 'responses' },
+          ],
+        },
         { id: 'chat-result', title: l('返回结构', 'Response structure'), paragraphs: [l('非流式读取 choices[].message；函数调用读取 tool_calls。流式读取 choices[].delta，并处理错误帧与结束标记。支持的可选字段以对应模型和上游协议为准。', 'Read choices[].message for non-streaming results and tool_calls for functions. For streams, consume choices[].delta, error frames, and completion markers. Optional fields depend on the model and provider protocol.')] },
       ],
     },
     {
       id: 'responses', category: 'reference', title: 'Responses', description: 'POST /v1/responses', sections: [
-        { id: 'responses-request', title: l('请求参数', 'Request parameters'), endpoint: { method: 'POST', path: '/v1/responses', auth: 'apiKey' }, fields: [commonModel, { name: 'input', type: 'string | array', required: true, description: l('文本输入或 Responses 输入项目。', 'Text input or Responses input items.') }, streamField, { name: 'previous_response_id', type: 'string', description: l('仅在对应上游支持并保留同一上下文时使用；切换上游账号可能无法继续旧响应。', 'Use only when the provider supports continuing that context. Switching provider accounts can make an older response unavailable.') }], examples: requestExamples(origin, '/v1/responses', responseRequest) },
+        { id: 'responses-request', title: l('请求参数', 'Request parameters'), endpoint: { method: 'POST', path: '/v1/responses', auth: 'apiKey' }, fields: [commonModel, { name: 'input', type: 'string | array', required: true, description: l('文本输入或 Responses 输入项目（含 message / input_text / input_image / function_call_output 等）。', 'Text input or Responses input items (including message, input_text, input_image, function_call_output, etc.).') }, streamField, { name: 'previous_response_id', type: 'string', description: l('仅在对应上游支持并保留同一上下文时使用；切换上游账号可能无法继续旧响应。', 'Use only when the provider supports continuing that context. Switching provider accounts can make an older response unavailable.') }], examples: requestExamples(origin, '/v1/responses', responseRequest) },
+        {
+          id: 'responses-multimodal',
+          title: l('多模态图像输入与 Kimi 视频说明', 'Multimodal image input & Kimi video note'),
+          paragraphs: [
+            l('在 input[] 消息内容或 function_call_output.output[] 中使用 type: "input_image" 传入图像（支持 Base64 Data URI 或公网 HTTP/HTTPS URL）。请求命中 Kimi 时，网关会自动将公网 HTTP(S) 图片链接抓取校验并内联为 Base64 Data URI，同时自动将对象写法 image_url: { "url": "..." } 归一为 Kimi 要求的字符串写法（单张 ≤ 15 MiB，PNG/JPEG/WebP/GIF，最多 8 张，总计 ≤ 40 MiB）。', 'Use type: "input_image" inside input[] message content or function_call_output.output[] with a Base64 data URI or public HTTP/HTTPS URL. For Kimi targets, the gateway automatically fetches, validates, and inlines public HTTP(S) image URLs as Base64 data URIs and normalizes object-shaped image_url: { "url": "..." } into the plain string form required by Kimi (max 15 MiB per image, PNG/JPEG/WebP/GIF, max 8 images, 40 MiB total).'),
+          ],
+          note: l('Kimi 的 /v1/responses 端点不支持视频输入（传入 video_url / input_video 会返回 HTTP 400）。如需对 Kimi 使用视频理解，请改用 POST /v1/chat/completions（video_url）或 POST /v1/messages（video 内容块）。', 'Kimi /v1/responses does not support video inputs (sending video_url or input_video returns HTTP 400). For Kimi video understanding, use POST /v1/chat/completions (video_url) or POST /v1/messages (video content block) instead.'),
+          noteTone: 'warning',
+          examples: requestExamples(origin, '/v1/responses', multimodalResponseRequest),
+          links: [
+            { label: l('使用 Chat Completions 传入 video_url', 'Send video_url via Chat Completions'), page: 'chat-completions' },
+            { label: l('使用 Anthropic Messages 传入 video 内容块', 'Send video blocks via Anthropic Messages'), page: 'messages' },
+          ],
+        },
         { id: 'responses-result', title: l('返回结构与扩展端点', 'Response structure & related endpoints'), paragraphs: [l('非流式结果读取 output 项目及其中的 content。流式关注 response.output_text.delta、工具事件及 response.completed / response.failed 终态。', 'Read output items and their content in non-streaming responses. In streams, handle response.output_text.delta, tool events, and response.completed / response.failed terminal states.'), l('网关同时支持 GET /v1/responses（WebSocket 升级）与 POST /v1/responses/input_tokens（输入 Token 计数）；客户端若所处代理不支持 WebSocket，请关闭 WebSocket 改走 HTTP/SSE。', 'The gateway also supports GET /v1/responses (WebSocket upgrade) and POST /v1/responses/input_tokens (input token counting). If your proxy blocks WebSockets, disable WebSocket mode to fall back to HTTP/SSE.')] },
       ],
     },
     {
       id: 'messages', category: 'reference', title: 'Anthropic Messages', description: 'POST /v1/messages', sections: [
-        { id: 'messages-request', title: l('请求参数', 'Request parameters'), endpoint: { method: 'POST', path: '/v1/messages', auth: 'apiKey' }, fields: [commonModel, { name: 'max_tokens', type: 'integer', required: true, description: l('输出 Token 上限，范围由模型和上游决定。', 'Output token limit, subject to model and provider limits.') }, { name: 'messages', type: 'array', required: true, description: l('按 Anthropic 格式提供 user / assistant 消息及内容块。', 'Anthropic-format user / assistant messages and content blocks.') }, { name: 'system', type: 'string | array', description: l('顶层系统提示；缓存控制可附在受支持的内容块中。', 'Top-level system prompt; supported content blocks may carry cache controls.') }, streamField], examples: requestExamples(origin, '/v1/messages', messageRequest, true) },
+        { id: 'messages-request', title: l('请求参数', 'Request parameters'), endpoint: { method: 'POST', path: '/v1/messages', auth: 'apiKey' }, fields: [commonModel, { name: 'max_tokens', type: 'integer', required: true, description: l('输出 Token 上限，范围由模型和上游决定。', 'Output token limit, subject to model and provider limits.') }, { name: 'messages', type: 'array', required: true, description: l('按 Anthropic 格式提供 user / assistant 消息及内容块（支持 text / image / video / tool_result 等）。', 'Anthropic-format user / assistant messages and content blocks (text, image, video, tool_result, etc.).') }, { name: 'system', type: 'string | array', description: l('顶层系统提示；缓存控制可附在受支持的内容块中。', 'Top-level system prompt; supported content blocks may carry cache controls.') }, streamField], examples: requestExamples(origin, '/v1/messages', messageRequest, true) },
+        {
+          id: 'messages-multimodal',
+          title: l('图像与视频内容块（Kimi URL 自动转 Base64）', 'Image & video content blocks (Kimi URL-to-Base64 inlining)'),
+          paragraphs: [
+            l('可在 messages[].content[] 或 tool_result.content[] 中传入 type: "image" 与 type: "video" 内容块，source 支持原生 { "type": "base64", "media_type": "...", "data": "..." } 或公网链接 { "type": "url", "url": "https://..." }。', 'Include type: "image" and type: "video" blocks inside messages[].content[] or tool_result.content[], using either native { "type": "base64", "media_type": "...", "data": "..." } or public URL { "type": "url", "url": "https://..." } sources.'),
+            l('当请求路由到 Kimi 账号或 Kimi 模型时，网关会自动抓取并校验公网 HTTP/HTTPS 链接，将 source.type: "url" 转换为上游要求的 source.type: "base64"（含真实嗅探的 media_type 与 data）；原生 base64 块保持原样透传。', 'When routed to a Kimi account or Kimi model, the gateway automatically downloads and validates public HTTP/HTTPS URLs and converts source.type: "url" into source.type: "base64" with the verified media_type and data; native base64 blocks pass through untouched.'),
+          ],
+          note: l('Kimi 远程 URL 限额与安全策略与 Chat Completions 一致：仅限公网 HTTP/HTTPS；图片 ≤ 15 MiB（PNG/JPEG/WebP/GIF），视频 ≤ 30 MiB（MP4/MOV/WebM/MKV/AVI/OGG/FLV），单次最多 8 个不重复 URL（最多 8 图、2 视频），原始总大小 ≤ 40 MiB；校验失败返回 Anthropic 格式 HTTP 400 invalid_request_error。', 'Kimi remote URL limits and security checks match Chat Completions: public HTTP/HTTPS only; max 15 MiB per image (PNG/JPEG/WebP/GIF), max 30 MiB per video (MP4/MOV/WebM/MKV/AVI/OGG/FLV), max 8 unique URLs per request (up to 8 images, 2 videos), and 40 MiB combined raw bytes. Validation errors return an Anthropic-formatted HTTP 400 invalid_request_error.'),
+          fields: [
+            { name: 'image', type: 'content block', description: l('{ "type": "image", "source": { "type": "url", "url": "https://..." } } 或 { "type": "base64", "media_type": "image/png", "data": "..." }。', '{ "type": "image", "source": { "type": "url", "url": "https://..." } } or { "type": "base64", "media_type": "image/png", "data": "..." }.') },
+            { name: 'video', type: 'content block', description: l('{ "type": "video", "source": { "type": "url", "url": "https://..." } } 或 { "type": "base64", "media_type": "video/mp4", "data": "..." }（Kimi 多模态视频理解支持）。', '{ "type": "video", "source": { "type": "url", "url": "https://..." } } or { "type": "base64", "media_type": "video/mp4", "data": "..." } (supported for Kimi multimodal video understanding).') },
+          ],
+          examples: requestExamples(origin, '/v1/messages', multimodalMessageRequest, true),
+        },
         { id: 'messages-result', title: l('返回结构与 Token 计数', 'Response structure & token counting'), paragraphs: [l('非流式结果读取 content 数组。流式依序处理 message_start、content_block_*、message_delta 和 message_stop，并始终处理 error 事件。usage 的输入与缓存分类应按原始字段读取。', 'Read the content array for non-streaming responses. Stream consumers handle message_start, content_block_*, message_delta, message_stop, and error events. Preserve input and cache usage categories as returned.'), l('支持 POST /v1/messages/count_tokens 预估输入 Token；网关亦会自动折叠客户端误拼的 /v1/v1/messages 重复前缀。', 'POST /v1/messages/count_tokens estimates input tokens; the gateway also auto-folds accidental /v1/v1/messages prefixes.')] },
       ],
     },
@@ -845,6 +928,132 @@ print(response.json())`,
           { name: '500 / 503', type: 'HTTP (upload)', description: l('上游内部错误 / 暂不可用，退避后重试。', 'Provider internal error / temporary unavailability. Back off before retrying.') },
         ] },
         { id: 'ocr-billing', title: l('计费与限制', 'Billing and limits'), paragraphs: [l('只按识别成功的 page_count 页数计费，识别失败或超时不计费。每千页基准价以本站及分组配置为准，实际扣费默认叠加分组或用户生效倍率（开启工具独立倍率时按独立倍率计算，不含高峰倍率）。', 'Only successfully recognized pages reported by page_count are billed; recognition failures and timeouts are not charged. The base price per 1,000 pages follows this site’s and group’s configuration, multiplied by the effective group or user multiplier by default (or the independent tool multiplier when enabled, excluding peak rate).'), l('客户端断开不会取消识别：文件接收完成后识别继续执行，完成的照常计费。上传后不要把关闭页面当作取消，也不要盲目重试同一文件以免重复识别。', 'A client disconnect does not cancel recognition: once the file has been received, recognition continues and completed work remains billable. Closing the page is not cancellation; do not blindly retry the same file and create duplicate recognition work.')], links: [{ label: l('DeepSeek 官方 OCR 文档', 'Official DeepSeek OCR guide'), href: 'https://api-docs.deepseek.com/zh-cn/guides/ocr' }] },
+      ],
+    },
+    {
+      id: 'deepseek-safety',
+      category: 'reference',
+      title: l('内容安全审核 Safety', 'Content safety moderation'),
+      description: 'safety_check · /v1/messages · /anthropic/v1/messages · /v1/responses · /v1/chat/completions',
+      sections: [
+        {
+          id: 'safety-overview',
+          title: l('适用接口与分组要求', 'Endpoints and group requirements'),
+          note: l('仅在对接官方兼容 DeepSeek 上游的 DeepSeek 分组生效（例如官方兼容通道）。部分第三方中转上游可能忽略 safety_check 且不返回 safety_tokens。本功能不是独立的 /v1/moderations 端点，而是三个对话接口共用的顶层参数 safety_check。', 'Supported on DeepSeek groups backed by official-compatible DeepSeek upstreams. Third-party relays may ignore safety_check and omit safety_tokens. This is not a standalone /v1/moderations endpoint; it is a shared top-level safety_check parameter on the three dialogue endpoints.'),
+          paragraphs: [
+            l('DeepSeek 安全审核通过顶层参数 safety_check 开启，同时适用于 Messages（POST /v1/messages 与 Anthropic SDK 兼容别名 POST /anthropic/v1/messages、POST /anthropic/messages）、Responses（POST /v1/responses）以及 Chat Completions（POST /v1/chat/completions）。', 'DeepSeek content moderation is enabled through the top-level safety_check parameter across Messages (POST /v1/messages plus the Anthropic SDK aliases POST /anthropic/v1/messages and POST /anthropic/messages), Responses (POST /v1/responses), and Chat Completions (POST /v1/chat/completions).'),
+            l('审核范围覆盖用户输入、tool_result、图片输入、网页抓取结果与模型输出。跨协议转发时，网关仅在目标账号为 DeepSeek 平台（或显式透传账号）时转发 safety_check，不会向严格校验未知字段的其他厂商官方账号透传该参数。', 'Moderation covers user input, tool_result payloads, image inputs, fetched web pages, and model output. During cross-protocol translation, the gateway forwards safety_check only to DeepSeek targets (or explicit passthrough accounts) and never leaks it to strict non-DeepSeek official upstreams.'),
+          ],
+          examples: requestExamples(origin, '/anthropic/v1/messages', {
+            model: 'YOUR_MODEL_ID',
+            max_tokens: 1024,
+            safety_check: { level: 'high' },
+            messages: [{ role: 'user', content: l('请总结这份文档的安全要点。', 'Summarize the safety highlights of this document.') }],
+          }, true),
+        },
+        {
+          id: 'safety-parameters',
+          title: l('请求参数与高档忽略字段', 'Parameters and ignored fields in high mode'),
+          fields: [
+            {
+              name: 'safety_check.level',
+              type: '"high" | "low"',
+              description: l('安全审核档位。省略时等价于 "low"；设为 "high" 开启严格终审与全链路审核。传入非法值时上游直接返回 HTTP 400（不计费）。', 'Moderation level. Omitting safety_check defaults to "low"; "high" enables strict end-to-end and final-output moderation. Invalid values return HTTP 400 with zero charge.'),
+            },
+            {
+              name: 'Messages (level="high")',
+              type: l('忽略参数', 'Ignored parameters'),
+              description: l('level="high" 时会忽略 temperature、top_p、top_k、stop_sequences、thinking.budget_tokens、preserve_thinking、tool_choice.disable_parallel_tool_use 及除 user_id 外的 metadata 字段。', 'In high mode, temperature, top_p, top_k, stop_sequences, thinking.budget_tokens, preserve_thinking, tool_choice.disable_parallel_tool_use, and metadata fields other than user_id are ignored.'),
+            },
+            {
+              name: 'Responses (level="high")',
+              type: l('忽略参数', 'Ignored parameters'),
+              description: l('level="high" 时会忽略 temperature、top_p、reasoning.summary、text.verbosity、include、max_tool_calls、truncation、metadata、parallel_tool_calls、store。', 'In high mode, temperature, top_p, reasoning.summary, text.verbosity, include, max_tool_calls, truncation, metadata, parallel_tool_calls, and store are ignored.'),
+            },
+            {
+              name: 'Chat Completions (level="high")',
+              type: l('忽略参数', 'Ignored parameters'),
+              description: l('level="high" 时会忽略 temperature、top_p、frequency_penalty、presence_penalty、stop、seed、n、preserve_thinking、parallel_tool_calls。', 'In high mode, temperature, top_p, frequency_penalty, presence_penalty, stop, seed, n, preserve_thinking, and parallel_tool_calls are ignored.'),
+            },
+          ],
+          examples: requestExamples(origin, '/v1/responses', {
+            model: 'YOUR_MODEL_ID',
+            safety_check: { level: 'high' },
+            input: l('你好，请介绍内容安全审核的响应字段。', 'Hello, explain the content moderation response fields.'),
+          }),
+        },
+        {
+          id: 'safety-refusal-formats',
+          title: l('三协议拒答终态格式', 'Refusal terminal formats across all three protocols'),
+          paragraphs: [
+            l('模型输出或图片输入触发拒答时，HTTP 状态码仍为 200，各协议通过标准拒答终态告知客户端，网关在跨协议转换时也会双向保真映射这些字段，绝不会把被终审清空的文本重新回灌到响应中。', 'When output or image moderation triggers a refusal, HTTP status remains 200 and each protocol reports a structured refusal terminal state. The gateway preserves these fields across cross-protocol bridges and never re-injects cleared streaming text back into the final output.'),
+          ],
+          fields: [
+            {
+              name: 'Messages',
+              type: 'stop_reason: "refusal"',
+              description: l('返回 stop_reason: "refusal" 与 stop_details: {"type":"refusal","category":null,"explanation":null|"<说明>"}。非流式清空思考与正文、保留已执行服务端工具块和 1 个空 text 块；流式若此前未发过 text 块，会在 message_delta 前补发 1 个空 text 块。', 'Returns stop_reason: "refusal" and stop_details: {"type":"refusal","category":null,"explanation":null|"<reason>"}. Non-streaming clears thinking/text while keeping executed server tool blocks plus an empty text block; streaming emits an empty text block before message_delta if none was sent.'),
+            },
+            {
+              name: 'Responses',
+              type: 'response.incomplete · content_filter',
+              description: l('返回 status: "incomplete" 与 incomplete_details: {"reason":"content_filter"}，流式以事件 response.incomplete 结束；output 默认清空为 []（仅保留已执行工具调用），图片被拦截时在 output 中返回带 type: "refusal" 的 message 项。', 'Returns status: "incomplete" with incomplete_details: {"reason":"content_filter"} and ends SSE streams with event: response.incomplete. output is cleared to [] (preserving executed tool calls), or contains a message item with a type: "refusal" part for blocked images.'),
+            },
+            {
+              name: 'Chat Completions',
+              type: 'finish_reason: "content_filter"',
+              description: l('返回 finish_reason: "content_filter"；原生上游通常返回空字符串 message.content = ""，跨协议桥接 Responses 空 output 拒答时 message.content 可能省略，客户端应以 finish_reason: "content_filter" 为准判定拒答而非要求空串严格相等。图片审核拦截原因放在 message.refusal（流式末帧为 delta.refusal）。', 'Returns finish_reason: "content_filter". Native upstreams typically return message.content: "", whereas bridged Responses refusals with output: [] may omit message.content; clients should detect refusals via finish_reason: "content_filter" rather than requiring an exact empty string. Blocked-image explanations appear in message.refusal (or delta.refusal on streaming chunks).'),
+            },
+          ],
+          examples: {
+            json: JSON.stringify({
+              messages_refusal: {
+                content: [{ type: 'text', text: '' }],
+                stop_reason: 'refusal',
+                stop_details: { type: 'refusal', category: null, explanation: null },
+                usage: { input_tokens: 120, output_tokens: 45, output_tokens_details: { thinking_tokens: 0, safety_tokens: 15 } },
+              },
+              responses_refusal: {
+                status: 'incomplete',
+                incomplete_details: { reason: 'content_filter' },
+                output: [],
+                usage: { input_tokens: 120, output_tokens: 45, output_tokens_details: { reasoning_tokens: 0, safety_tokens: 15 } },
+              },
+              chat_completions_refusal: {
+                choices: [{ index: 0, message: { role: 'assistant', content: '', refusal: '' }, finish_reason: 'content_filter' }],
+                usage: { prompt_tokens: 120, completion_tokens: 45, completion_tokens_details: { reasoning_tokens: 0, safety_tokens: 15 } },
+              },
+            }, null, 2),
+          },
+        },
+        {
+          id: 'safety-keepalive',
+          title: l('终审保活等待', 'Keep-alive waiting during final review'),
+          note: l('高档安全审核在模型生成结束后会保持连接打开，等待最终审核完成：SSE 期间持续发送 ": keep-alive" 注释帧，非流式期间发送前导空行。客户端请保留足够长的读取超时，并始终等待协议终态事件（不要把首段文本流完当作结束）。', 'In high moderation mode, the connection stays open after generation finishes while final safety review runs: SSE sends ": keep-alive" comment frames and non-streaming sends blank lines. Keep client read timeouts generous and wait for the terminal protocol event before treating the turn as complete.'),
+          paragraphs: [
+            l('即使终审前已流式输出过部分文本，终审不通过时最终事件仍会切换为拒答终态（refusal / content_filter），应用侧应以最终状态为准决定是否展示或撤回内容。', 'Even if partial deltas were streamed beforehand, a failed final review ends with a refusal/content_filter terminal state; applications should treat that terminal state as authoritative.'),
+          ],
+        },
+        {
+          id: 'safety-billing',
+          title: l('计费规则（#计费）', 'Billing rules'),
+          paragraphs: [
+            l('1. 拒答前已消耗的输入与输出 Token 照常计费，按本站对应模型定价、峰谷因子及分组/用户生效倍率结算。', '1. Tokens consumed before a refusal are billed normally using this site’s configured model rates, peak/off-peak factors, and effective group/user multipliers.'),
+            l('2. safety_tokens 按输出 Token 单价计费，且已经包含在 output_tokens（Messages / Responses）或 completion_tokens（Chat Completions）总数内，不会二次叠加扣费。客户端可在 usage.output_tokens_details.safety_tokens 或 usage.completion_tokens_details.safety_tokens 查看拆分明细。', '2. safety_tokens are billed at the output token rate and are already included inside output_tokens (Messages / Responses) or completion_tokens (Chat Completions)—they are never double-counted. Inspect usage.output_tokens_details.safety_tokens or usage.completion_tokens_details.safety_tokens for the breakdown.'),
+            l('3. 输入未通过安全审核返回 HTTP 400（Content Exists Risk）时，上游不会重试切换账号，且本次请求的输入 Token 仍按该模型的「缓存命中（cache_read）」单价计费（同样适用分组/用户倍率与峰谷因子；仅当最终生效的 cache_read 单价（综合渠道覆盖与定价目录解析后）未配置正数或为 0 时，才回退按普通输入单价计费；具体单价以模型广场与实时配置为准）。参数错误（例如非法 safety_check.level）返回的普通 400 仍不计费。', '3. When input moderation rejects a request with HTTP 400 (Content Exists Risk), the gateway does not fail over or retry on another account, and the request’s input tokens are billed at the model’s effective cache-hit (cache_read) input rate (with applicable group/user multipliers and peak/off-peak factors; billing falls back to the ordinary input price only when the effective cache_read rate after resolving channel overrides and the pricing catalog is unset or 0; check Model Plaza for live rates). Ordinary HTTP 400 parameter errors (such as an invalid safety_check.level) remain unbilled.'),
+          ],
+          examples: requestExamples(origin, '/v1/chat/completions', {
+            model: 'YOUR_MODEL_ID',
+            safety_check: { level: 'high' },
+            messages: [{ role: 'user', content: l('你好，测试安全审核计费口径。', 'Hello, verify safety moderation billing behavior.') }],
+          }),
+          links: [
+            { label: 'POST /v1/messages', page: 'messages' },
+            { label: 'POST /v1/responses', page: 'responses' },
+            { label: 'POST /v1/chat/completions', page: 'chat-completions' },
+            { label: l('DeepSeek 官方安全审核文档', 'Official DeepSeek Safety guide'), href: 'https://api-docs.deepseek.com/zh-cn/guides/safety/' },
+          ],
+        },
       ],
     },
   ]
