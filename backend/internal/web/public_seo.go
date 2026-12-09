@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/singleflight"
@@ -97,6 +98,7 @@ type seoFamily struct {
 }
 type seoSettings struct {
 	SiteName          string `json:"site_name"`
+	APIBaseURL        string `json:"api_base_url"`
 	BackendMode       bool   `json:"backend_mode_enabled"`
 	ModelPlaza        bool   `json:"model_plaza_enabled"`
 	PlazaRequiresAuth bool   `json:"model_plaza_require_auth"`
@@ -229,6 +231,18 @@ func (routes vueRoutes) isKnown(path string) bool {
 		}
 	}
 	return false
+}
+
+func docsAPIOrigin(baseURL, webOrigin string) string {
+	origin, ok := ip.ExtractHTTPOrigin(baseURL)
+	if !ok {
+		return webOrigin
+	}
+	origin = strings.ToLower(origin)
+	if strings.HasPrefix(origin, "https://") {
+		return strings.TrimSuffix(origin, ":443")
+	}
+	return strings.TrimSuffix(origin, ":80")
 }
 
 func (seo *publicSEO) modelCatalog(ctx context.Context, familyID string) ([]seoFamily, error) {
@@ -371,17 +385,18 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 			page.Intro = page.Description
 		}
 		page.Canonical = seo.origin + canonical
+		apiOrigin := docsAPIOrigin(cfg.APIBaseURL, seo.origin)
 		page.Sections = slices.Clone(doc.Sections)
 		for i := range page.Sections {
 			section := &page.Sections[i]
 			section.Paragraphs = slices.Clone(section.Paragraphs)
 			for j, v := range section.Paragraphs {
-				section.Paragraphs[j] = strings.ReplaceAll(v, "https://example.invalid", seo.origin)
+				section.Paragraphs[j] = strings.ReplaceAll(v, "https://example.invalid", apiOrigin)
 			}
-			section.Example = strings.ReplaceAll(section.Example, "https://example.invalid", seo.origin)
+			section.Example = strings.ReplaceAll(section.Example, "https://example.invalid", apiOrigin)
 		}
-		page.Intro = strings.ReplaceAll(page.Intro, "https://example.invalid", seo.origin)
-		page.Description = strings.ReplaceAll(page.Description, "https://example.invalid", seo.origin)
+		page.Intro = strings.ReplaceAll(page.Intro, "https://example.invalid", apiOrigin)
+		page.Description = strings.ReplaceAll(page.Description, "https://example.invalid", apiOrigin)
 		if plaza {
 			switch doc.ID {
 			case "codex":

@@ -24,7 +24,7 @@ func TestPublicSEOHTTP(t *testing.T) {
    "plaza":{"title":"AI 模型目录与价格","heading":"AI 模型目录与价格","intro":"完整公开目录"},
    "families":[{"id":"gpt-image","name":"GPT Image","pattern":"^gpt-image-","flags":"i","guide":"image-generation"},{"id":"gpt","name":"GPT / Codex","pattern":"^gpt-","flags":"i","guide":"codex"},{"id":"other","name":"其他模型","pattern":".+","guide":"quick-start"}],
    "defaultDoc":"quick-start",
-   "docs":[{"id":"quick-start","title":"开始使用","heading":"开始使用","description":"配置你的密钥"},{"id":"codex","title":"Codex API 接入指南","heading":"接入 Codex","description":"使用 https://example.invalid/v1","sections":[{"id":"settings","title":"配置","example":"curl https://example.invalid/v1/models"}]}]
+   "docs":[{"id":"quick-start","title":"开始使用","heading":"开始使用","description":"配置你的密钥"},{"id":"codex","title":"Codex API 接入指南","heading":"接入 Codex","description":"使用 https://example.invalid/v1","sections":[{"id":"settings","title":"配置","paragraphs":["端点 https://example.invalid/v1"],"example":"curl https://example.invalid/v1/models"}]}]
  }`
 	const base = `<html lang="zh-CN"><head><title>默认</title></head><body><div id="app" class="isolate"></div></body></html>`
 	files := fstest.MapFS{
@@ -86,9 +86,34 @@ func TestPublicSEOHTTP(t *testing.T) {
 	require.Equal(t, http.StatusOK, doc.Code)
 	require.Contains(t, doc.Body.String(), "Codex API 接入指南")
 	require.Contains(t, doc.Body.String(), `href="https://gateway.example.test/docs?page=codex"`)
-	require.Contains(t, doc.Body.String(), `curl https://gateway.example.test/v1/models`)
+	require.Contains(t, doc.Body.String(), `curl https://api.example.test/v1/models`)
 	require.Contains(t, doc.Body.String(), "/model-plaza?family=gpt")
 	require.NotContains(t, doc.Body.String(), "example.invalid")
+	for _, tc := range []struct{ name, configured, want string }{
+		{"same host", origin + "/v1", origin},
+		{"split host", " https://API.example.test:443/service/v1/v1/ ", "https://api.example.test"},
+		{"nondefault port", "http://[::1]:8080/v1", "http://[::1]:8080"},
+		{"empty", "", origin},
+		{"relative", "/gateway/v1", origin},
+		{"invalid scheme", "ftp://api.example.test", origin},
+		{"credentials", "https://user@api.example.test", origin},
+		{"invalid port", "https://api.example.test:70000", origin},
+	} {
+		t.Run("document origin/"+tc.name, func(t *testing.T) {
+			settings["api_base_url"] = tc.configured
+			server.InvalidateCache()
+			response := request("/docs?page=codex")
+			require.Equal(t, http.StatusOK, response.Code)
+			html := response.Body.String()
+			require.Contains(t, html, `<link rel="canonical" href="`+origin+`/docs?page=codex">`)
+			require.Contains(t, html, `<meta property="og:url" content="`+origin+`/docs?page=codex">`)
+			require.Contains(t, html, `<meta name="description" content="使用 `+tc.want+`/v1">`)
+			require.Contains(t, html, `<p>使用 `+tc.want+`/v1</p>`)
+			require.Contains(t, html, `<p>端点 `+tc.want+`/v1</p>`)
+			require.Contains(t, html, `<code>curl `+tc.want+`/v1/models</code>`)
+			require.Contains(t, request("/sitemap.xml").Body.String(), `<loc>`+origin+`/docs?page=codex</loc>`)
+		})
+	}
 	catalog := request("/model-plaza")
 	require.Equal(t, http.StatusOK, catalog.Code)
 	require.Equal(t, 1, strings.Count(catalog.Body.String(), "<code>gpt-6.2-sol</code>"))
