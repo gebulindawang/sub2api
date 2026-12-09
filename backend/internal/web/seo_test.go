@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -60,7 +61,12 @@ func newTestSEOServer(t *testing.T, mainSettings map[string]any) *FrontendServer
 	baseHTML := []byte(`<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8" /><meta name="description" content="static fallback" /><link rel="icon" type="image/svg+xml" href="/logo.svg" /><title>AI API Gateway</title></head><body><div id="app" class="isolate"></div><script type="module" src="/assets/index.js"></script></body></html>`)
 	cache := NewHTMLCache()
 	cache.SetBaseHTML(baseHTML)
+	dist, err := fs.Sub(frontendFS, "dist")
+	require.NoError(t, err)
+	routes, err := readVueRoutes(dist)
+	require.NoError(t, err)
 	return &FrontendServer{
+		routes:   routes,
 		distFS:   os.DirFS(t.TempDir()),
 		baseHTML: baseHTML,
 		cache:    cache,
@@ -214,14 +220,90 @@ func TestSEO_PerRouteHTMLMetadataHeadingsAndNoIndex(t *testing.T) {
 	require.Contains(t, legalAlias.Body.String(), `<link rel="canonical" href="https://gateway.example.com/legal/terms" />`)
 	require.Contains(t, legalAlias.Body.String(), `<h1>服务条款</h1>`)
 
-	// Auth, console, and unknown routes emit noindex + X-Robots-Tag without injecting boot shell.
-	for _, p := range []string{"/login", "/register", "/dashboard", "/keys", "/admin/settings", "/random-404-page"} {
+	for _, p := range []string{"/login", "/register", "/dashboard", "/keys", "/admin/settings"} {
 		resp := runSEORequest(srv, http.MethodGet, p, "gateway.example.com", nil, nil)
 		require.Equal(t, http.StatusOK, resp.Code)
 		require.Equal(t, "noindex, nofollow", resp.Header().Get("X-Robots-Tag"), "path=%s", p)
 		require.Contains(t, resp.Body.String(), `<meta name="robots" content="noindex, nofollow" />`, "path=%s", p)
 		require.Equal(t, 1, strings.Count(resp.Body.String(), `<meta name="description"`), "path=%s", p)
 		require.NotContains(t, resp.Body.String(), `seo-boot-shell`, "path=%s", p)
+	}
+}
+
+func TestSEO_AboutPageByTenant(t *testing.T) {
+	const mainHost = "main.example.test"
+	server := newTestSEOServer(t, map[string]any{"site_name": "Main Hub", "frontend_url": "https://" + mainHost})
+	alpha := &service.SubsiteTenant{ID: 42, Status: service.SubsiteStatusActive, DomainStatus: service.SubsiteDomainStatusActive, Domain: "alpha.example.test", SiteName: "Alpha Hub"}
+	beta := &service.SubsiteTenant{ID: 42, Status: service.SubsiteStatusActive, DomainStatus: service.SubsiteDomainStatusActive, Domain: "beta.example.test", SiteName: "Beta Hub"}
+	for _, path := range []string{"/legal/about", "/legal/about-us"} {
+		for _, tenant := range []*service.SubsiteTenant{nil, alpha, beta, alpha, nil} {
+			host, brand := mainHost, "Main Hub"
+			if tenant != nil {
+				host, brand = tenant.Domain, tenant.SiteName
+			}
+			resp := runSEORequest(server, http.MethodGet, path, host, tenant, nil)
+			require.Equal(t, http.StatusOK, resp.Code)
+			body := resp.Body.String()
+			require.Contains(t, body, `href="https://`+host+`/legal/about"`)
+			require.Contains(t, body, `<meta property="og:site_name" content="`+brand+`"`)
+			require.Contains(t, body, `<meta name="description" content="`+brand+` 关于`)
+			require.Contains(t, resp.Header().Get("Vary"), "Host")
+			assertNoStoreHTMLHeaders(t, resp.Header())
+			if tenant == nil {
+				require.Contains(t, body, "本服务由 MENGHUAN CLOUD LLC 运营。中国区用户的技术支持由湖北梦幻云上网络科技有限公司提供。")
+			} else {
+				require.Contains(t, body, "请参阅本站关于页及站内联系渠道")
+				for _, other := range []string{mainHost, alpha.Domain, beta.Domain} {
+					if other != host {
+						require.NotContains(t, body, other)
+					}
+				}
+				require.NotContains(t, body, "湖北梦幻")
+				require.NotContains(t, body, "MENGHUAN")
+			}
+		}
+	}
+}
+
+func TestSEO_TenantIndexingPolicy(t *testing.T) {
+	server := newTestSEOServer(t, map[string]any{"site_name": "Main"})
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		host := c.Request.Host
+		tenant := &service.SubsiteTenant{ID: 42, Domain: host, SiteName: host, Status: service.SubsiteStatusActive, DomainStatus: service.SubsiteDomainStatusActive}
+		c.Request = c.Request.WithContext(service.WithSubsiteTenant(c.Request.Context(), tenant))
+		if host == "private.example.test" {
+			c.Header("X-Robots-Tag", "none")
+		}
+		c.Next()
+	}, server.Middleware())
+	for _, host := range []string{"private.example.test", "public.example.test", "private.example.test", "public.example.test"} {
+		get := func(path string) *httptest.ResponseRecorder {
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "https://"+host+path, nil))
+			require.Equal(t, http.StatusOK, response.Code, path)
+			return response
+		}
+		doc := get("/docs?page=codex")
+		robots := get("/robots.txt")
+		sitemap := get("/sitemap.xml")
+		admin := get("/admin/settings")
+		require.Contains(t, admin.Body.String(), `name="robots" content="noindex, nofollow"`)
+		if host == "private.example.test" {
+			require.Equal(t, "none", doc.Header().Get("X-Robots-Tag"))
+			require.Contains(t, doc.Body.String(), `name="robots" content="noindex, nofollow"`)
+			require.Contains(t, doc.Body.String(), "<head data-site-noindex>")
+			require.Equal(t, "User-agent: *\nDisallow: /\n", robots.Body.String())
+			require.NotContains(t, sitemap.Body.String(), "<loc>")
+			require.Contains(t, sitemap.Header().Get("Cache-Control"), "no-store")
+		} else {
+			require.Empty(t, doc.Header().Get("X-Robots-Tag"))
+			require.Contains(t, doc.Body.String(), `name="robots" content="index, follow"`)
+			require.Contains(t, doc.Body.String(), `rel="canonical" href="https://`+host+`/docs?page=codex"`)
+			require.NotContains(t, doc.Body.String(), "data-site-noindex")
+			require.Contains(t, robots.Body.String(), "Allow: /docs\n")
+			require.Contains(t, sitemap.Body.String(), "<loc>https://"+host+"/docs?page=codex</loc>")
+		}
 	}
 }
 

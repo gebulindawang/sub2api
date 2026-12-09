@@ -1,7 +1,6 @@
 {
   "compilerOptions": {
-    "composite": true,
-    "outDir": ".cache/vite-types",
+    "noEmit": true,
     "skipLibCheck": true,
     "module": "ESNext",
     "moduleResolution": "bundler",

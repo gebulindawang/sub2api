@@ -232,7 +232,7 @@ var seoLegalCatalog = []seoLegalEntry{
 		ID:          "about",
 		Title:       "关于",
 		Description: "了解平台运营主体、服务范围、技术支持渠道与联系方式，以及面向开发者的 API 网关服务定位。",
-		Summary:     "本站由湖北梦幻云上网络科技有限公司提供运营与技术支持，面向开发者提供统一的 AI 模型 API 接入与用量管理服务。",
+		Summary:     "有关服务范围和技术支持的信息，请参阅本站关于页及站内联系渠道。",
 	},
 	{
 		ID:          "terms",
@@ -595,6 +595,9 @@ func resolveRouteSEO(path string, query url.Values, site seoSiteMeta) routeSEO {
 		}
 		if entry, ok := seoLegalByID[rawID]; ok {
 			desc := fmt.Sprintf("%s %s：%s", siteName, entry.Title, entry.Description)
+			if entry.ID == "about" && !site.IsSubsite {
+				entry.Summary = "本服务由 MENGHUAN CLOUD LLC 运营。中国区用户的技术支持由湖北梦幻云上网络科技有限公司提供。"
+			}
 			return routeSEO{
 				Title:          fmt.Sprintf("%s - %s", entry.Title, siteName),
 				Description:    desc,
@@ -899,12 +902,52 @@ func buildStructuredDataJSON(spec routeSEO, site seoSiteMeta, canonicalOrigin, c
 	return encoded
 }
 
-func buildRobotsTxt(canonicalOrigin string, isSubsite bool) []byte {
+func indexingDisabled(headers http.Header) bool {
+	for _, value := range headers.Values("X-Robots-Tag") {
+		for _, directive := range strings.Split(value, ",") {
+			switch strings.ToLower(strings.TrimSpace(directive)) {
+			case "noindex", "none":
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *FrontendServer) serveCrawlFile(c *gin.Context) {
+	robots := c.Request.URL.Path == "/robots.txt"
+	switch {
+	case c.GetBool(siteNoIndexKey):
+		middleware.AppendVaryHeader(c, "Host")
+		applyHTMLNoCacheHeaders(c.Writer.Header())
+		if robots {
+			c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte("User-agent: *\nDisallow: /\n"))
+		} else {
+			c.Data(http.StatusOK, "application/xml; charset=utf-8", []byte(`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>`))
+		}
+		c.Abort()
+	case s.publicSEOFor(c) != nil:
+		s.servePublicCrawlFile(c, s.seo)
+	case robots:
+		s.serveRobotsTxt(c)
+	default:
+		s.serveSitemapXML(c)
+	}
+}
+
+func buildRobotsTxt(canonicalOrigin string, isSubsite, publicHome, publicPlaza bool) []byte {
 	var b strings.Builder
 	_, _ = b.WriteString("User-agent: *\n")
 	_, _ = b.WriteString("Allow: /\n")
 	_, _ = b.WriteString("Allow: /docs\n")
-	_, _ = b.WriteString("Allow: /model-plaza\n")
+	if publicPlaza {
+		_, _ = b.WriteString("Allow: /model-plaza\n")
+	} else {
+		_, _ = b.WriteString("Disallow: /model-plaza\n")
+	}
+	if !publicHome {
+		_, _ = b.WriteString("Disallow: /$\nDisallow: /home\n")
+	}
 	_, _ = b.WriteString("Allow: /key-usage\n")
 	_, _ = b.WriteString("Allow: /legal/\n")
 	disallowedPaths := []string{
@@ -1130,7 +1173,7 @@ func (s *FrontendServer) serveRobotsTxt(c *gin.Context) {
 	} else {
 		c.Header("Cache-Control", "private, no-store")
 	}
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", buildRobotsTxt(origin, site.IsSubsite))
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", buildRobotsTxt(origin, site.IsSubsite, true, true))
 	c.Abort()
 }
 

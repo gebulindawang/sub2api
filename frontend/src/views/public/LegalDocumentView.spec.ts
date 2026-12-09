@@ -13,6 +13,8 @@ const { appStore } = vi.hoisted(() => ({
     cachedPublicSettings: {
       site_name: 'Kedaya',
       site_logo: '',
+      subsite_id: 0,
+      subsite_domain: '',
       login_agreement_documents: [] as Array<{ id: string; title: string; content_md: string }>,
       login_agreement_updated_at: '',
     },
@@ -56,6 +58,9 @@ describe('LegalDocumentView', () => {
   beforeEach(() => {
     route.params.documentId = 'privacy'
     locale.value = 'en'
+    appStore.cachedPublicSettings.site_name = 'Kedaya'
+    appStore.cachedPublicSettings.subsite_id = 0
+    appStore.cachedPublicSettings.subsite_domain = ''
     appStore.cachedPublicSettings.login_agreement_documents = []
     appStore.fetchPublicSettings.mockClear()
     appStore.fetchPublicSettings.mockResolvedValue(null)
@@ -67,6 +72,35 @@ describe('LegalDocumentView', () => {
     expect(wrapper.text()).toContain('Privacy Policy')
     expect(wrapper.text()).toContain('API relay')
     expect(wrapper.findAllComponents(RouterLinkStub).some((link) => link.props('to') === '/legal/disclaimer')).toBe(true)
+  })
+
+  it.each([['zh', 'about'], ['en', 'about-us']])('renders the %s about document for each tenant', async (lang, id) => {
+    locale.value = lang
+    const settings = appStore.cachedPublicSettings
+    for (const name of ['Main', 'Alpha', 'Beta', 'Alpha', 'Main']) {
+      const main = name === 'Main'
+      const domain = main ? '' : name.toLowerCase() + '.example.test'
+      Object.assign(settings, { site_name: name, subsite_id: main ? 0 : 42, subsite_domain: domain })
+      const wrapper = mountLegal(id)
+      await flushPromises()
+      const body = wrapper.get('.legal-document-content').text()
+      if (main) {
+        expect(body).toContain('MENGHUAN CLOUD LLC')
+        expect(body).toContain('湖北梦幻云上网络科技有限公司')
+      } else {
+        expect(body).toContain(name)
+        expect(body).toContain(domain)
+        expect(body).not.toContain(name === 'Alpha' ? 'beta.example.test' : 'alpha.example.test')
+        expect(body).not.toMatch(/MENGHUAN|湖北梦幻/)
+      }
+      wrapper.unmount()
+    }
+    Object.assign(settings, { site_name: 'Alpha', subsite_id: 42, subsite_domain: 'alpha.example.test' })
+    settings.login_agreement_documents = [{ id: 'about-us', title: 'Custom', content_md: 'Custom about {{site_domain}}' }]
+    const wrapper = mountLegal(id)
+    await flushPromises()
+    expect(wrapper.get('.legal-document-content').text()).toBe('Custom about alpha.example.test')
+    wrapper.unmount()
   })
 
   it('maps usage-policy to the bundled acceptable use policy', async () => {

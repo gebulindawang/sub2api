@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	htmlpkg "html"
 	"html/template"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -30,7 +32,6 @@ type publicSEO struct {
 	origin        string
 	host          string
 	manifest      seoManifest
-	routes        []*regexp.Regexp
 	families      []seoFamily
 	docs          map[string]seoDocument
 	models        PublicModelIDsProvider
@@ -38,11 +39,44 @@ type publicSEO struct {
 }
 
 type seoManifest struct {
-	Routes      []string
 	Home, Plaza seoCopy
 	Families    []struct{ ID, Name, Pattern, Flags, Guide string }
 	DefaultDoc  string
 	Docs        []seoDocument
+}
+
+type vueRoutes []*regexp.Regexp
+
+func embeddedVueRoutes(dist fs.FS) vueRoutes {
+	routes, err := readVueRoutes(dist)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return routes
+	}
+	log.Printf("Invalid embedded Vue route manifest: %v", err)
+	return vueRoutes{}
+}
+
+func readVueRoutes(dist fs.FS) (vueRoutes, error) {
+	data, err := fs.ReadFile(dist, "public-seo.json")
+	if err != nil {
+		return nil, err
+	}
+	var manifest struct{ Routes []string }
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return nil, err
+	}
+	if len(manifest.Routes) == 0 {
+		return nil, fmt.Errorf("missing Vue routes in public-seo.json")
+	}
+	routes := make(vueRoutes, 0, len(manifest.Routes))
+	for _, path := range manifest.Routes {
+		route, err := compileVueRoute(path)
+		if err != nil {
+			return nil, err
+		}
+		routes = append(routes, route)
+	}
+	return routes, nil
 }
 
 type seoCopy struct{ Title, Heading, Description, Intro string }
@@ -70,10 +104,10 @@ type seoSettings struct {
 }
 type seoPage struct {
 	seoCopy
-	Canonical, Site, Family, ModelGuide string
-	Sections                            []seoSection
-	Catalog                             []seoFamily
-	Links                               []seoLink
+	Canonical, Site, Family, ModelGuide, Robots string
+	Sections                                    []seoSection
+	Catalog                                     []seoFamily
+	Links                                       []seoLink
 }
 type seoLink struct{ URL, Label string }
 
@@ -122,17 +156,10 @@ func (s *FrontendServer) ConfigurePublicSEO(rawOrigin string, models PublicModel
 	if err := json.Unmarshal(data, &seo.manifest); err != nil {
 		return err
 	}
-	for _, route := range seo.manifest.Routes {
-		p, err := compileVueRoute(route)
-		if err != nil {
-			return err
-		}
-		seo.routes = append(seo.routes, p)
-	}
 	for _, doc := range seo.manifest.Docs {
 		seo.docs[doc.ID] = doc
 	}
-	if len(seo.routes) == 0 || seo.docs[seo.manifest.DefaultDoc].ID == "" {
+	if seo.docs[seo.manifest.DefaultDoc].ID == "" {
 		return fmt.Errorf("invalid public SEO manifest")
 	}
 	for _, family := range seo.manifest.Families {
@@ -192,8 +219,11 @@ func (s *FrontendServer) seoSettings(c *gin.Context) (seoSettings, bool) {
 	return cfg, true
 }
 
-func (seo *publicSEO) isKnown(path string) bool {
-	for _, route := range seo.routes {
+func (routes vueRoutes) isKnown(path string) bool {
+	if routes == nil {
+		return true
+	}
+	for _, route := range routes {
 		if route.MatchString(path) {
 			return true
 		}
@@ -273,32 +303,33 @@ func (seo *publicSEO) documentPage(r *http.Request) (seoDocument, string, bool) 
 	return doc, path, ok
 }
 
+func (s *FrontendServer) servePublicCrawlFile(c *gin.Context, seo *publicSEO) {
+	cfg, ok := s.seoSettings(c)
+	middleware.AppendVaryHeader(c, "Host")
+	middleware.AppendVaryHeader(c, "X-Forwarded-Proto")
+	if !ok {
+		applyHTMLNoCacheHeaders(c.Writer.Header())
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
+	publicHome := !cfg.BackendMode
+	publicPlaza := publicHome && cfg.ModelPlaza && !cfg.PlazaRequiresAuth
+	c.Header("Cache-Control", "public, max-age=3600")
+	if c.Request.URL.Path == "/robots.txt" {
+		c.Data(http.StatusOK, "text/plain; charset=utf-8", buildRobotsTxt(seo.origin, false, publicHome, publicPlaza))
+		c.Abort()
+		return
+	}
+	seo.serveSitemap(c, publicHome, publicPlaza)
+}
+
 func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 	path := strings.ToLower(strings.TrimSuffix(c.Request.URL.Path, "/"))
-	switch path {
-	case "/robots.txt":
+	if path == "/home" {
 		middleware.AppendVaryHeader(c, "Host")
-		middleware.AppendVaryHeader(c, "X-Forwarded-Proto")
-		c.Header("Cache-Control", "public, max-age=3600")
-		c.Data(http.StatusOK, "text/plain; charset=utf-8", buildRobotsTxt(seo.origin, false))
-		c.Abort()
-		return true
-	case "/sitemap.xml":
-		cfg, ok := s.seoSettings(c)
-		if !ok {
-			c.Status(http.StatusServiceUnavailable)
-			c.Abort()
-			return true
-		}
-		seo.serveSitemap(c, !cfg.BackendMode, cfg.ModelPlaza && !cfg.PlazaRequiresAuth)
-		return true
-	case "/home":
 		c.Redirect(http.StatusMovedPermanently, (&url.URL{Path: "/", RawQuery: c.Request.URL.RawQuery}).String())
 		c.Abort()
 		return true
-	}
-	if !seo.isKnown(c.Request.URL.Path) {
-		return false
 	}
 	if path != "" && path != "/docs" && path != "/model-plaza" {
 		return false
@@ -310,9 +341,6 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 	}
 	plaza := !cfg.BackendMode && cfg.ModelPlaza && !cfg.PlazaRequiresAuth
 	page := seoPage{Site: cfg.SiteName, Links: seo.pageLinks(plaza)}
-	if cfg.BackendMode {
-		c.Header("X-Robots-Tag", "noindex, nofollow")
-	}
 	switch path {
 	case "":
 		if cfg.BackendMode {
@@ -419,7 +447,7 @@ func (seo *publicSEO) serveSitemap(c *gin.Context, home, plaza bool) {
 		}
 		paths = append(paths, "/docs?page="+url.QueryEscape(doc.ID))
 	}
-	if home && plaza {
+	if plaza {
 		if families, err := seo.modelCatalog(c.Request.Context(), ""); err == nil && families != nil {
 			paths = append(paths, "/model-plaza")
 			for _, family := range families {
@@ -441,21 +469,19 @@ func (seo *publicSEO) serveSitemap(c *gin.Context, home, plaza bool) {
 		b.WriteString("</loc></url>\n")
 	}
 	b.WriteString("</urlset>\n")
-	middleware.AppendVaryHeader(c, "Host")
-	middleware.AppendVaryHeader(c, "X-Forwarded-Proto")
-	c.Header("Cache-Control", "public, max-age=3600")
 	c.Data(http.StatusOK, "application/xml; charset=utf-8", []byte(b.String()))
 	c.Abort()
 }
 
 var publicSEOHead = template.Must(template.New("head").Parse(`<title>{{.Title}}</title>
 <meta name="description" content="{{.Description}}">
-<link rel="canonical" href="{{.Canonical}}">
+<meta name="robots" content="{{.Robots}}" />
+{{if .Canonical}}<link rel="canonical" href="{{.Canonical}}">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="{{.Site}}">
 <meta property="og:title" content="{{.Title}}">
 <meta property="og:description" content="{{.Description}}">
-<meta property="og:url" content="{{.Canonical}}">`))
+<meta property="og:url" content="{{.Canonical}}">{{end}}`))
 
 var publicSEOBody = template.Must(template.New("page").Parse(`<main class="public-seo-preview mx-auto max-w-5xl space-y-6 px-5 py-8">
 <h1 class="text-3xl font-semibold">{{.Heading}}</h1>

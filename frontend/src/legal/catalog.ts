@@ -61,6 +61,11 @@ const BODIES: BundledBody = {
   'supported-regions': { zh: supportedRegionsZh, en: supportedRegionsEn },
 }
 
+const SUBSITE_ABOUT = {
+  zh: '欢迎访问 {{site_name}}（{{site_domain}}）。如需了解服务或获得技术支持，请通过本站提供的联系渠道与我们沟通。',
+  en: 'Welcome to {{site_name}} ({{site_domain}}). For questions about the service or for technical support, please use the contact channels on this site.',
+}
+
 export const LEGAL_TITLES: Record<LegalDocumentId, { zh: string; en: string }> = {
   privacy: { zh: '隐私政策', en: 'Privacy Policy' },
   about: { zh: '关于', en: 'About' },
@@ -107,15 +112,16 @@ export function bundledLegalTitle(id: LegalDocumentId, locale: string): string {
   return locale.toLowerCase().startsWith('zh') ? LEGAL_TITLES[id].zh : LEGAL_TITLES[id].en
 }
 
-export function bundledLegalMarkdown(id: LegalDocumentId, locale: string): string {
-  return locale.toLowerCase().startsWith('zh') ? BODIES[id].zh : BODIES[id].en
+export function bundledLegalMarkdown(id: LegalDocumentId, locale: string, isSubsite = false): string {
+  const body = isSubsite && id === 'about' ? SUBSITE_ABOUT : BODIES[id]
+  return locale.toLowerCase().startsWith('zh') ? body.zh : body.en
 }
 
-export function bundledLegalDocuments(locale: string): LoginAgreementDocument[] {
+export function bundledLegalDocuments(locale: string, isSubsite = false): LoginAgreementDocument[] {
   return LEGAL_DOCUMENT_IDS.map((id) => ({
     id,
     title: bundledLegalTitle(id, locale),
-    content_md: bundledLegalMarkdown(id, locale),
+    content_md: bundledLegalMarkdown(id, locale, isSubsite),
   }))
 }
 
@@ -140,8 +146,9 @@ export function interpolateLegalMarkdown(content: string, vars: LegalTemplateVar
 export function mergeLegalDocuments(
   locale: string,
   adminDocuments: LoginAgreementDocument[] | undefined,
+  isSubsite = false,
 ): LoginAgreementDocument[] {
-  const bundled = bundledLegalDocuments(locale)
+  const bundled = bundledLegalDocuments(locale, isSubsite)
   const extras: LoginAgreementDocument[] = []
   for (const doc of adminDocuments ?? []) {
     const canonical = resolveLegalDocumentId(doc.id || '')

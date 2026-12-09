@@ -90,6 +90,7 @@ const documentId = computed(() => String(route.params.documentId || ''))
 const isSubsite = computed(() =>
   Boolean(settings.value?.tenant_isolated) ||
   (settings.value?.subsite_id ?? 0) > 0 ||
+  Boolean(settings.value?.subsite_domain || appStore.subsiteDomain) ||
   Boolean(appStore.isSubsite) ||
   (appStore.subsiteId ?? 0) > 0,
 )
@@ -148,7 +149,7 @@ const sidebarDocuments = computed(() => {
       content_md: adminComplianceContent.value,
     }]
   }
-  return mergeLegalDocuments(locale.value, settings.value?.login_agreement_documents)
+  return mergeLegalDocuments(locale.value, settings.value?.login_agreement_documents, !settings.value || isSubsite.value)
 })
 
 const activeId = computed(() => {

@@ -618,8 +618,13 @@ func TestFrontendServer_Middleware(t *testing.T) {
 		spaPaths := []string{
 			"/",
 			"/dashboard",
-			"/users/123",
-			"/settings/profile",
+			"/admin/users",
+			"/teams/invite/example-token",
+			"/tickets/42",
+			"/docs/batch-image",
+			"/auth/subsite-callback",
+			"/agent-setup/codex",
+			"/custom/one%2Ftwo",
 		}
 
 		for _, path := range spaPaths {
@@ -785,7 +790,7 @@ func TestServeEmbeddedFrontend(t *testing.T) {
 		router := gin.New()
 		router.Use(middleware)
 
-		spaPaths := []string{"/dashboard", "/users/123", "/settings"}
+		spaPaths := []string{"/dashboard", "/teams/123", "/admin/settings"}
 
 		for _, path := range spaPaths {
 			t.Run(path, func(t *testing.T) {
@@ -797,6 +802,16 @@ func TestServeEmbeddedFrontend(t *testing.T) {
 				assert.Contains(t, w.Header().Get("Content-Type"), "text/html")
 			})
 		}
+	})
+
+	t.Run("unknown page returns a non-indexable 404 shell", func(t *testing.T) {
+		router := gin.New()
+		router.Use(ServeEmbeddedFrontend())
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/tickets/nope", nil))
+		require.Equal(t, http.StatusNotFound, response.Code)
+		require.Contains(t, response.Header().Get("X-Robots-Tag"), "noindex")
+		require.Contains(t, response.Body.String(), `name="robots" content="noindex, nofollow"`)
 	})
 
 	t.Run("skips_api_routes", func(t *testing.T) {

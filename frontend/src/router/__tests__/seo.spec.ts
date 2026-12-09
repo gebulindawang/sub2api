@@ -4,6 +4,7 @@ import { applyRouteSeoMeta, expandSeoDescription, syncRouteSeo } from '../seo'
 describe('router/seo', () => {
   beforeEach(() => {
     document.head.innerHTML = ''
+    document.head.removeAttribute('data-site-noindex')
     document.title = ''
   })
 
@@ -44,5 +45,12 @@ describe('router/seo', () => {
     expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
     expect(document.head.querySelector('link[rel="canonical"]')).toBeNull()
     expect(document.head.querySelector('meta[property="og:title"]')).toBeNull()
+  })
+
+  it('preserves an explicit site indexing restriction when the public view mounts', () => {
+    document.head.setAttribute('data-site-noindex', '')
+    applyRouteSeoMeta({ indexable: true, canonicalPath: '/docs?page=codex', title: 'Codex' })
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
+    expect(document.head.querySelector('link[rel="canonical"]')).toBeNull()
   })
 })

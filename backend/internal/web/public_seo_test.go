@@ -19,7 +19,7 @@ import (
 func TestPublicSEOHTTP(t *testing.T) {
 	const origin = "https://gateway.example.test"
 	const manifest = `{
-   "routes":["/","/home","/docs","/model-plaza","/login","/tickets/:id(\\d+)?","/legal/:documentId"],
+   "routes":["/","/home","/docs","/model-plaza","/login","/setup","/key-usage","/tickets/:id(\\d+)?","/teams/invite/:token","/agent-setup/:agent?","/legal/:documentId"],
    "home":{"title":"{site}｜AI API 聚合平台","heading":"一个入口，接入多种 AI 模型","description":"在{site}查看模型","intro":"{site}支持多种模型"},
    "plaza":{"title":"AI 模型目录与价格","heading":"AI 模型目录与价格","intro":"完整公开目录"},
    "families":[{"id":"gpt-image","name":"GPT Image","pattern":"^gpt-image-","flags":"i","guide":"image-generation"},{"id":"gpt","name":"GPT / Codex","pattern":"^gpt-","flags":"i","guide":"codex"},{"id":"other","name":"其他模型","pattern":".+","guide":"quick-start"}],
@@ -28,12 +28,16 @@ func TestPublicSEOHTTP(t *testing.T) {
  }`
 	const base = `<html lang="zh-CN"><head><title>默认</title></head><body><div id="app" class="isolate"></div></body></html>`
 	files := fstest.MapFS{
-		"index.html":      {Data: []byte(base)},
-		"public-seo.json": {Data: []byte(manifest)},
+		"index.html":                {Data: []byte(base)},
+		"public-seo.json":           {Data: []byte(manifest)},
+		"assets/client-X6L2KS92.js": {Data: []byte("window.ready=true")},
 	}
-	settings := map[string]any{"site_name": "A < B", "model_plaza_enabled": true}
+	settings := map[string]any{"site_name": "A < B", "model_plaza_enabled": true, "api_base_url": "https://api.example.test/v1"}
 	provider := &mockSettingsProvider{settings: settings}
 	server := &FrontendServer{distFS: files, fileServer: http.FileServer(http.FS(files)), baseHTML: []byte(base), cache: NewHTMLCache(), settings: provider}
+	routes, err := readVueRoutes(files)
+	require.NoError(t, err)
+	server.routes = routes
 	var ids = []string{"gpt-6.2-sol", "gpt-image-2.6", "gpt-6.2-sol", "Unknown/V2"}
 	var modelErr error
 	calls := 0
@@ -41,6 +45,7 @@ func TestPublicSEOHTTP(t *testing.T) {
 	router := gin.New()
 	router.Use(server.Middleware())
 	router.GET("/api/v1/untouched", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/download/:name", func(c *gin.Context) { c.String(http.StatusOK, c.Param("name")) })
 	request := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+path, nil))
@@ -70,6 +75,13 @@ func TestPublicSEOHTTP(t *testing.T) {
 	require.Equal(t, "http://www.sitemaps.org/schemas/sitemap/0.9", parsed.XMLName.Space)
 	require.Contains(t, parsed.Locations, origin+"/model-plaza?family=gpt-image")
 	require.NotContains(t, parsed.Locations, origin+"/login")
+	for _, path := range []string{"/legal/about", "/key-usage"} {
+		resp := request(path)
+		require.Equal(t, http.StatusOK, resp.Code, path)
+		require.Contains(t, resp.Body.String(), `rel="canonical" href="`+origin+path+`"`, path)
+		require.Contains(t, resp.Body.String(), `property="og:url" content="`+origin+path+`"`, path)
+		require.Contains(t, parsed.Locations, origin+path)
+	}
 	doc := request("/docs?page=codex&utm_campaign=example")
 	require.Equal(t, http.StatusOK, doc.Code)
 	require.Contains(t, doc.Body.String(), "Codex API 接入指南")
@@ -85,18 +97,29 @@ func TestPublicSEOHTTP(t *testing.T) {
 	require.Equal(t, http.StatusOK, family.Code)
 	require.Contains(t, family.Body.String(), "<code>gpt-image-2.6</code>")
 	require.NotContains(t, family.Body.String(), "<code>gpt-6.2-sol</code>")
-	for _, path := range []string{"/missing", "/tickets/nope"} {
-		response := request(path)
-		require.Equal(t, http.StatusOK, response.Code, path)
-		require.Equal(t, "noindex, nofollow", response.Header().Get("X-Robots-Tag"), path)
-	}
-	for _, path := range []string{"/docs?page=missing", "/model-plaza?family=missing"} {
+	for _, path := range []string{"/missing", "/tickets/nope", "/agent-setup/codex/extra", "/docs?page=missing", "/model-plaza?family=missing"} {
 		response := request(path)
 		require.Equal(t, http.StatusNotFound, response.Code, path)
 		require.Equal(t, "noindex, nofollow", response.Header().Get("X-Robots-Tag"), path)
+		require.Contains(t, response.Body.String(), `<meta name="robots" content="noindex, nofollow" />`, path)
+		assertNoStoreHTMLHeaders(t, response.Header())
 	}
-	require.Equal(t, http.StatusOK, request("/tickets/42").Code)
-	require.Equal(t, http.StatusOK, request("/tickets").Code)
+	for _, path := range []string{"/tickets/42", "/tickets", "/teams/invite/abc%2Fdef", "/agent-setup/codex", "/setup/"} {
+		require.Equal(t, http.StatusOK, request(path).Code, path)
+	}
+	head := httptest.NewRecorder()
+	router.ServeHTTP(head, httptest.NewRequest(http.MethodHead, origin+"/missing", nil))
+	require.Equal(t, http.StatusNotFound, head.Code)
+	require.Empty(t, head.Body.Bytes())
+	require.Contains(t, head.Header().Get("X-Robots-Tag"), "noindex")
+	asset := request("/assets/client-X6L2KS92.js")
+	require.Equal(t, http.StatusOK, asset.Code)
+	require.Equal(t, "window.ready=true", asset.Body.String())
+	require.Contains(t, asset.Header().Get("Cache-Control"), "immutable")
+	missingAsset := request("/assets/missing.js")
+	require.Equal(t, http.StatusNotFound, missingAsset.Code)
+	require.NotContains(t, missingAsset.Body.String(), "<html")
+	require.Equal(t, "report", request("/download/report").Body.String())
 	require.Equal(t, http.StatusNoContent, request("/api/v1/untouched").Code)
 	require.Empty(t, request("/legal/privacy").Header().Get("X-Robots-Tag"))
 	require.Equal(t, "noindex, nofollow", request("/login").Header().Get("X-Robots-Tag"))
@@ -112,6 +135,23 @@ func TestPublicSEOHTTP(t *testing.T) {
 	require.NotContains(t, private.Body.String(), "gpt-6.2-sol")
 	require.NotContains(t, request("/sitemap.xml").Body.String(), "/model-plaza")
 	require.Equal(t, before, calls)
+	settings["backend_mode_enabled"] = true
+	server.InvalidateCache()
+	backendDoc := request("/docs?page=codex")
+	require.Equal(t, http.StatusOK, backendDoc.Code)
+	require.Empty(t, backendDoc.Header().Get("X-Robots-Tag"))
+	require.Contains(t, backendDoc.Body.String(), `<meta name="robots" content="index, follow" />`)
+	require.Contains(t, request("/sitemap.xml").Body.String(), "<loc>"+origin+"/docs?page=codex</loc>")
+	require.Contains(t, request("/robots.txt").Body.String(), "Allow: /docs\n")
+	for _, path := range []string{"/", "/model-plaza", "/login", "/tickets"} {
+		resp := request(path)
+		require.Equal(t, http.StatusOK, resp.Code, path)
+		require.Equal(t, "noindex, nofollow", resp.Header().Get("X-Robots-Tag"), path)
+		require.Contains(t, resp.Body.String(), `<meta name="robots" content="noindex, nofollow" />`, path)
+		require.NotContains(t, request("/sitemap.xml").Body.String(), "<loc>"+origin+path+"</loc>", path)
+	}
+	require.Contains(t, request("/robots.txt").Body.String(), "Disallow: /model-plaza\n")
+	settings["backend_mode_enabled"] = false
 	settings["model_plaza_require_auth"] = false
 	server.InvalidateCache()
 	modelErr = errors.New("catalog unavailable")

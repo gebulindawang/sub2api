@@ -632,7 +632,7 @@ go test -tags=unit $pkgs -skip '^(TestTrafficDelivery|TestExportAndPermissions|T
 
 ### 9.6 前端构建与嵌入 Go 二进制
 
-- 前端只有一种发布形态：Vite SPA 静态产物嵌进 Go 二进制。`pnpm run build` = `check:i18n` → `vue-tsc -b` → `vite build` → `dev/check-console-assets.mjs` → `build-manifest.mjs emit`，产物与 `frontend-build.json`（版本、commit、文件哈希）写进 `backend/internal/web/dist`。
+- 前端只有一种发布形态：Vite SPA 静态产物嵌进 Go 二进制。`pnpm run build` 依次执行 `check:i18n`、`typecheck`、`vite build`、`dev/check-console-assets.mjs` 和 `build-manifest.mjs emit`。`typecheck` 分别检查构建脚本和 Vue 应用源码。产物与 `frontend-build.json`（版本、commit、文件哈希）写进 `backend/internal/web/dist`。
 - 后端构建必须带 **`-tags=embed`**：`backend/Makefile` 的 `make build` 是 `CGO_ENABLED=0 go build -tags embed -ldflags="-s -w -X main.Version=…" -trimpath -o bin/server ./cmd/server`，根 `Dockerfile` 与 `deploy/Dockerfile` 先构建前端再带标签编译。**不带标签**时 `web.HasEmbeddedFrontend()` 恒为 false，路由里不挂前端，`/` 返回 404（`text/plain`），服务照常启动、API 可用，所以出过「根路径静默 404」；`backend/Dockerfile` 是不带前端的纯后端镜像。
 - 校验：`make verify-embed`（清单必须来自当前 checkout）、`make verify-spa`（`deploy/spa/verify-spa-bundle.mjs`：入口 `index.html`、被引用的资源都在、没有混进 SSR 产物），`make release-spa` 把构建与两项校验串起来。
 - `frontend/src/legal` 构建时读取 `docs/legal/*.md`，所以只改 `docs/` 的 PR 也会跑前端与构建作业。

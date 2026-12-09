@@ -92,7 +92,8 @@ export function applyRouteSeoMeta(options: RouteSeoMetaOptions): void {
   const brand = normalizeSiteName(options.siteName)
   const title = (options.title ?? document.title ?? brand).trim() || brand
   const description = (options.description ?? '').trim()
-  const robots = options.indexable ? 'index, follow' : 'noindex, nofollow'
+  const indexable = options.indexable && !document.head.hasAttribute('data-site-noindex')
+  const robots = indexable ? 'index, follow' : 'noindex, nofollow'
 
   if (description) {
     upsertMetaTag('name', 'description', description)
@@ -101,10 +102,10 @@ export function applyRouteSeoMeta(options: RouteSeoMetaOptions): void {
 
   const origin = resolveBrowserOrigin()
   const canonicalPath = (options.canonicalPath ?? '').trim()
-  const canonicalUrl = origin && canonicalPath ? `${origin}${canonicalPath}` : ''
+  const canonicalUrl = indexable && origin && canonicalPath ? `${origin}${canonicalPath}` : ''
   upsertCanonicalLink(canonicalUrl)
 
-  if (options.indexable) {
+  if (indexable) {
     upsertMetaTag('property', 'og:type', options.ogType ?? 'website')
     upsertMetaTag('property', 'og:site_name', brand)
     upsertMetaTag('property', 'og:title', title)
