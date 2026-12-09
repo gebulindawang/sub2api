@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/Wei-Shaw/sub2api/internal/util/urlvalidator"
 )
 
 // Group management implementations
@@ -224,6 +225,7 @@ func (s *adminServiceImpl) CreateCompositeRoute(ctx context.Context, groupID int
 		return nil, err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return route, nil
 }
 
@@ -251,6 +253,7 @@ func (s *adminServiceImpl) UpdateCompositeRoute(ctx context.Context, groupID, ro
 		return nil, err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return route, nil
 }
 
@@ -273,6 +276,7 @@ func (s *adminServiceImpl) DeleteCompositeRoute(ctx context.Context, groupID, ro
 		return err
 	}
 	s.refreshCompositeRouteCache(ctx, groupID)
+	s.invalidateModelPlazaCache()
 	return nil
 }
 
@@ -717,6 +721,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		return nil, err
 	}
 
+	validatedSearchBaseURL, err := validateGroupSearchProviderBaseURL(s.cfg, trimOptionalString(input.SearchProviderBaseURL))
+	if err != nil {
+		return nil, err
+	}
 	group := &Group{
 		Name:                            input.Name,
 		Description:                     input.Description,
@@ -760,7 +768,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		FetchPricePer1k:                 fetchPricePer1k,
 		OCRPricePer1kPages:              normalizePrice(input.OCRPricePer1kPages),
 		GrokModerationRefusalPrice:      grokModerationRefusalPrice,
-		SearchProviderBaseURL:           trimOptionalString(input.SearchProviderBaseURL),
+		SearchProviderBaseURL:           validatedSearchBaseURL,
 		SearchProviderAPIKey:            trimOptionalString(input.SearchProviderAPIKey),
 		AudioRealtimePricePerMin:        audioRealtimePricePerMin,
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
@@ -844,6 +852,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if s.subsiteService != nil && group.SubsiteDistributable && group.Status == StatusActive && !group.IsSubscriptionType() && (group.SubsiteID == nil || *group.SubsiteID == 0) {
 		s.subsiteService.TriggerAutoSyncDistributableGroups(ctx, []int64{group.ID}, "CreateGroup")
 	}
+	s.invalidateModelPlazaCache()
 
 	return group, nil
 }
@@ -886,6 +895,35 @@ func normalizeSearchProviderValue(value *string) *string {
 	}
 	trimmed := strings.TrimSpace(*value)
 	return &trimmed
+}
+
+func validateGroupSearchProviderBaseURL(cfg *config.Config, value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" {
+		return &trimmed, nil
+	}
+	allowInsecureHTTP := false
+	opts := urlvalidator.ValidationOptions{
+		AllowPrivate: false,
+	}
+	if cfg != nil {
+		allowInsecureHTTP = cfg.Security.URLAllowlist.AllowInsecureHTTP
+		if cfg.Security.URLAllowlist.Enabled {
+			opts.AllowedHosts = cfg.Security.URLAllowlist.UpstreamHosts
+			opts.RequireAllowlist = true
+			opts.AllowPrivate = cfg.Security.URLAllowlist.AllowPrivateHosts
+		} else {
+			opts.AllowPrivate = cfg.Security.URLAllowlist.UpstreamChannelAllowPrivateHosts
+		}
+	}
+	normalized, err := urlvalidator.ValidateHTTPURL(trimmed, allowInsecureHTTP, opts)
+	if err != nil || sanitizeExternalHTTPURL(normalized) == "" {
+		return nil, infraerrors.BadRequest("INVALID_SEARCH_PROVIDER_BASE_URL", "invalid search_provider_base_url")
+	}
+	return &normalized, nil
 }
 
 // validateFallbackGroup 校验降级分组的有效性
@@ -1224,8 +1262,31 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.GrokModerationRefusalPrice != nil {
 		group.GrokModerationRefusalPrice = normalizePrice(input.GrokModerationRefusalPrice)
 	}
+	oldSearchBaseURL := strings.TrimSpace(derefString(group.SearchProviderBaseURL))
+	hadStoredSearchKey := strings.TrimSpace(derefString(group.SearchProviderAPIKey)) != ""
+	var nextSearchBaseURLPtr *string
 	if input.SearchProviderBaseURL != nil {
-		group.SearchProviderBaseURL = normalizeSearchProviderValue(input.SearchProviderBaseURL)
+		validatedSearchBaseURL, valErr := validateGroupSearchProviderBaseURL(s.cfg, input.SearchProviderBaseURL)
+		if valErr != nil {
+			return nil, valErr
+		}
+		nextSearchBaseURLPtr = validatedSearchBaseURL
+	}
+	newSearchBaseURL := oldSearchBaseURL
+	if input.SearchProviderBaseURL != nil {
+		newSearchBaseURL = strings.TrimSpace(derefString(nextSearchBaseURLPtr))
+	}
+	searchBaseOriginChanged := input.SearchProviderBaseURL != nil &&
+		oldSearchBaseURL != newSearchBaseURL &&
+		(oldSearchBaseURL == "" || newSearchBaseURL == "" || !sameURLOrigin(oldSearchBaseURL, newSearchBaseURL))
+	if searchBaseOriginChanged && hadStoredSearchKey && input.SearchProviderAPIKey == nil {
+		return nil, infraerrors.BadRequest(
+			"SEARCH_PROVIDER_API_KEY_REQUIRED_ON_BASE_URL_CHANGE",
+			"changing search_provider_base_url origin cannot reuse the stored search_provider_api_key; clear or provide a new search_provider_api_key",
+		)
+	}
+	if input.SearchProviderBaseURL != nil {
+		group.SearchProviderBaseURL = nextSearchBaseURLPtr
 	}
 	if input.SearchProviderAPIKey != nil {
 		group.SearchProviderAPIKey = normalizeSearchProviderValue(input.SearchProviderAPIKey)
@@ -1436,6 +1497,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
 		s.channelCacheInvalidator.InvalidateCache()
 	}
+	// 分组状态、专属属性、倍率、名称或模型白名单变更后必须立刻失效模型广场缓存，
+	// 避免刚停用或改为专属的分组滞留暴露至 TTL 到期。
+	s.invalidateModelPlazaCache()
 
 	if s.groupPriceChangeNotifier != nil {
 		s.groupPriceChangeNotifier.NotifyGroupPriceChanged(ctx, beforePricing, SnapshotGroupPricing(group))
@@ -1482,7 +1546,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			return nil, fmt.Errorf("failed to get accounts from source groups: %w", err)
 		}
 
-		// 先清空当前分组的所有账号绑定
+		// 先清空当前分组的所有账号绑定；此后无论后续绑定成功或中途报错，
+		// 均在返回前再次失效模型广场缓存，防止并发读缓存到旧账号模型集合。
+		defer s.invalidateModelPlazaCache()
 		if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, id); err != nil {
 			return nil, fmt.Errorf("failed to clear existing account bindings: %w", err)
 		}
@@ -1620,6 +1686,7 @@ func (s *adminServiceImpl) deleteGroup(ctx context.Context, id int64, requireEmp
 			s.authCacheInvalidator.InvalidateAuthCacheByHash(ctx, hash)
 		}
 	}
+	s.invalidateModelPlazaCache()
 
 	return nil
 }
@@ -1711,7 +1778,11 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 	if err := s.ValidateSimpleModeGroupOperation(AdminGroupOperationSort); err != nil {
 		return err
 	}
-	return s.groupRepo.UpdateSortOrders(ctx, updates)
+	if err := s.groupRepo.UpdateSortOrders(ctx, updates); err != nil {
+		return err
+	}
+	s.invalidateModelPlazaCache()
+	return nil
 }
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定

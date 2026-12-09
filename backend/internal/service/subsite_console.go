@@ -50,7 +50,17 @@ type SubsiteConsoleService struct {
 	accountTestSvc           *AccountTestService
 	upstreamBillingProbeSvc  *UpstreamBillingProbeService
 	rateLimitSvc             *RateLimitService
+	concurrencySvc           SubsiteAccountLoadReader
 	paymentSvc               SubsitePaymentRefundService
+}
+
+// SetConcurrencyService attaches the live concurrency reader used to enrich
+// subsite self-operated account lists with current_concurrency.
+func (s *SubsiteConsoleService) SetConcurrencyService(svc SubsiteAccountLoadReader) {
+	if s == nil {
+		return
+	}
+	s.concurrencySvc = svc
 }
 
 // SetPaymentService attaches the platform PaymentService for subsite-scoped
@@ -190,6 +200,9 @@ var subsiteAuditForbiddenKeys = map[string]struct{}{
 	"access_token":     {},
 	"private_key":      {},
 	"verify_token_raw": {},
+	"verify_code":      {},
+	"email_code":       {},
+	"admin_note":       {},
 }
 
 func sanitizeSubsiteAuditDetail(in map[string]any) map[string]any {
@@ -439,6 +452,7 @@ func (s *SubsiteConsoleService) CheckOwnerDomainHTTPS(ctx context.Context, subsi
 type SubsiteOwnerGroupView struct {
 	GroupID             int64
 	GroupName           string
+	GroupDescription    string
 	Platform            string
 	FloorRateMultiplier float64
 	MaxRateMultiplier   float64
@@ -447,6 +461,7 @@ type SubsiteOwnerGroupView struct {
 	Configured          bool
 	DisplayName         string
 	Description         string
+	HideDescription     bool
 	SortOrder           int
 	UpdatedAt           *time.Time
 }
@@ -758,6 +773,7 @@ func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Su
 		item := SubsiteOwnerGroupView{
 			GroupID:             dg.ID,
 			GroupName:           dg.Name,
+			GroupDescription:    dg.Description,
 			Platform:            dg.Platform,
 			FloorRateMultiplier: floor,
 			MaxRateMultiplier:   0,
@@ -765,6 +781,7 @@ func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Su
 			Enabled:             false,
 			DisplayName:         dg.Name,
 			Description:         "",
+			HideDescription:     false,
 			SortOrder:           0,
 		}
 		if cfg, ok := cfgByGroup[dg.ID]; ok {
@@ -774,6 +791,7 @@ func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Su
 				item.DisplayName = cfg.DisplayName
 			}
 			item.Description = cfg.Description
+			item.HideDescription = cfg.HideDescription
 			item.RateMultiplier = ComputeSubsiteEffectiveRate(floor, cfg.RateMultiplier, 0)
 			item.SortOrder = cfg.SortOrder
 			t := cfg.UpdatedAt
@@ -785,20 +803,30 @@ func (s *SubsiteConsoleService) ListOwnerGroups(ctx context.Context, subsite *Su
 }
 
 type SubsiteOwnerGroupUpdateInput struct {
-	Enabled        bool
-	DisplayName    string
-	Description    string
-	RateMultiplier float64
-	SortOrder      int
+	Enabled          bool
+	DisplayName      string
+	Description      string
+	DescriptionPatch *string
+	HideDescription  *bool
+	RateMultiplier   float64
+	SortOrder        int
+}
+
+type SubsiteOwnerGroupDisplayInput struct {
+	DisplayName     *string
+	Description     *string
+	HideDescription *bool
 }
 
 type SubsiteOwnerGroupBatchUpdateItem struct {
-	GroupID        int64
-	Enabled        bool
-	DisplayName    string
-	Description    string
-	RateMultiplier float64
-	SortOrder      int
+	GroupID          int64
+	Enabled          bool
+	DisplayName      string
+	Description      string
+	DescriptionPatch *string
+	HideDescription  *bool
+	RateMultiplier   float64
+	SortOrder        int
 }
 
 type SubsiteDistributableGroupBatchUpdateItem struct {
@@ -812,8 +840,27 @@ type subsiteBatchGroupRepository interface {
 	BatchUpdateGroupSubsiteDistribution(ctx context.Context, items []SubsiteDistributableGroupBatchUpdateItem) error
 }
 
-type subsiteGroupDisplayNameRepository interface {
-	UpsertGroupDisplayName(ctx context.Context, subsiteID, groupID int64, displayName string, defaultRateMultiplier float64) (*SubsiteGroupConfig, error)
+func resolveOwnerGroupDescriptionFields(descPatch *string, legacyDesc string, hidePatch *bool, existing *SubsiteGroupConfig) (string, bool) {
+	desc := ""
+	hide := false
+	if existing != nil {
+		desc = existing.Description
+		hide = existing.HideDescription
+	}
+	hasExplicitDesc := false
+	if descPatch != nil {
+		desc = SanitizeSubsitePlainText(*descPatch, 500)
+		hasExplicitDesc = true
+	} else if legacyDesc != "" {
+		desc = SanitizeSubsitePlainText(legacyDesc, 500)
+		hasExplicitDesc = true
+	}
+	if hidePatch != nil {
+		hide = *hidePatch
+	} else if hasExplicitDesc && desc != "" {
+		hide = false
+	}
+	return desc, hide
 }
 
 type subsiteDistributionRevokeRepository interface {
@@ -917,31 +964,46 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 		return nil, ErrSubsiteRateOutOfBounds
 	}
 
-	cfg := &SubsiteGroupConfig{
-		SubsiteID:      subsite.ID,
-		GroupID:        groupID,
-		Enabled:        input.Enabled,
-		DisplayName:    SanitizeSubsitePlainText(input.DisplayName, 120),
-		Description:    SanitizeSubsitePlainText(input.Description, 500),
-		RateMultiplier: input.RateMultiplier,
-		SortOrder:      input.SortOrder,
-	}
-
+	needsPreserve := (input.DescriptionPatch == nil && input.Description == "") || input.HideDescription == nil
 	var (
-		priceChange  SubsiteGroupPriceChangeInput
-		shouldNotify bool
+		existingByGroup map[int64]SubsiteGroupConfig
+		existingCfg     *SubsiteGroupConfig
+		priceChange     SubsiteGroupPriceChangeInput
+		shouldNotify    bool
 	)
-	if s.groupPriceChangeNotifier != nil {
+	if needsPreserve || s.groupPriceChangeNotifier != nil {
 		if existingCfgs, cfgErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID); cfgErr != nil {
+			if needsPreserve {
+				return nil, cfgErr
+			}
 			slog.Warn("subsite group update: failed to snapshot prior configs for group watch",
 				"subsite_id", subsite.ID, "group_id", groupID, "error", cfgErr)
 		} else {
-			existingByGroup := make(map[int64]SubsiteGroupConfig, len(existingCfgs))
+			existingByGroup = make(map[int64]SubsiteGroupConfig, len(existingCfgs))
 			for _, ec := range existingCfgs {
 				existingByGroup[ec.GroupID] = ec
 			}
-			priceChange, shouldNotify = computeSubsiteGroupPriceChange(subsite, *target, existingByGroup, cfg, floor, 0)
+			if ec, ok := existingByGroup[groupID]; ok {
+				copied := ec
+				existingCfg = &copied
+			}
 		}
+	}
+
+	resolvedDesc, resolvedHide := resolveOwnerGroupDescriptionFields(input.DescriptionPatch, input.Description, input.HideDescription, existingCfg)
+	cfg := &SubsiteGroupConfig{
+		SubsiteID:       subsite.ID,
+		GroupID:         groupID,
+		Enabled:         input.Enabled,
+		DisplayName:     SanitizeSubsitePlainText(input.DisplayName, 120),
+		Description:     resolvedDesc,
+		HideDescription: resolvedHide,
+		RateMultiplier:  input.RateMultiplier,
+		SortOrder:       input.SortOrder,
+	}
+
+	if existingByGroup != nil && s.groupPriceChangeNotifier != nil {
+		priceChange, shouldNotify = computeSubsiteGroupPriceChange(subsite, *target, existingByGroup, cfg, floor, 0)
 	}
 
 	if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
@@ -964,6 +1026,7 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 	return &SubsiteOwnerGroupView{
 		GroupID:             target.ID,
 		GroupName:           target.Name,
+		GroupDescription:    target.Description,
 		Platform:            target.Platform,
 		FloorRateMultiplier: floor,
 		MaxRateMultiplier:   0,
@@ -972,17 +1035,30 @@ func (s *SubsiteConsoleService) UpdateOwnerGroup(ctx context.Context, subsite *S
 		Configured:          true,
 		DisplayName:         displayName,
 		Description:         cfg.Description,
+		HideDescription:     cfg.HideDescription,
 		SortOrder:           cfg.SortOrder,
 		UpdatedAt:           &updatedAt,
 	}, nil
 }
 
 // UpdateOwnerGroupDisplayName updates only the subsite custom display_name for groupID
-// without overwriting rate_multiplier, enabled, description, or sort_order.
+// without overwriting rate_multiplier, enabled, description, hide_description, or sort_order.
 func (s *SubsiteConsoleService) UpdateOwnerGroupDisplayName(ctx context.Context, subsite *Subsite, groupID int64, rawDisplayName string) (*SubsiteOwnerGroupView, error) {
+	return s.UpdateOwnerGroupDisplay(ctx, subsite, groupID, SubsiteOwnerGroupDisplayInput{
+		DisplayName: &rawDisplayName,
+	})
+}
+
+// UpdateOwnerGroupDisplay selectively updates display metadata (display_name, description,
+// hide_description) on subsite_group_configs without overwriting rate_multiplier, enabled,
+// sort_order, or unspecified display columns.
+func (s *SubsiteConsoleService) UpdateOwnerGroupDisplay(ctx context.Context, subsite *Subsite, groupID int64, input SubsiteOwnerGroupDisplayInput) (*SubsiteOwnerGroupView, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
 		return nil, ErrServiceUnavailable
+	}
+	if input.DisplayName == nil && input.Description == nil && input.HideDescription == nil {
+		return nil, infraerrors.BadRequest("INVALID_REQUEST", "at least one display field must be provided")
 	}
 	distGroups, err := s.listOwnerAuthorizedDistributableGroups(ctx, subsite)
 	if err != nil {
@@ -1000,33 +1076,65 @@ func (s *SubsiteConsoleService) UpdateOwnerGroupDisplayName(ctx context.Context,
 	}
 
 	floor := ComputeSubsiteFloorRate(target.RateMultiplier, target.SubsiteMinRateMultiplier)
-	sanitizedName := SanitizeSubsitePlainText(rawDisplayName, 120)
+	patch := SubsiteGroupDisplayPatch{}
+	if input.DisplayName != nil {
+		sanitizedName := SanitizeSubsitePlainText(*input.DisplayName, 120)
+		patch.DisplayName = &sanitizedName
+	}
+	if input.Description != nil {
+		sanitizedDesc := SanitizeSubsitePlainText(*input.Description, 500)
+		patch.Description = &sanitizedDesc
+	}
+	if input.HideDescription != nil {
+		hide := *input.HideDescription
+		patch.HideDescription = &hide
+	} else if patch.Description != nil && *patch.Description != "" {
+		// Setting a non-empty custom description implicitly un-hides so it takes effect immediately.
+		hide := false
+		patch.HideDescription = &hide
+	}
 
 	var cfg *SubsiteGroupConfig
-	if nameRepo, ok := repo.(subsiteGroupDisplayNameRepository); ok {
-		cfg, err = nameRepo.UpsertGroupDisplayName(ctx, subsite.ID, groupID, sanitizedName, floor)
+	if displayRepo, ok := repo.(SubsiteGroupDisplayRepository); ok {
+		cfg, err = displayRepo.UpsertGroupDisplay(ctx, subsite.ID, groupID, patch, floor)
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		existing, getErr := repo.GetGroupConfig(ctx, subsite.ID, groupID)
-		if getErr != nil && !errors.Is(getErr, ErrSubsiteNotFound) {
-			return nil, getErr
+		existingCfgs, listErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID)
+		if listErr != nil && !errors.Is(listErr, ErrSubsiteNotFound) {
+			return nil, listErr
+		}
+		var existing *SubsiteGroupConfig
+		for i := range existingCfgs {
+			if existingCfgs[i].GroupID == groupID {
+				copied := existingCfgs[i]
+				existing = &copied
+				break
+			}
 		}
 		if existing != nil {
-			copied := *existing
-			copied.DisplayName = sanitizedName
-			cfg = &copied
+			cfg = existing
 		} else {
 			cfg = &SubsiteGroupConfig{
-				SubsiteID:      subsite.ID,
-				GroupID:        groupID,
-				Enabled:        false,
-				DisplayName:    sanitizedName,
-				Description:    "",
-				RateMultiplier: floor,
-				SortOrder:      0,
+				SubsiteID:       subsite.ID,
+				GroupID:         groupID,
+				Enabled:         false,
+				DisplayName:     "",
+				Description:     "",
+				HideDescription: false,
+				RateMultiplier:  floor,
+				SortOrder:       0,
 			}
+		}
+		if patch.DisplayName != nil {
+			cfg.DisplayName = *patch.DisplayName
+		}
+		if patch.Description != nil {
+			cfg.Description = *patch.Description
+		}
+		if patch.HideDescription != nil {
+			cfg.HideDescription = *patch.HideDescription
 		}
 		if err := repo.UpsertGroupConfig(ctx, cfg); err != nil {
 			return nil, err
@@ -1045,6 +1153,7 @@ func (s *SubsiteConsoleService) UpdateOwnerGroupDisplayName(ctx context.Context,
 	return &SubsiteOwnerGroupView{
 		GroupID:             target.ID,
 		GroupName:           target.Name,
+		GroupDescription:    target.Description,
 		Platform:            target.Platform,
 		FloorRateMultiplier: floor,
 		MaxRateMultiplier:   0,
@@ -1053,6 +1162,7 @@ func (s *SubsiteConsoleService) UpdateOwnerGroupDisplayName(ctx context.Context,
 		Configured:          true,
 		DisplayName:         displayName,
 		Description:         cfg.Description,
+		HideDescription:     cfg.HideDescription,
 		SortOrder:           cfg.SortOrder,
 		UpdatedAt:           &updatedAt,
 	}, nil
@@ -1079,12 +1189,22 @@ func (s *SubsiteConsoleService) BatchUpdateOwnerGroups(ctx context.Context, subs
 		distByID[g.ID] = g
 	}
 
+	needsPreserve := false
+	for _, item := range items {
+		if (item.DescriptionPatch == nil && item.Description == "") || item.HideDescription == nil {
+			needsPreserve = true
+			break
+		}
+	}
 	var (
 		existingByGroup     map[int64]SubsiteGroupConfig
 		hasExistingSnapshot bool
 	)
-	if s.groupPriceChangeNotifier != nil {
+	if needsPreserve || s.groupPriceChangeNotifier != nil {
 		if existingCfgs, cfgErr := repo.ListGroupConfigsBySubsiteID(ctx, subsite.ID); cfgErr != nil {
+			if needsPreserve {
+				return cfgErr
+			}
 			slog.Warn("subsite batch group update: failed to snapshot prior configs for group watch",
 				"subsite_id", subsite.ID, "error", cfgErr)
 		} else {
@@ -1118,17 +1238,26 @@ func (s *SubsiteConsoleService) BatchUpdateOwnerGroups(ctx context.Context, subs
 			item.RateMultiplier > subsiteMaxDBRateMultiplier {
 			return ErrSubsiteRateOutOfBounds
 		}
+		var existingPtr *SubsiteGroupConfig
+		if existingByGroup != nil {
+			if ec, exists := existingByGroup[item.GroupID]; exists {
+				copied := ec
+				existingPtr = &copied
+			}
+		}
+		resolvedDesc, resolvedHide := resolveOwnerGroupDescriptionFields(item.DescriptionPatch, item.Description, item.HideDescription, existingPtr)
 		cfg := &SubsiteGroupConfig{
-			SubsiteID:      subsite.ID,
-			GroupID:        item.GroupID,
-			Enabled:        item.Enabled,
-			DisplayName:    SanitizeSubsitePlainText(item.DisplayName, 120),
-			Description:    SanitizeSubsitePlainText(item.Description, 500),
-			RateMultiplier: item.RateMultiplier,
-			SortOrder:      item.SortOrder,
+			SubsiteID:       subsite.ID,
+			GroupID:         item.GroupID,
+			Enabled:         item.Enabled,
+			DisplayName:     SanitizeSubsitePlainText(item.DisplayName, 120),
+			Description:     resolvedDesc,
+			HideDescription: resolvedHide,
+			RateMultiplier:  item.RateMultiplier,
+			SortOrder:       item.SortOrder,
 		}
 		cfgs = append(cfgs, cfg)
-		if hasExistingSnapshot {
+		if hasExistingSnapshot && s.groupPriceChangeNotifier != nil {
 			if change, shouldNotify := computeSubsiteGroupPriceChange(subsite, target, existingByGroup, cfg, floor, 0); shouldNotify {
 				pendingPriceChanges = append(pendingPriceChanges, change)
 			}
@@ -2007,11 +2136,11 @@ func (s *SubsiteConsoleService) GetUserSubsiteBonusOverview(
 		return nil, err
 	}
 	if user == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
-		return nil, infraerrors.Forbidden("SUBSITE_USER_REQUIRED", "bonus wallet is not available for this account")
+		return nil, infraerrors.Forbidden("BONUS_WALLET_UNAVAILABLE", "bonus wallet is not available for this account")
 	}
 	subsiteID := *user.SubsiteID
 	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.ID > 0 && tenant.ID != subsiteID {
-		return nil, ErrRedeemCodeSubsiteMismatch
+		return nil, infraerrors.Forbidden("BONUS_WALLET_UNAVAILABLE", "bonus wallet is not available for this account")
 	}
 	wallet, err := bonusRepo.GetWallet(ctx, subsiteID, userID)
 	if err != nil {

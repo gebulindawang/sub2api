@@ -62,7 +62,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	ctx, releaseForwardSvc := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 		if inForwardHTTPStream && !hasEstimatedInputTokens && len(body) > 0 {
 			estimatedInputTokens, _ = estimateIncompleteResponsesInput(body)
-			requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+			requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
 			hasEstimatedInputTokens = true
 		}
 		clearForwardOwnedBodies()
@@ -731,6 +731,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			markPatchDelete("max_completion_tokens")
 		}
 		for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "prompt_cache_options"} {
+			if unsupportedField == "prompt_cache_options" && account.Platform == PlatformKimi {
+				// Kimi Responses API accepts prompt_cache_options (e.g. {"mode":"implicit","ttl":"1h"})
+				// to control prompt cache TTL and emit per-TTL Msh-Usage-Cache-Write-Tokens-* headers.
+				continue
+			}
 			if requestTop.Get(unsupportedField).Exists() {
 				markPatchDelete(unsupportedField)
 			}
@@ -1512,6 +1517,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			forwardResult := &OpenAIForwardResult{
 				RequestID:                     resp.Header.Get("x-request-id"),
+				UpstreamHeaders:               resp.Header,
 				ResponseID:                    responseID,
 				Usage:                         *usage,
 				Model:                         originalModel,
@@ -1617,7 +1623,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				// output: bill an estimate instead of dropping the output for free.
 				reqMaxOut := requestedMaxOutputTokens
 				if reqMaxOut <= 0 && len(body) > 0 {
-					reqMaxOut = extractRequestedMaxOutputTokens(body)
+					reqMaxOut = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
 				}
 				outputCap := resolveIncompleteOutputTokenCap(reqMaxOut, resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
 				applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
@@ -1631,8 +1637,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 					if usage == nil {
 						usage = &OpenAIUsage{}
 					}
-					outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
-					fillIncompleteStreamUsageWithCap(usage, nonStreamResult.incompleteOutputTokens, body, 0, false, outputCap, false)
+					outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
+					fillIncompleteStreamUsageWithCapForProtocol(usage, nonStreamResult.incompleteOutputTokens, body, 0, false, outputCap, false, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 					return buildForwardResult(), err
 				}
 				if nonStreamResult != nil && errors.Is(err, errOpenAIUpstreamWaitLimit) {
@@ -1650,7 +1656,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 						partialHasFinalOutput = nonStreamResult.hasFinalOutput
 					}
 					return newClientGoneOpenAIForwardResultWithPartial(
-						c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput,
+						c, account, body, originalModel, billingModel, upstreamModel, reasoningEffort, reqStream, startTime, partialUsage, partialOutputTokens, partialHasFinalOutput, resp.Header,
 					), clientErr
 				}
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {

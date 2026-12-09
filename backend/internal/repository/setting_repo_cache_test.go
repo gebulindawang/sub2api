@@ -203,3 +203,113 @@ func TestSettingRepositoryGetAllReturnsCopyAndCaches(t *testing.T) {
 	require.Equal(t, "two", second["b"])
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestSettingRepositoryGetMultipleBatchesRLockAndBumpsCacheVersion(t *testing.T) {
+	repo, mock := newSettingRepositorySQLMock(t)
+	v0 := repo.CacheVersion()
+
+	keys := []string{"site_name", "site_subtitle", "missing_key"}
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WithArgs("site_name", "site_subtitle", "missing_key").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "key", "value", "updated_at"}).
+			AddRow(1, "site_name", "Main Site", time.Unix(10, 0)).
+			AddRow(2, "site_subtitle", "Fast API", time.Unix(10, 0)))
+
+	// First GetMultiple populates positive and negative cache entries in one batch.
+	got, err := repo.GetMultiple(context.Background(), keys)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{
+		"site_name":     "Main Site",
+		"site_subtitle": "Fast API",
+	}, got)
+	require.Equal(t, v0, repo.CacheVersion(), "read-only cache fills must not bump CacheVersion")
+
+	// Concurrent reads hit the RWMutex cache with zero additional DB queries.
+	const readers = 16
+	var wg sync.WaitGroup
+	errs := make(chan error, readers)
+	for i := 0; i < readers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, readErr := repo.GetMultiple(context.Background(), keys)
+			if readErr != nil {
+				errs <- readErr
+				return
+			}
+			if res["site_name"] != "Main Site" || res["site_subtitle"] != "Fast API" {
+				errs <- &unexpectedSettingValue{got: res["site_name"]}
+				return
+			}
+			if _, exists := res["missing_key"]; exists {
+				errs <- &unexpectedSettingValue{got: "unexpected missing_key"}
+				return
+			}
+			errs <- nil
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for readErr := range errs {
+		require.NoError(t, readErr)
+	}
+
+	// Write path via InvalidateKeys bumps CacheVersion monotonically and clears cached values.
+	repo.InvalidateKeys("site_name")
+	v1 := repo.CacheVersion()
+	require.Greater(t, v1, v0)
+
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WithArgs("site_name").
+		WillReturnRows(settingRows(1, "site_name", "Renamed Site"))
+
+	gotAfter, err := repo.GetMultiple(context.Background(), keys)
+	require.NoError(t, err)
+	require.Equal(t, "Renamed Site", gotAfter["site_name"])
+	require.Equal(t, "Fast API", gotAfter["site_subtitle"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSettingRepositoryInvalidateAllClearsKeyAndAllCacheAndBumpsVersion(t *testing.T) {
+	repo, mock := newSettingRepositorySQLMock(t)
+	ctx := context.Background()
+
+	// Warm both keyCache and allCache.
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WithArgs("site_name").
+		WillReturnRows(settingRows(1, "site_name", "Old Name"))
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "key", "value", "updated_at"}).
+			AddRow(1, "site_name", "Old Name", time.Unix(10, 0)))
+
+	val, err := repo.GetValue(ctx, "site_name")
+	require.NoError(t, err)
+	require.Equal(t, "Old Name", val)
+
+	all, err := repo.GetAll(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Old Name", all["site_name"])
+
+	vBefore := repo.CacheVersion()
+
+	// InvalidateAll must clear both caches and bump CacheVersion atomically.
+	repo.InvalidateAll()
+	require.Greater(t, repo.CacheVersion(), vBefore)
+
+	// Subsequent reads must hit the database rather than returning stale cached values.
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WithArgs("site_name").
+		WillReturnRows(settingRows(1, "site_name", "Remote Updated Name"))
+	mock.ExpectQuery(`SELECT .* FROM "settings"`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "key", "value", "updated_at"}).
+			AddRow(1, "site_name", "Remote Updated Name", time.Unix(20, 0)))
+
+	valAfter, err := repo.GetValue(ctx, "site_name")
+	require.NoError(t, err)
+	require.Equal(t, "Remote Updated Name", valAfter)
+
+	allAfter, err := repo.GetAll(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "Remote Updated Name", allAfter["site_name"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}

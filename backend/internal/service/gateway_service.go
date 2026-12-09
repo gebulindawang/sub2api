@@ -744,6 +744,9 @@ type ForwardResult struct {
 	FixedToolBilling          bool // tool surcharges use DeepSeek tool pricing & tool multiplier; model tokens retain their multiplier
 	AudioUsage                *AudioUsage
 	OCRPages                  int
+	// noOutputExpected 标记天然无文本输出 token 的非生成类动作（如 Gemini countTokens / embedContent），
+	// 防止其被归类为 RequestTypeUpstreamZeroOutput。
+	noOutputExpected bool
 }
 
 // GatewayFailureStage identifies which request stage failed. The zero value is
@@ -794,6 +797,7 @@ type UpstreamFailoverError struct {
 	ForceCacheBilling        bool          // Antigravity 粘性会话切换时设为 true
 	RetryableOnSameAccount   bool          // 临时性错误（如 Google 间歇性 400、空响应），应在同一账号上重试 N 次再切换
 	SameAccountRetryDelay    time.Duration // 同账号重试的最小间隔；零值使用 handler 默认值
+	UpstreamRetryAfter       time.Duration // 上游原始 Retry-After 建议时长（未截断），用于决策与可观测日志
 	SameAccountRetryDeadline time.Time     // 同账号重试截止时间；零值表示仅受 retryLimit 限制
 	SameAccountRetryMax      int           // 可选的错误级同账号重试上限，低于 handler 默认预算时优先采用
 	RequestScopedTransient   bool          // 故障因素与账号无关（如上游按客户端身份/模型容量降载）：可同账号重试，但不得据此对账号做临时封禁
@@ -825,6 +829,17 @@ type UpstreamFailoverError struct {
 	// AnthropicPassthrough 记录本次上游 HTTP 错误来自 Anthropic API Key 透传账号，
 	// 供 failover 耗尽时在分组未开启错误脱敏的前提下原样回传上游 JSON 错误体。
 	AnthropicPassthrough bool
+	// Cause optionally retains an underlying sentinel error (such as
+	// ErrUpstreamContextCanceled) for errors.Is inspection without altering
+	// legacy Error() formatting.
+	Cause error
+}
+
+func (e *UpstreamFailoverError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
 }
 
 func (e *UpstreamFailoverError) Error() string {
@@ -894,37 +909,38 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 
 // GatewayService handles API gateway operations
 type GatewayService struct {
-	accountRepo           AccountRepository
-	groupRepo             GroupRepository
-	usageLogRepo          UsageLogRepository
-	usageBillingRepo      UsageBillingRepository
-	userRepo              UserRepository
-	userSubRepo           UserSubscriptionRepository
-	userGroupRateRepo     UserGroupRateRepository
-	cache                 GatewayCache
-	digestStore           *DigestSessionStore
-	cfg                   *config.Config
-	schedulerSnapshot     *SchedulerSnapshotService
-	routeQuality          *GroupRouteQualityCache
-	billingService        *BillingService
-	rateLimitService      *RateLimitService
-	billingCacheService   *BillingCacheService
-	authCacheInvalidator  atomic.Pointer[APIKeyAuthCacheInvalidator]
-	identityService       *IdentityService
-	httpUpstream          HTTPUpstream
-	deferredService       *DeferredService
-	concurrencyService    *ConcurrencyService
-	claudeTokenProvider   *ClaudeTokenProvider
-	sessionLimitCache     SessionLimitCache // 会话数量限制缓存（Anthropic OAuth/SetupToken 及显式 max_sessions 的 API Key）
-	rpmCache              RPMCache          // RPM 计数缓存（Anthropic OAuth/SetupToken）
-	userGroupRateResolver *userGroupRateResolver
-	userGroupRateCache    *gocache.Cache
-	userGroupRateSF       singleflight.Group
-	modelsListCache       *gocache.Cache
-	modelsListCacheTTL    time.Duration
-	modelsListSF          singleflight.Group
-	platformsListCache    *gocache.Cache
-	platformsListCacheTTL time.Duration
+	accountRepo                AccountRepository
+	groupRepo                  GroupRepository
+	usageLogRepo               UsageLogRepository
+	usageBillingRepo           UsageBillingRepository
+	userRepo                   UserRepository
+	userSubRepo                UserSubscriptionRepository
+	userGroupRateRepo          UserGroupRateRepository
+	cache                      GatewayCache
+	digestStore                *DigestSessionStore
+	cfg                        *config.Config
+	schedulerSnapshot          *SchedulerSnapshotService
+	routeQuality               *GroupRouteQualityCache
+	billingService             *BillingService
+	rateLimitService           *RateLimitService
+	billingCacheService        *BillingCacheService
+	authCacheInvalidator       atomic.Pointer[APIKeyAuthCacheInvalidator]
+	identityService            *IdentityService
+	httpUpstream               HTTPUpstream
+	deferredService            *DeferredService
+	concurrencyService         *ConcurrencyService
+	claudeTokenProvider        *ClaudeTokenProvider
+	sessionLimitCache          SessionLimitCache // 会话数量限制缓存（Anthropic OAuth/SetupToken 及显式 max_sessions 的 API Key）
+	rpmCache                   RPMCache          // RPM 计数缓存（Anthropic OAuth/SetupToken）
+	userGroupRateResolver      *userGroupRateResolver
+	userGroupRateCache         *gocache.Cache
+	userGroupRateSF            singleflight.Group
+	modelsListCache            *gocache.Cache
+	modelsListCacheTTL         time.Duration
+	modelsListSF               singleflight.Group
+	modelAvailabilityDiagCache modelAvailabilityDiagnosisCache
+	platformsListCache         *gocache.Cache
+	platformsListCacheTTL      time.Duration
 	// usageQuotaFlushSF coalesces best-effort platform-quota persistence. Redis
 	// remains the request-time source; the durable write is intentionally bounded
 	// and cannot create one goroutine/transaction per completed request.

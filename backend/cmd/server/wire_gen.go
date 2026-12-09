@@ -234,7 +234,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	adminAccountRepository := repository.NewAdminAccountRepository(client, db, schedulerCache)
 	proxyExitInfoProber := repository.NewProxyExitInfoProber(configConfig)
 	proxyLatencyCache := repository.NewProxyLatencyCache(redisClient)
-	adminService := service.ProvideAdminService(configConfig, userRepository, adminGroupRepository, adminAccountRepository, proxyRepository, apiKeyRepository, redeemCodeRepository, userGroupRateRepository, userRPMCache, billingCacheService, proxyExitInfoProber, proxyLatencyCache, apiKeyAuthCacheInvalidator, client, settingService, subscriptionService, userSubscriptionRepository, privacyClientFactory, openAIGatewayService, affiliateService, compositeModelRouteRepository, compositeRouteResolver, channelService, subsiteService, teamRepository)
+	adminService := service.ProvideAdminService(configConfig, userRepository, adminGroupRepository, adminAccountRepository, proxyRepository, apiKeyRepository, redeemCodeRepository, userGroupRateRepository, userRPMCache, billingCacheService, proxyExitInfoProber, proxyLatencyCache, apiKeyAuthCacheInvalidator, client, settingService, subscriptionService, userSubscriptionRepository, privacyClientFactory, openAIGatewayService, affiliateService, compositeModelRouteRepository, compositeRouteResolver, channelService, subsiteService, teamRepository, serviceUserPlatformQuotaRepository)
 	groupWatchService := service.ProvideGroupWatchService(groupWatchRepository, channelMonitorV2Repository, apiKeyService, settingRepository, notificationEmailService, adminService)
 	groupWatchHandler := handler.NewGroupWatchHandler(groupWatchService)
 	dashboardAggregationRepository := repository.NewDashboardAggregationRepository(db)
@@ -337,7 +337,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	subsiteSecurityVersionStore := repository.NewSubsiteSecurityVersionStore(redisClient)
 	subsiteSecurityService := service.ProvideSubsiteSecurityService(subsiteSecurityRepository, subsiteService, settingService, emailService, turnstileService, aliyunCaptchaService, subsiteSecurityVersionStore)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, groupRepository, accountTestService, settingService, leaderLockCache, db, accountOpsService, emailService, subsiteService, userRepository)
-	subsiteConsoleService := service.ProvideSubsiteConsoleService(subsiteService, userRepository, apiKeyRepository, announcementService, authService, emailService, totpService, billingCacheService, apiKeyAuthCacheInvalidator, settingService, subsiteSecurityService, groupWatchService, accountRepository, groupRepository, schedulerSnapshotService, accountTestService, upstreamBillingProbeService, rateLimitService, paymentService)
+	subsiteConsoleService := service.ProvideSubsiteConsoleService(subsiteService, userRepository, apiKeyRepository, announcementService, authService, emailService, totpService, billingCacheService, apiKeyAuthCacheInvalidator, settingService, subsiteSecurityService, groupWatchService, accountRepository, groupRepository, schedulerSnapshotService, accountTestService, upstreamBillingProbeService, rateLimitService, paymentService, concurrencyService)
 	subsiteHandler := admin.NewSubsiteHandler(subsiteConsoleService)
 	teamHandler := admin.NewTeamHandler(teamService, usageService)
 	ollamaCloudUsageService := service.ProvideOllamaCloudUsageService(accountRepository, httpUpstream, settingService, secretEncryptor, configConfig, leaderLockCache, db)
@@ -373,7 +373,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	handlerPaymentHandler := handler.ProvidePaymentHandler(paymentService, paymentConfigService, invoiceService, configConfig)
 	paymentWebhookHandler := handler.ProvidePaymentWebhookHandler(paymentService, registry, invoiceService)
 	availableChannelHandler := handler.NewAvailableChannelHandler(channelService, apiKeyService, settingService)
-	modelPlazaService := service.ProvideModelPlazaService(channelRepository, groupRepository, pricingService, billingService, modelPricingResolver, gatewayService)
+	modelPlazaService := service.ProvideModelPlazaService(channelRepository, groupRepository, pricingService, billingService, modelPricingResolver, gatewayService, channelService, adminService, subsiteService)
 	modelPlazaHandler := handler.NewModelPlazaHandler(modelPlazaService, apiKeyService, settingService, groupQualityCheckService)
 	imageTaskStore := repository.NewImageTaskStore(redisClient)
 	imageTaskService := service.ProvideImageTaskService(imageTaskStore, imageStorageSettingService)
@@ -387,11 +387,15 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	batchImageCleanupService := service.ProvideBatchImageCleanupService(batchImageRepository, accountRepository, configConfig)
 	batchImageHandler := handler.ProvideBatchImageHandler(batchImagePublicService, batchImageDownloadService, batchImageCleanupService, openAIGatewayHandler)
 	cnProviderBalanceCheckService := service.ProvideCNProviderBalanceCheckService(accountRepository, cnProviderBalanceService, cnProviderQuotaService, configConfig)
-	userBarkService := provideNotificationRuntime(db, secretEncryptor, redisClient, balanceNotifyService, cnProviderBalanceCheckService, groupWatchService, userService, upstreamBillingProbeService)
-	mainLocalCryptoRuntime := provideLocalCryptoRuntime(configConfig, db, client, settingService, paymentService, userBarkService, totpService, emailService, redisClient)
+	mainNotificationRuntime := provideNotificationRuntime(db, secretEncryptor, redisClient, settingService, subsiteService, balanceNotifyService, cnProviderBalanceCheckService, groupWatchService, userService, upstreamBillingProbeService)
+	userBarkService := mainNotificationRuntime.Bark
+	pushAdapter := mainNotificationRuntime.Push
+	mainLocalCryptoRuntime := provideLocalCryptoRuntime(configConfig, db, client, settingService, paymentService, userBarkService, pushAdapter, totpService, emailService, redisClient)
 	cryptoHandler := mainLocalCryptoRuntime.CryptoHandler
 	cryptoDepositHandler := mainLocalCryptoRuntime.CryptoDepositHandler
 	userBarkHandler := handler.NewUserBarkHandler(userBarkService, totpService, configConfig)
+	userWebhookService := mainNotificationRuntime.Webhooks
+	userWebhookNotifyHandler := handler.NewUserWebhookNotifyHandler(userWebhookService, configConfig)
 	keyRotationRiskAckRepository := repository.NewKeyRotationRiskAckRepository(db)
 	keyRotationRiskAckService := service.NewKeyRotationRiskAckService(keyRotationRiskAckRepository, settingService)
 	keyRotationGateService := service.NewKeyRotationGateService(apiKeyService, configConfig, keyRotationRiskAckService)
@@ -405,7 +409,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	teamAPIKeyHandler := handler.ProvideTeamAPIKeyHandler(apiKeyService, apiKeySecretService, apiKeyVerificationService)
 	idempotencyCleanupService := service.ProvideIdempotencyCleanupService(idempotencyRepository, configConfig)
 	openAIQuotaAutoResetService := service.ProvideOpenAIQuotaAutoResetService(accountRepository, openAIQuotaService, rateLimitService, idempotencyCoordinator, auditLogService, settingService, leaderLockCache)
-	handlers := handler.ProvideHandlers(authHandler, userHandler, apiKeyHandler, usageHandler, redeemHandler, subscriptionHandler, announcementHandler, ticketHandler, channelMonitorUserHandler, channelMonitorV2Handler, vendorStatusHandler, groupWatchHandler, adminHandlers, gatewayHandler, openAIGatewayHandler, handlerSettingHandler, totpHandler, passkeyHandler, handlerPaymentHandler, paymentWebhookHandler, availableChannelHandler, modelPlazaHandler, asyncImageHandler, batchImageHandler, cryptoHandler, cryptoDepositHandler, userBarkHandler, keyRotationHandler, ipWhitelistAssistHandler, handlerSubsiteHandler, subsiteAdminHandler, handlerTeamHandler, teamAPIKeyHandler, idempotencyCoordinator, idempotencyCleanupService, openAIQuotaAutoResetService)
+	handlers := handler.ProvideHandlers(authHandler, userHandler, apiKeyHandler, usageHandler, redeemHandler, subscriptionHandler, announcementHandler, ticketHandler, channelMonitorUserHandler, channelMonitorV2Handler, vendorStatusHandler, groupWatchHandler, adminHandlers, gatewayHandler, openAIGatewayHandler, handlerSettingHandler, totpHandler, passkeyHandler, handlerPaymentHandler, paymentWebhookHandler, availableChannelHandler, modelPlazaHandler, asyncImageHandler, batchImageHandler, cryptoHandler, cryptoDepositHandler, userBarkHandler, userWebhookNotifyHandler, keyRotationHandler, ipWhitelistAssistHandler, handlerSubsiteHandler, subsiteAdminHandler, handlerTeamHandler, teamAPIKeyHandler, idempotencyCoordinator, idempotencyCleanupService, openAIQuotaAutoResetService)
 	jwtAuthMiddleware := middleware.ProvideJWTAuthMiddleware(authService, userService, settingService, auditLogService, userPersonalAPIKeyService, redisClient)
 	optionalJWTAuthMiddleware := middleware.ProvideOptionalJWTAuthMiddleware(authService, userService, settingService, auditLogService, userPersonalAPIKeyService, redisClient)
 	adminAuthMiddleware := middleware.NewAdminAuthMiddleware(authService, userService, settingService, auditLogService, configConfig)
@@ -438,7 +442,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	userPlatformQuotaUsageFlusher := service.ProvideUserPlatformQuotaUsageFlusher(configConfig, billingCache, serviceUserPlatformQuotaRepository, timingWheelService)
 	apiKeyDatacenterAutoBlockService := service.ProvideAPIKeyDatacenterAutoBlockService(apiKeyService, leaderLockCache, db)
 	subsiteCommissionThawWorker := service.ProvideSubsiteCommissionThawWorker(subsiteRepository, leaderLockCache, db)
-	v := provideCleanup(handlers, settingService, client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, balancePreauthorizationRecoveryWorker, usageBalanceSettlementWorker, liveBalanceAdjustmentOutboxWorker, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, cryptopayService, channelMonitorRunner, channelMonitorV2Aggregator, vendorStatusService, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, modelWhitelistAutoSyncService, apiKeyDatacenterAutoBlockService, ollamaCloudUsageService, auditLogService, openAIQuotaAutoResetService, promptService, pluginManager, subsiteService, subsiteCommissionThawWorker)
+	v := provideCleanup(handlers, settingService, client, redisClient, opsMetricsCollector, opsAggregationService, opsAlertEvaluatorService, opsCleanupService, opsScheduledReportService, opsSystemLogSink, opsService, opsIngressRejectAggregator, apiKeyService, authCacheInvalidationWorker, schedulerSnapshotService, tokenRefreshService, accountExpiryService, cnProviderBalanceCheckService, openAICodexVersionSyncService, proxyExpiryService, subscriptionExpiryService, usageCleanupService, idempotencyCleanupService, batchImageCleanupService, batchImageWorkerRuntime, pricingService, emailQueueService, billingCacheService, usageRecordWorkerPool, balancePreauthorizationRecoveryWorker, usageBalanceSettlementWorker, liveBalanceAdjustmentOutboxWorker, subscriptionService, oAuthService, openAIOAuthService, geminiOAuthService, antigravityOAuthService, grokOAuthService, openAIGatewayService, scheduledTestRunnerService, backupService, paymentOrderExpiryService, cryptopayService, channelMonitorRunner, channelMonitorV2Aggregator, vendorStatusService, userPlatformQuotaUsageFlusher, upstreamBillingProbeService, modelWhitelistAutoSyncService, apiKeyDatacenterAutoBlockService, ollamaCloudUsageService, auditLogService, openAIQuotaAutoResetService, promptService, contentModerationService, pluginManager, subsiteService, subsiteCommissionThawWorker)
 	application := &Application{
 		Server:        httpServer,
 		PromptAudit:   promptService,
@@ -534,6 +538,7 @@ func provideCleanup(
 	auditLog *service.AuditLogService,
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
+	contentModeration *service.ContentModerationService,
 	pluginManager *service.PluginManager,
 	subsiteService *service.SubsiteService,
 	subsiteThawWorker *service.SubsiteCommissionThawWorker,
@@ -623,6 +628,12 @@ func provideCleanup(
 			{"PromptAuditService", func() error {
 				if promptAudit != nil {
 					return promptAudit.Shutdown(ctx)
+				}
+				return nil
+			}},
+			{"ContentModerationService", func() error {
+				if contentModeration != nil {
+					contentModeration.Stop()
 				}
 				return nil
 			}},

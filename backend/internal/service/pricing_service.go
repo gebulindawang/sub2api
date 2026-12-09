@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
@@ -239,9 +240,16 @@ var (
 	}
 )
 
+// tokenPriceOverrides tracks explicit nonnegative rates from pricing.override_file.
+// Keeping provenance with the parsed card avoids rereading the file on billing hot paths.
+type tokenPriceOverrides struct {
+	input, output, cacheRead bool
+}
+
 // LiteLLMModelPricing LiteLLM价格数据结构
 // 只保留我们需要的字段，使用指针来处理可能缺失的值
 type LiteLLMModelPricing struct {
+	priceOverrides                  tokenPriceOverrides
 	CacheStorageCostPerTokenPerHour float64 `json:"cache_storage_cost_per_token_per_hour"`
 	InputCostPerToken               float64 `json:"input_cost_per_token"`
 	InputCostPerTokenExplicit       bool    `json:"-"`
@@ -360,19 +368,32 @@ type PricingService struct {
 	imageFallbackLoggedCount atomic.Int32
 
 	// 停止信号
-	stopCh chan struct{}
-	wg     sync.WaitGroup
+	stopCh     chan struct{}
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
 }
 
 // NewPricingService 创建价格服务
 func NewPricingService(cfg *config.Config, remoteClient PricingRemoteClient) *PricingService {
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	s := &PricingService{
 		cfg:          cfg,
 		remoteClient: remoteClient,
 		pricingData:  make(map[string]*LiteLLMModelPricing),
 		stopCh:       make(chan struct{}),
+		stopCtx:      stopCtx,
+		stopCancel:   stopCancel,
 	}
 	return s
+}
+
+func (s *PricingService) backgroundContext() context.Context {
+	if s != nil && s.stopCtx != nil {
+		return s.stopCtx
+	}
+	return context.Background()
 }
 
 // Initialize 初始化价格服务
@@ -406,13 +427,26 @@ func (s *PricingService) Initialize() error {
 	// 启动定时更新
 	s.startUpdateScheduler()
 
-	logger.LegacyPrintf("service.pricing", "[Pricing] Service initialized with %d models", len(s.pricingData))
+	s.mu.RLock()
+	modelCount := len(s.pricingData)
+	s.mu.RUnlock()
+	logger.LegacyPrintf("service.pricing", "[Pricing] Service initialized with %d models", modelCount)
 	return nil
 }
 
 // Stop 停止价格服务
 func (s *PricingService) Stop() {
-	close(s.stopCh)
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.stopCancel != nil {
+			s.stopCancel()
+		}
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
 	s.wg.Wait()
 	logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Service stopped")
 }
@@ -482,25 +516,14 @@ func (s *PricingService) checkAndUpdatePricing() error {
 		return s.downloadPricingData()
 	}
 
-	// 如果配置了哈希URL，通过远程哈希检查是否有更新
+	// 如果配置了哈希URL，通过远程哈希检查是否有更新。本地文件已加载，服务已可用，
+	// 校验放到后台做（带超时与优雅退出）：远端慢或不通时不挡冷启动与蓝绿健康检查。
 	if strings.TrimSpace(s.cfg.Pricing.HashURL) != "" {
-		remoteHash, err := s.fetchRemoteHash()
-		if err != nil {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash on startup: %v", err)
-			return nil // 已加载本地文件，哈希获取失败不影响启动
-		}
-
-		s.mu.RLock()
-		localHash := s.localHash
-		s.mu.RUnlock()
-
-		if localHash == "" || remoteHash != localHash {
-			logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs on startup (local=%s remote=%s), downloading...",
-				localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
-			if err := s.downloadPricingData(); err != nil {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Download failed, using existing file: %v", err)
-			}
-		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.checkRemoteHashOnStartup()
+		}()
 		return nil
 	}
 
@@ -739,6 +762,40 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 	return fmt.Errorf("custom pricing files changed during reload")
 }
 
+// checkRemoteHashOnStartup 启动后在后台比对远程哈希，不同则下载；失败只记日志，沿用已加载的本地文件。
+func (s *PricingService) checkRemoteHashOnStartup() {
+	bgCtx := s.backgroundContext()
+	if bgCtx.Err() != nil {
+		return
+	}
+	remoteHash, err := s.fetchRemoteHashWithContext(bgCtx)
+	if err != nil {
+		if bgCtx.Err() != nil {
+			return
+		}
+		logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash on startup: %v", err)
+		return
+	}
+	if bgCtx.Err() != nil {
+		return
+	}
+
+	s.mu.RLock()
+	localHash := s.localHash
+	s.mu.RUnlock()
+
+	if localHash == "" || remoteHash != localHash {
+		logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs on startup (local=%s remote=%s), downloading...",
+			localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
+		if err := s.downloadPricingData(); err != nil {
+			if bgCtx.Err() != nil {
+				return
+			}
+			logger.LegacyPrintf("service.pricing", "[Pricing] Download failed, using existing file: %v", err)
+		}
+	}
+}
+
 // downloadPricingData 从远程下载价格数据（强制全量拉取，不附带 If-None-Match）
 func (s *PricingService) downloadPricingData() error {
 	return s.downloadPricingDataWithCondition(false)
@@ -762,14 +819,14 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 	}
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloading from %s", remoteURL)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(s.backgroundContext(), 30*time.Second)
 	defer cancel()
 
 	// 获取远程哈希（用于同步锚点，不作为完整性校验）
 	var remoteHash string
 	hasHashURL := strings.TrimSpace(s.cfg.Pricing.HashURL) != ""
 	if hasHashURL {
-		remoteHash, err = s.fetchRemoteHash()
+		remoteHash, err = s.fetchRemoteHashWithContext(ctx)
 		if err != nil {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Failed to fetch remote hash (continuing): %v", err)
 		}
@@ -851,10 +908,10 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 		bodySaved = true
 	}
 
-	// 使用远程哈希作为同步锚点，防止重复下载
-	// 当远程哈希不可用时，回退到数据本身的哈希
+	// 只有远程哈希与下载正文一致时才将其作为同步锚点。
+	// 不匹配时保留正文哈希，让下一轮同步重试，避免旧数据被误标为最新。
 	syncHash := dataHashStr
-	if remoteHash != "" {
+	if strings.EqualFold(remoteHash, dataHashStr) {
 		syncHash = remoteHash
 	}
 	hashFile := s.getHashFilePath()
@@ -918,7 +975,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 			rawData[modelName] = corrected
 		}
 	}
-	rawData = s.applyPricingOverrides(rawData)
+	rawData, priceOverrides := s.applyPricingOverrides(rawData)
 
 	result := make(map[string]*LiteLLMModelPricing)
 	var orphanCacheTiers, lopsidedLadders []string
@@ -961,6 +1018,7 @@ func (s *PricingService) parsePricingData(body []byte) (map[string]*LiteLLMModel
 		}
 
 		pricing := &LiteLLMModelPricing{
+			priceOverrides:        priceOverrides[modelName],
 			LiteLLMProvider:       entry.LiteLLMProvider,
 			Mode:                  entry.Mode,
 			SupportsPromptCaching: entry.SupportsPromptCaching,
@@ -1217,12 +1275,13 @@ func warnOrphanCacheTierFields(entries []string) {
 // 文件的解析都经过 parsePricingData，因此 override 是最高优先级的数据源。这里只修补
 // 已存在的条目：目录/回退里都没有的模型由 mergeOverrideOnlyModels 在两层数据合并后
 // 统一并入——若在此处抢先建条目，纯 override 条目会挡住回退文件中同名完整条目的合并。
-func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) map[string]json.RawMessage {
+func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessage) (map[string]json.RawMessage, map[string]tokenPriceOverrides) {
 	overrides := s.loadPricingOverrideEntries()
 	if len(overrides) == 0 {
-		return rawData
+		return rawData, nil
 	}
 	exactApplied := make(map[string]bool, len(overrides))
+	priceOverrides := make(map[string]tokenPriceOverrides, len(overrides))
 	for name, patch := range overrides {
 		base, ok := rawData[name]
 		if !ok {
@@ -1235,6 +1294,7 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 		}
 		rawData[name] = merged
 		exactApplied[name] = true
+		priceOverrides[name] = tokenPriceOverridesFromPatch(patch)
 	}
 	// 大小写无关的回退匹配：例如 models.dev 归一化键为 minimax-m2.7 而 fallback 键为 MiniMax-M2.7，
 	// 确保 null 删除字段在回退层合并时保持最高权威，不被未打补丁的回退条目复活。
@@ -1265,9 +1325,43 @@ func (s *PricingService) applyPricingOverrides(rawData map[string]json.RawMessag
 				break
 			}
 			rawData[target] = merged
+			priceOverrides[target] = mergeTokenPriceOverridesFromPatch(priceOverrides[target], patch)
 		}
 	}
-	return rawData
+	return rawData, priceOverrides
+}
+
+func tokenPriceOverridesFromPatch(patch json.RawMessage) tokenPriceOverrides {
+	return mergeTokenPriceOverridesFromPatch(tokenPriceOverrides{}, patch)
+}
+
+func mergeTokenPriceOverridesFromPatch(base tokenPriceOverrides, patch json.RawMessage) tokenPriceOverrides {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(patch, &fields) != nil {
+		return base
+	}
+	applyField := func(cur bool, field string) bool {
+		raw, ok := fields[field]
+		if !ok {
+			return cur
+		}
+		var rate *float64
+		if json.Unmarshal(raw, &rate) != nil {
+			return cur
+		}
+		if rate == nil {
+			return false
+		}
+		if isValidPricingFloatPtr(rate) {
+			return true
+		}
+		return cur
+	}
+	return tokenPriceOverrides{
+		input:     applyField(base.input, "input_cost_per_token"),
+		output:    applyField(base.output, "output_cost_per_token"),
+		cacheRead: applyField(base.cacheRead, "cache_read_input_token_cost"),
+	}
 }
 
 // loadPricingOverrideEntries 读取 override 文件的原始条目。未配置返回 nil；
@@ -1628,6 +1722,10 @@ func (s *PricingService) useFallbackPricing() error {
 
 // fetchRemoteHash 从远程获取哈希值
 func (s *PricingService) fetchRemoteHash() (string, error) {
+	return s.fetchRemoteHashWithContext(s.backgroundContext())
+}
+
+func (s *PricingService) fetchRemoteHashWithContext(parent context.Context) (string, error) {
 	hashURL, err := s.validatePricingURL(s.cfg.Pricing.HashURL)
 	if err != nil {
 		return "", err
@@ -1636,7 +1734,10 @@ func (s *PricingService) fetchRemoteHash() (string, error) {
 		return "", fmt.Errorf("pricing remote client is nil")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 	defer cancel()
 
 	hash, err := s.remoteClient.FetchHashText(ctx, hashURL)
@@ -2522,9 +2623,17 @@ func canonicalPricingProviderName(provider string) string {
 // LiteLLMProvider matches the given provider string (case-insensitive).
 // The returned slice is sorted alphabetically.
 func (s *PricingService) ListModelNamesByProvider(provider string) []string {
+	return s.ListModelNamesForPlatform("", provider)
+}
+
+// ListModelNamesForPlatform returns sorted catalog names for channel pricing sync.
+// For Antigravity, this also includes cataloged Gemini models present in
+// domain.DefaultAntigravityModelMapping regardless of their LiteLLM provider label.
+func (s *PricingService) ListModelNamesForPlatform(platform, provider string) []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	normalizedPlatform := strings.ToLower(strings.TrimSpace(platform))
 	target := canonicalPricingProviderName(provider)
 	names := make([]string, 0)
 	for name, p := range s.pricingData {
@@ -2533,6 +2642,14 @@ func (s *PricingService) ListModelNamesByProvider(provider string) []string {
 		}
 		if canonicalPricingProviderName(p.LiteLLMProvider) == target {
 			names = append(names, name)
+			continue
+		}
+		// Antigravity also routes Gemini models. Their catalog entries can
+		// carry different provider labels (e.g. Gemini or Vertex AI).
+		if normalizedPlatform == domain.PlatformAntigravity && strings.HasPrefix(name, "gemini-") {
+			if _, supported := domain.DefaultAntigravityModelMapping[name]; supported {
+				names = append(names, name)
+			}
 		}
 	}
 	sort.Strings(names)

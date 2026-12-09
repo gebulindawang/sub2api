@@ -135,8 +135,8 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 			if errors.Is(err, errOpenAIRequestNotSent) {
 				return nil, clientErr
 			}
-			return newClientGoneOpenAIForwardResult(
-				c, account, anthropicBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime,
+			return newClientGoneOpenAIForwardResultForProtocol(
+				c, account, anthropicBody, originalModel, billingModel, upstreamModel, reasoningEffort, clientStream, startTime, incompleteProtocolAnthropic,
 			), clientErr
 		}
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, true)
@@ -178,7 +178,7 @@ func (s *OpenAIGatewayService) forwardChatCompletionsViaNativeAnthropic(
 		return nil, fmt.Errorf("upstream error: %d %s", resp.StatusCode, upstreamMsg)
 	}
 
-	stashCompatUpstreamRequestBody(c, account, anthropicBody)
+	stashCompatUpstreamRequestBodyForProtocol(c, account, anthropicBody, incompleteProtocolAnthropic)
 	if clientStream {
 		ctx, releaseNativeCC := PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			body = nil
@@ -231,7 +231,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 	defer pump.stop()
 
 	logReadErr := func(err error) {
-		if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, io.EOF) && !isGinClientContextErrorMatch(c, err) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai cc via native anthropic buffered: read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -314,12 +314,15 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 					finalResp.Usage.Merge(*event.Usage)
 				}
 			}
-			if event.Delta != nil && finalResp != nil {
-				if event.Delta.StopReason != "" {
-					finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
-				}
-				if event.Delta.StopDetails != nil {
-					finalResp.StopDetails = event.Delta.StopDetails
+			if event.Delta != nil {
+				usage.noteStopReason(event.Delta.StopReason)
+				if finalResp != nil {
+					if event.Delta.StopReason != "" {
+						finalResp.StopReason = apicompat.AnthropicStopReasonPtr(event.Delta.StopReason)
+					}
+					if event.Delta.StopDetails != nil {
+						finalResp.StopDetails = event.Delta.StopDetails
+					}
 				}
 			}
 		}
@@ -370,6 +373,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		}
 	}
 
+	clientGone := isGinClientStreamDisconnect(c, false, watch.Gone())
 	result := &OpenAIForwardResult{
 		RequestID: requestID, UpstreamHeaders: resp.Header,
 		Usage: claudeUsageToOpenAIUsage(&usage), SearchCount: usage.WebSearchRequests,
@@ -377,7 +381,7 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		Model:                    originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
 		UpstreamEndpoint: "/v1/messages", ReasoningEffort: reasoningEffort,
 		Stream: false, Duration: time.Since(startTime),
-		ClientDisconnect: watch.Gone(),
+		ClientDisconnect: clientGone,
 	}
 	if outcome.failed {
 		message := sanitizeUpstreamErrorMessage(extractOpenAISSEErrorMessage(outcome.source))
@@ -385,7 +389,11 @@ func (s *OpenAIGatewayService) handleCCBufferedFromNativeAnthropic(
 		MarkResponseCommitted(c)
 		return result, fmt.Errorf("upstream response failed: %s", message)
 	}
-	if watch.Gone() && !sawMessageStop {
+	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
+		applyAnthropicNativeIncompleteUsage(c, result, &tally, "cc_native_anthropic_buffered", originalModel, requestID, clientGone, errOpenAISSEPanic)
+		return result, errOpenAISSEPanic
+	}
+	if clientGone && !sawMessageStop {
 		replaceUpTo := 0
 		if !tally.sawFinalOutput {
 			replaceUpTo = result.Usage.OutputTokens
@@ -519,7 +527,7 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	defer pump.stop()
 
 	logReadErr := func(err error) {
-		if !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, io.EOF) && !isGinClientContextErrorMatch(c, err) && !errors.Is(err, context.DeadlineExceeded) {
 			logger.L().Warn("openai cc via native anthropic stream: read error",
 				zap.Error(err),
 				zap.String("request_id", requestID),
@@ -581,8 +589,13 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 			}
 			sawMessageStop = true
 		}
-		if event.Type == "message_delta" && event.Usage != nil {
-			mergeAnthropicUsage(&usage, *event.Usage)
+		if event.Type == "message_delta" {
+			if event.Usage != nil {
+				mergeAnthropicUsage(&usage, *event.Usage)
+			}
+			if event.Delta != nil {
+				usage.noteStopReason(event.Delta.StopReason)
+			}
 		}
 		if event.Type == "message_start" && event.Message != nil {
 			mergeAnthropicUsage(&usage, event.Message.Usage)
@@ -673,7 +686,12 @@ func (s *OpenAIGatewayService) handleCCStreamingFromNativeAnthropic(
 	if outcome.failed {
 		return resultWithUsage(), writeCompatUpstreamStreamError(c, "chat", originalModel, outcome.source)
 	}
-	if gone := clientDisconnected || watch.Gone(); gone && !sawMessageStop {
+	if errors.Is(readErr, errOpenAISSEPanic) && !sawMessageStop {
+		res := resultWithUsage()
+		applyAnthropicNativeIncompleteUsage(c, res, &tally, "cc_native_anthropic_stream", originalModel, requestID, clientDisconnected || watch.Gone(), errOpenAISSEPanic)
+		return res, errOpenAISSEPanic
+	}
+	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); gone && !sawMessageStop {
 		res := resultWithUsage()
 		replaceUpTo := 0
 		if !tally.sawFinalOutput {

@@ -796,11 +796,6 @@ func (r *usageLogRepository) getModelStatsWithFiltersBySourceWithOptions(ctx con
 }
 
 func (r *usageLogRepository) getModelStatsWithTeamFilters(ctx context.Context, startTime, endTime time.Time, userSubsiteID int64, teamID *int64, personalOnly bool, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, omitAccountCost bool) (results []ModelStat, err error) {
-	actualCostExpr := "COALESCE(SUM(actual_cost), 0) as actual_cost"
-	// 当仅按 account_id 聚合时，实际费用使用账号倍率（total_cost * account_rate_multiplier）。
-	if accountID > 0 && userID == 0 && apiKeyID == 0 && userSubsiteID == 0 {
-		actualCostExpr = "COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as actual_cost"
-	}
 	accountCostExpr := "COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) as account_cost"
 	if omitAccountCost || userSubsiteID > 0 {
 		accountCostExpr = "0::double precision as account_cost"
@@ -817,11 +812,11 @@ func (r *usageLogRepository) getModelStatsWithTeamFilters(ctx context.Context, s
 			COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
 			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
-			%s,
+			COALESCE(SUM(actual_cost), 0) as actual_cost,
 			%s
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
-	`, modelExpr, actualCostExpr, accountCostExpr)
+	`, modelExpr, accountCostExpr)
 
 	args := []any{startTime, endTime}
 	if userSubsiteID > 0 {
@@ -925,7 +920,7 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 				return stats, nil
 			}
 		}
-		return r.getGroupStatsWithTeamFilters(ctx, startTime, endTime, filters.TeamID, filters.PersonalOnly, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.OmitAccountCost)
+		return r.getGroupStatsWithTeamFilters(ctx, startTime, endTime, filters.UserSubsiteID, filters.TeamID, filters.PersonalOnly, filters.UserID, filters.APIKeyID, filters.AccountID, filters.GroupID, filters.Model, filters.RequestType, filters.Stream, filters.BillingType, filters.BillingMode, filters.UpstreamModelMismatch, filters.NativeCompactionV2, filters.OmitAccountCost)
 	})
 }
 
@@ -934,12 +929,12 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 // needs from the row, so for user/group/time scopes PostgreSQL can answer it from idx_usage_logs_user_created_dims
 // without a heap fetch per row. Measured on production data: 4.3 s with the expression, 0.14 s without.
 func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, omitAccountCost bool) (results []usagestats.GroupStat, err error) {
-	return r.getGroupStatsWithTeamFilters(ctx, startTime, endTime, nil, false, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2, omitAccountCost)
+	return r.getGroupStatsWithTeamFilters(ctx, startTime, endTime, 0, nil, false, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2, omitAccountCost)
 }
 
-func (r *usageLogRepository) getGroupStatsWithTeamFilters(ctx context.Context, startTime, endTime time.Time, teamID *int64, personalOnly bool, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, omitAccountCost bool) (results []usagestats.GroupStat, err error) {
+func (r *usageLogRepository) getGroupStatsWithTeamFilters(ctx context.Context, startTime, endTime time.Time, userSubsiteID int64, teamID *int64, personalOnly bool, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool, omitAccountCost bool) (results []usagestats.GroupStat, err error) {
 	accountCostExpr := "COALESCE(SUM(COALESCE(ul.account_stats_cost, ul.total_cost) * COALESCE(ul.account_rate_multiplier, 1)), 0) as account_cost"
-	if omitAccountCost {
+	if omitAccountCost || userSubsiteID > 0 {
 		accountCostExpr = "0::double precision as account_cost"
 	}
 	query := `
@@ -957,6 +952,23 @@ func (r *usageLogRepository) getGroupStatsWithTeamFilters(ctx context.Context, s
 	`
 
 	args := []any{startTime, endTime}
+	if userSubsiteID > 0 {
+		if userID == 0 {
+			if subsiteUserIDs, isEmpty, useList := r.resolveSubsiteUsageUserIDs(ctx, userSubsiteID); useList {
+				if isEmpty {
+					return []usagestats.GroupStat{}, nil
+				}
+				query += fmt.Sprintf(" AND ul.user_id = ANY($%d)", len(args)+1)
+				args = append(args, pq.Array(subsiteUserIDs))
+			} else {
+				query += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM users u WHERE u.id = ul.user_id AND u.subsite_id = $%d)", len(args)+1)
+				args = append(args, userSubsiteID)
+			}
+		} else {
+			query += fmt.Sprintf(" AND EXISTS (SELECT 1 FROM users u WHERE u.id = ul.user_id AND u.subsite_id = $%d)", len(args)+1)
+			args = append(args, userSubsiteID)
+		}
+	}
 	if teamID != nil && *teamID > 0 {
 		query += fmt.Sprintf(" AND ul.team_id = $%d", len(args)+1)
 		args = append(args, *teamID)

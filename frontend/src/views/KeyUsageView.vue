@@ -481,7 +481,6 @@ const docUrl = computed(() =>
 const docUrlExternal = computed(() => isExternalDocsUrl(docUrl.value))
 const subsiteFooterText = computed(() => (appStore.subsiteFooterText || '').trim())
 const subsiteContactUrl = computed(() => sanitizeHttpsUrl(appStore.subsiteContactUrl))
-
 // ==================== Theme (same as HomeView) ====================
 
 // Browser theme detection happens after hydration, never during SSR setup.

@@ -674,6 +674,28 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		usageLog.RequestType = RequestTypeCyberBlocked
 	}
 	usageLog.OpenAIWSMode = result.OpenAIWSMode
+	hasPromptTokens := actualInputTokens > 0 ||
+		result.Usage.CacheCreationInputTokens > 0 ||
+		result.Usage.CacheReadInputTokens > 0
+	hasNonTokenOutput := result.ImageCount > 0 ||
+		result.Usage.ImageOutputTokens > 0 ||
+		result.VideoCount > 0 ||
+		result.AudioUsage != nil ||
+		result.OCRPages > 0 ||
+		result.WebSearchCalls > 0 ||
+		((result.SearchCount > 0 || result.FetchCount > 0) && !hasPromptTokens) ||
+		isZeroOutputByDesignEndpoint(input.InboundEndpoint, input.UpstreamEndpoint)
+	usageLog.RequestType = resolveUsageLogRequestType(usageLogRequestTypeInput{
+		CurrentType:              usageLog.RequestType,
+		Stream:                   usageLog.Stream,
+		OpenAIWSMode:             usageLog.OpenAIWSMode,
+		ClaudeRefusal:            result.Usage.Refusal,
+		ClientDisconnect:         result.ClientDisconnect,
+		NonBillableUpstreamError: nonBillableUpstreamError,
+		OutputTokens:             usageLog.OutputTokens,
+		UpstreamRequestID:        usageLogUpstreamRequestIDValue(usageLog.UpstreamRequestID),
+		HasNonTokenOutput:        hasNonTokenOutput,
+	})
 	usageLog.DurationMs = &durationMs
 	usageLog.FirstTokenMs = result.FirstTokenMs
 	usageLog.CreatedAt = time.Now()
@@ -693,6 +715,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	} else {
 		billingMode := string(BillingModeToken)
 		usageLog.BillingMode = &billingMode
+	}
+	// Token-mode rows without independent image input pricing must not record
+	// ghost ImageInputTokens alongside ImageInputCost == 0.
+	if cost != nil && cost.ImageInputCost == 0 && (usageLog.BillingMode == nil || *usageLog.BillingMode == "" || *usageLog.BillingMode == string(BillingModeToken)) {
+		usageLog.ImageInputTokens = 0
 	}
 	// 添加 UserAgent
 	if input.UserAgent != "" {
@@ -781,7 +808,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		SubsiteSpreadEligible:    subsiteEligible,
 		SubsiteSnapshot:          subsiteSnap,
 	}
-	return applyAndLogUsageBilling(
+	billingErr := applyAndLogUsageBilling(
 		ctx,
 		requestID,
 		usageLog,
@@ -791,6 +818,10 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		s.usageLogRepo,
 		"service.openai_gateway",
 	)
+	if shouldRecordZeroOutputDiagnosticAfterBilling(billingErr) {
+		recordZeroOutputDiagnosticIfEligible(ctx, s.usageLogRepo, usageLog, account, result.ClientDisconnect, result.UpstreamTerminalEvent, hasNonTokenOutput, nonBillableUpstreamError)
+	}
+	return billingErr
 }
 
 // hasIdentifiedOpenAIResponsePricing 判断上游自报的响应模型是否可以作为计费基准，

@@ -45,6 +45,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		provideLocalCryptoRuntime,
 		provideLocalPaymentOrderExpiry,
 		provideNotificationRuntime,
+		wire.FieldsOf(new(notificationRuntime), "Bark", "Webhooks", "Push"),
 		wire.FieldsOf(new(localCryptoRuntime), "CryptoService", "CryptoHandler", "CryptoDepositHandler"),
 		provideAccountOpsAdminChannels,
 		securityaudit.ProviderSet,
@@ -148,6 +149,7 @@ func provideCleanup(
 	auditLog *service.AuditLogService,
 	openAIAutoReset *service.OpenAIQuotaAutoResetService,
 	promptAudit *securityaudit.PromptService,
+	contentModeration *service.ContentModerationService,
 	pluginManager *service.PluginManager,
 	subsiteService *service.SubsiteService,
 	subsiteThawWorker *service.SubsiteCommissionThawWorker,
@@ -238,6 +240,12 @@ func provideCleanup(
 			{"PromptAuditService", func() error {
 				if promptAudit != nil {
 					return promptAudit.Shutdown(ctx)
+				}
+				return nil
+			}},
+			{"ContentModerationService", func() error {
+				if contentModeration != nil {
+					contentModeration.Stop()
 				}
 				return nil
 			}},

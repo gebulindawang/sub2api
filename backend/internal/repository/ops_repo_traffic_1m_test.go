@@ -1228,14 +1228,9 @@ func TestOpsTraffic1mCleanupInvalidationTriggersBillingAnomalyRawFallback(t *tes
 	// ops_traffic_metrics_1m bucket 10:02:00Z inside the same transaction.
 	cleanupRepo := &usageCleanupRepository{sql: db}
 	mock.ExpectBegin()
-	mock.ExpectQuery(`SELECT id\s+FROM usage_group_rollup_state\s+WHERE id = 1\s+FOR UPDATE`).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
 	mock.ExpectQuery(`(?s)DELETE FROM usage_logs.*RETURNING created_at`).
 		WithArgs(prevStart, end, 100).
 		WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(deletedAt))
-	mock.ExpectExec(`UPDATE usage_group_rollup_state`).
-		WithArgs(deletedAt, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta(opsTraffic1mAdvisoryLockSQL)).
 		WithArgs(opsTraffic1mAdvisoryLockKey).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -1245,6 +1240,13 @@ func TestOpsTraffic1mCleanupInvalidationTriggersBillingAnomalyRawFallback(t *tes
 		WithArgs(pq.Array([]time.Time{affectedBucket})).
 		WillReturnResult(sqlmock.NewResult(0, 3))
 	mock.ExpectExec(`RELEASE SAVEPOINT ops_traffic_1m_invalidate`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`SAVEPOINT dashboard_hourly_coverage_invalidate`).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`DELETE FROM usage_dashboard_hourly_dimension_coverage\s+WHERE bucket_start = ANY\(\$1::timestamptz\[\]\)`).
+		WithArgs(pq.Array([]time.Time{floorLocalHour(deletedAt)})).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(`RELEASE SAVEPOINT dashboard_hourly_coverage_invalidate`).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 

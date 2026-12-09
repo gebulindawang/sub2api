@@ -1243,10 +1243,14 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	delete(extra, service.UpstreamBalanceAlertStateExtraKey)
-	if identityUnchanged && ollamaProxyIdentityUnchanged && extraOriginsUnchanged && !probeExplicitlyDisabled {
+	if probeAccount && !probeExplicitlyDisabled {
 		if cfg, ok := service.UpstreamBalanceAlertConfigFromExtra(extra); ok && cfg.Enabled {
 			if existingState, exists := currentExtra[service.UpstreamBalanceAlertStateExtraKey]; exists && existingState != nil {
-				extra[service.UpstreamBalanceAlertStateExtraKey] = existingState
+				if identityUnchanged && ollamaProxyIdentityUnchanged && extraOriginsUnchanged {
+					extra[service.UpstreamBalanceAlertStateExtraKey] = existingState
+				} else if preserved := service.PreserveUpstreamBalanceAlertCooldownOnlyState(currentExtra); preserved != nil {
+					extra[service.UpstreamBalanceAlertStateExtraKey] = preserved
+				}
 			}
 		}
 	}
@@ -1564,6 +1568,152 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 	invalidateModelAvailabilityCachesAfterCommit(baseCtx)
 	return nil
 }
+func cleanupChannelBindingsForDeletedAccount(ctx context.Context, exec sqlExecutor, isPostgres bool, accountID int64, ownerSubsiteID *int64) error {
+	if exec == nil || !isPostgres || accountID <= 0 {
+		return nil
+	}
+	hasChannels, err := postgresTableExists(ctx, exec, "channels")
+	if err != nil {
+		return err
+	}
+	if !hasChannels {
+		return nil
+	}
+	hasStatsRules, err := postgresTableExists(ctx, exec, "channel_account_stats_pricing_rules")
+	if err != nil {
+		return err
+	}
+	if !hasStatsRules {
+		return nil
+	}
+	if ownerSubsiteID != nil {
+		_, err = exec.ExecContext(
+			ctx,
+			`UPDATE channel_account_stats_pricing_rules r
+			 SET account_ids = array_remove(r.account_ids, $1), updated_at = NOW()
+			 FROM channels c
+			 WHERE r.channel_id = c.id
+			   AND c.subsite_id = $2
+			   AND $1 = ANY(r.account_ids)`,
+			accountID, *ownerSubsiteID,
+		)
+		return err
+	}
+	_, err = exec.ExecContext(
+		ctx,
+		`UPDATE channel_account_stats_pricing_rules r
+		 SET account_ids = array_remove(r.account_ids, $1), updated_at = NOW()
+		 FROM channels c
+		 WHERE r.channel_id = c.id
+		   AND c.subsite_id IS NULL
+		   AND $1 = ANY(r.account_ids)`,
+		accountID,
+	)
+	return err
+}
+
+func lockLiveAccountForUpdate(ctx context.Context, exec sqlExecutor, isPostgres bool, accountID int64) (bool, *int64, error) {
+	if !isPostgres || exec == nil {
+		return true, nil, nil
+	}
+	rows, err := exec.QueryContext(ctx, "SELECT id, subsite_id FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", accountID)
+	if err != nil {
+		return false, nil, err
+	}
+	var (
+		lockedID    int64
+		lockedSubID sql.NullInt64
+		found       bool
+	)
+	if rows.Next() {
+		found = true
+		if scanErr := rows.Scan(&lockedID, &lockedSubID); scanErr != nil {
+			_ = rows.Close()
+			return false, nil, scanErr
+		}
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return false, nil, closeErr
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return false, nil, rowsErr
+	}
+	if !found {
+		return false, nil, nil
+	}
+	var ownerSubsiteID *int64
+	if lockedSubID.Valid {
+		v := lockedSubID.Int64
+		ownerSubsiteID = &v
+	}
+	return true, ownerSubsiteID, nil
+}
+
+func lockLiveOwnedAccountsBatchForUpdate(ctx context.Context, exec sqlExecutor, subsiteID int64, ids []int64) (map[int64]bool, error) {
+	sortedIDs := sortedUniquePositiveIDs(ids)
+	locked := make(map[int64]bool, len(sortedIDs))
+	if len(sortedIDs) == 0 || exec == nil || subsiteID <= 0 {
+		return locked, nil
+	}
+	rows, err := exec.QueryContext(
+		ctx,
+		`SELECT id
+		 FROM accounts
+		 WHERE id = ANY($1) AND subsite_id = $2 AND deleted_at IS NULL
+		 ORDER BY id
+		 FOR UPDATE`,
+		pq.Array(sortedIDs), subsiteID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, scanErr
+		}
+		locked[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return locked, nil
+}
+
+func (r *accountRepository) GetOwnershipIncludingDeleted(ctx context.Context, id int64) (*int64, bool, bool, error) {
+	if id <= 0 || r.client == nil {
+		return nil, false, false, nil
+	}
+	rows, err := r.client.QueryContext(ctx, "SELECT subsite_id, deleted_at IS NOT NULL FROM accounts WHERE id = $1", id)
+	if err != nil {
+		return nil, false, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, false, false, err
+		}
+		return nil, false, false, nil
+	}
+	var (
+		subsiteID sql.NullInt64
+		deleted   bool
+	)
+	if err := rows.Scan(&subsiteID, &deleted); err != nil {
+		return nil, false, false, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, false, err
+	}
+	var ownerSubsiteID *int64
+	if subsiteID.Valid {
+		v := subsiteID.Int64
+		ownerSubsiteID = &v
+	}
+	return ownerSubsiteID, deleted, true, nil
+}
+
 func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Delete(ctx, id)
@@ -1587,10 +1737,26 @@ func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 		txClient = r.client
 	}
 
+	isPostgres := isEntPostgresClient(r.client)
+	var ownerSubsiteID *int64
+	if isPostgres {
+		locked, lockedSubID, lockErr := lockLiveAccountForUpdate(ctx, txClient, true, id)
+		if lockErr != nil {
+			return lockErr
+		}
+		if !locked {
+			return nil
+		}
+		ownerSubsiteID = lockedSubID
+	}
+
 	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(id)).Exec(ctx); err != nil {
 		return err
 	}
 	if _, err := txClient.ExecContext(ctx, "DELETE FROM scheduled_test_plans WHERE account_id = $1", id); err != nil {
+		return err
+	}
+	if err := cleanupChannelBindingsForDeletedAccount(ctx, txClient, isPostgres, id, ownerSubsiteID); err != nil {
 		return err
 	}
 	if _, err := txClient.Account.Delete().Where(dbaccount.IDEQ(id)).Exec(ctx); err != nil {
@@ -2061,18 +2227,38 @@ func (r *accountRepository) BatchUpdateLastUsed(ctx context.Context, updates map
 		times[i] = updates[id]
 	}
 
-	_, err := r.sql.ExecContext(ctx, `
+	rows, err := r.sql.QueryContext(ctx, `
 		UPDATE accounts AS a
 		SET last_used_at = v.last_used_at,
 		    updated_at = NOW()
 		FROM unnest($1::bigint[], $2::timestamptz[]) AS v(id, last_used_at)
-		WHERE a.id = v.id AND a.deleted_at IS NULL
+		WHERE a.id = v.id
+		  AND a.deleted_at IS NULL
+		  AND (a.last_used_at IS NULL OR a.last_used_at < v.last_used_at - INTERVAL '30 seconds')
+		RETURNING a.id
 	`, pq.Array(ids), pq.Array(times))
 	if err != nil {
 		return err
 	}
-	lastUsedPayload := make(map[string]int64, len(ids))
-	for _, id := range ids {
+	defer func() { _ = rows.Close() }()
+
+	updatedIDs := make([]int64, 0, len(ids))
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return scanErr
+		}
+		updatedIDs = append(updatedIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(updatedIDs) == 0 {
+		return nil
+	}
+
+	lastUsedPayload := make(map[string]int64, len(updatedIDs))
+	for _, id := range updatedIDs {
 		lastUsedPayload[strconv.FormatInt(id, 10)] = updates[id].Unix()
 	}
 	payload := map[string]any{"last_used": lastUsedPayload}
@@ -2226,6 +2412,29 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	expectedProxyID *int64,
 	credentials map[string]any,
 ) (bool, error) {
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformGrok, expectedCredentials, expectedProxyID, credentials)
+}
+
+// UpdateOpenAIOAuthCredentialsIfUnchanged preserves a completed token rotation
+// without overwriting concurrent reauthorization or writing to a credential shadow.
+func (r *accountRepository) UpdateOpenAIOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
+	return r.updateOAuthCredentialsIfUnchanged(ctx, id, service.PlatformOpenAI, expectedCredentials, expectedProxyID, credentials)
+}
+
+func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
+	ctx context.Context,
+	id int64,
+	platform string,
+	expectedCredentials map[string]any,
+	expectedProxyID *int64,
+	credentials map[string]any,
+) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, errors.New("account repository SQL executor is not configured")
 	}
@@ -2256,6 +2465,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 			AND a.type = $4
 			AND a.credentials = `+credentialsCASMatchSQL("a.credentials", "$5")+`
 			AND a.proxy_id IS NOT DISTINCT FROM $6
+			AND ($3 <> 'openai' OR a.parent_account_id IS NULL)
 		RETURNING a.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
@@ -2263,7 +2473,7 @@ func (r *accountRepository) UpdateGrokOAuthCredentialsIfUnchanged(
 	`,
 		credentialsJSON,
 		id,
-		service.PlatformGrok,
+		platform,
 		service.AccountTypeOAuth,
 		expectedJSON,
 		expectedProxyID,
@@ -2976,6 +3186,26 @@ func (r *accountRepository) ListSchedulableByGroupIDAndPlatforms(ctx context.Con
 	})
 }
 
+// ListSchedulerSnapshotPoolAccounts returns complete service.Account records
+// (including credentials, extra, proxy, group bindings, status/schedulable, and
+// cooldown timestamps) for the persistently configured active+schedulable pool.
+// Transient cooldown/rate-limit/overload/temp-unschedulable/expiry windows are
+// intentionally NOT filtered out here so SchedulerSnapshotService can retain
+// cooling accounts in its snapshot cache and re-expose them on read once the
+// timed block expires. Unlike ListModelAvailabilityCandidates, this never
+// returns a diagnostic projection.
+func (r *accountRepository) ListSchedulerSnapshotPoolAccounts(
+	ctx context.Context,
+	groupID *int64,
+	platforms []string,
+	includeAllGroups bool,
+) ([]service.Account, error) {
+	if len(platforms) == 0 {
+		return []service.Account{}, nil
+	}
+	return r.listModelAvailabilityCandidatesEnt(ctx, groupID, platforms, includeAllGroups)
+}
+
 // ListModelAvailabilityCandidates returns the persistently configured account
 // pool used to decide whether a model is supported. Unlike scheduling queries,
 // it intentionally ignores transient runtime state (rate limits, overload,
@@ -3414,6 +3644,49 @@ func (r *accountRepository) ClearModelRateLimits(ctx context.Context, id int64) 
 	return nil
 }
 
+// ClearModelRateLimit 删除 model_rate_limits 中指定的单个 scope，
+// 不影响其他模型或并发新写入的限流。
+func (r *accountRepository) ClearModelRateLimit(ctx context.Context, id int64, scope string) error {
+	scope = strings.TrimSpace(scope)
+	if scope == "" {
+		return nil
+	}
+	if scoped := r.accountTransactionScope(ctx); scoped != r {
+		return scoped.ClearModelRateLimit(ctx, id, scope)
+	}
+	client := clientFromContext(ctx, r.client)
+	result, err := client.ExecContext(
+		ctx,
+		`UPDATE accounts SET
+			extra = jsonb_set(
+				COALESCE(extra, '{}'::jsonb),
+				'{model_rate_limits}'::text[],
+				COALESCE(extra->'model_rate_limits', '{}'::jsonb) - $1::text,
+				true
+			),
+			updated_at = NOW()
+		WHERE id = $2 AND deleted_at IS NULL`,
+		scope,
+		id,
+	)
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
+	}
+	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
+		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue clear model rate limit scope failed: account=%d err=%v", id, err)
+	}
+	r.syncSchedulerAccountSnapshot(ctx, id)
+	return nil
+}
+
 func (r *accountRepository) UpdateSessionWindow(ctx context.Context, id int64, start, end *time.Time, status string) error {
 	builder := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
@@ -3438,8 +3711,11 @@ func (r *accountRepository) UpdateSessionWindow(ctx context.Context, id int64, s
 }
 
 func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64, end time.Time) error {
+	// Active five-hour quota reads must advance both bounds so previous window
+	// usage is not charged against the new window's cost limit.
 	_, err := r.client.Account.Update().
 		Where(dbaccount.IDEQ(id)).
+		SetSessionWindowStart(end.Add(-5 * time.Hour)).
 		SetSessionWindowEnd(end).
 		Save(ctx)
 	if err != nil {
@@ -4661,6 +4937,11 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 
 	for _, ag := range entriesByAccount {
 		groupSvc := groupMap[ag.GroupID]
+		// Skip dangling account_groups rows whose target group has been soft-deleted
+		// so read APIs never leak deleted group_ids back into edit forms.
+		if groupSvc == nil {
+			continue
+		}
 		agSvc := service.AccountGroup{
 			AccountID: ag.AccountID,
 			GroupID:   ag.GroupID,
@@ -4670,9 +4951,7 @@ func (r *accountRepository) loadAccountGroups(ctx context.Context, accountIDs []
 		}
 		accountGroupsByAccount[ag.AccountID] = append(accountGroupsByAccount[ag.AccountID], agSvc)
 		groupIDsByAccount[ag.AccountID] = append(groupIDsByAccount[ag.AccountID], ag.GroupID)
-		if groupSvc != nil {
-			groupsByAccount[ag.AccountID] = append(groupsByAccount[ag.AccountID], groupSvc)
-		}
+		groupsByAccount[ag.AccountID] = append(groupsByAccount[ag.AccountID], groupSvc)
 	}
 
 	return groupsByAccount, groupIDsByAccount, accountGroupsByAccount, nil
@@ -5301,12 +5580,72 @@ func (r *accountRepository) listSubsiteScopedAccounts(ctx context.Context, q *db
 }
 
 func (r *accountRepository) ListBySubsiteID(ctx context.Context, subsiteID int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
+	return r.ListBySubsiteIDWithFilters(ctx, subsiteID, params, service.SubsiteAccountListFilter{
+		Platform:     platform,
+		AccountType:  accountType,
+		Status:       status,
+		Search:       search,
+		UpstreamHost: service.AccountListUpstreamHostFromContext(ctx),
+	})
+}
+
+func filterAccountGroupsForSubsite(acc *service.Account, subsiteID int64) {
+	if acc == nil || subsiteID <= 0 {
+		return
+	}
+	if len(acc.Groups) > 0 {
+		ownedGroups := make([]*service.Group, 0, len(acc.Groups))
+		for _, g := range acc.Groups {
+			if g != nil && g.SubsiteID != nil && *g.SubsiteID == subsiteID {
+				ownedGroups = append(ownedGroups, g)
+			}
+		}
+		acc.Groups = ownedGroups
+	}
+	if len(acc.AccountGroups) > 0 {
+		ownedAGs := make([]service.AccountGroup, 0, len(acc.AccountGroups))
+		ownedGIDs := make([]int64, 0, len(acc.AccountGroups))
+		for _, ag := range acc.AccountGroups {
+			if ag.Group != nil && ag.Group.SubsiteID != nil && *ag.Group.SubsiteID == subsiteID {
+				ownedAGs = append(ownedAGs, ag)
+				ownedGIDs = append(ownedGIDs, ag.GroupID)
+			}
+		}
+		acc.AccountGroups = ownedAGs
+		acc.GroupIDs = ownedGIDs
+	} else {
+		acc.GroupIDs = nil
+	}
+}
+
+func (r *accountRepository) ListBySubsiteIDWithFilters(ctx context.Context, subsiteID int64, params pagination.PaginationParams, filter service.SubsiteAccountListFilter) ([]service.Account, *pagination.PaginationResult, error) {
 	if subsiteID <= 0 {
 		return []service.Account{}, paginationResultFromTotal(0, params), nil
 	}
-	q := r.accountListFilteredBaseQuery(platform, accountType, status, search, 0, "").
+	if upstreamHost := service.NormalizeAccountUpstreamHostFilter(filter.UpstreamHost); upstreamHost != "" {
+		ctx = service.WithAccountListUpstreamHost(ctx, upstreamHost)
+	}
+	q := r.accountListFilteredBaseQuery(filter.Platform, filter.AccountType, filter.Status, filter.Search, 0, "").
 		Where(dbaccount.SubsiteIDEQ(subsiteID))
-	return r.listSubsiteScopedAccounts(ctx, q, params, search)
+	if filter.GroupID == service.AccountListGroupUngrouped {
+		q = q.Where(dbaccount.Not(dbaccount.HasAccountGroupsWith(
+			dbaccountgroup.HasGroupWith(dbgroup.SubsiteIDEQ(subsiteID), dbgroup.DeletedAtIsNil()),
+		)))
+	} else if filter.GroupID > 0 {
+		q = q.Where(dbaccount.HasAccountGroupsWith(
+			dbaccountgroup.GroupIDEQ(filter.GroupID),
+			dbaccountgroup.HasGroupWith(dbgroup.SubsiteIDEQ(subsiteID), dbgroup.DeletedAtIsNil()),
+		))
+	}
+	q = r.applyAccountUpstreamHostFilter(ctx, q)
+	outAccounts, pageRes, err := r.listSubsiteScopedAccounts(ctx, q, params, filter.Search)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range outAccounts {
+		filterAccountGroupsForSubsite(&outAccounts[i], subsiteID)
+	}
+	return outAccounts, pageRes, nil
 }
 
 func (r *accountRepository) ListAllSelfOperated(ctx context.Context, subsiteID *int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
@@ -5339,26 +5678,12 @@ func (r *accountRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID
 		return nil, err
 	}
 	if groups, ok := groupsByAccount[out.ID]; ok {
-		ownedGroups := make([]*service.Group, 0, len(groups))
-		for _, g := range groups {
-			if g != nil && g.SubsiteID != nil && *g.SubsiteID == subsiteID {
-				ownedGroups = append(ownedGroups, g)
-			}
-		}
-		out.Groups = ownedGroups
+		out.Groups = groups
 	}
 	if ags, ok := accountGroupsByAccount[out.ID]; ok {
-		ownedAGs := make([]service.AccountGroup, 0, len(ags))
-		ownedGIDs := make([]int64, 0, len(ags))
-		for _, ag := range ags {
-			if ag.Group != nil && ag.Group.SubsiteID != nil && *ag.Group.SubsiteID == subsiteID {
-				ownedAGs = append(ownedAGs, ag)
-				ownedGIDs = append(ownedGIDs, ag.GroupID)
-			}
-		}
-		out.AccountGroups = ownedAGs
-		out.GroupIDs = ownedGIDs
+		out.AccountGroups = ags
 	}
+	filterAccountGroupsForSubsite(out, subsiteID)
 	return out, nil
 }
 
@@ -5388,12 +5713,28 @@ func (r *accountRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID
 		txClient = r.client
 	}
 
+	isPostgres := isEntPostgresClient(r.client)
+	var lockedOwned map[int64]bool
+	if isPostgres {
+		var lockErr error
+		lockedOwned, lockErr = lockLiveOwnedAccountsBatchForUpdate(ctx, txClient, subsiteID, ids)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+	}
+
 	for _, id := range ids {
-		owned, qErr := txClient.Account.Query().
-			Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
-			Exist(ctx)
-		if qErr != nil {
-			return nil, qErr
+		var owned bool
+		if isPostgres {
+			owned = lockedOwned[id]
+		} else {
+			var qErr error
+			owned, qErr = txClient.Account.Query().
+				Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).
+				Exist(ctx)
+			if qErr != nil {
+				return nil, qErr
+			}
 		}
 		if !owned {
 			res.FailedCount++
@@ -5448,8 +5789,14 @@ func (r *accountRepository) BatchUpdateForSubsite(ctx context.Context, subsiteID
 			if _, err := txClient.ExecContext(ctx, "DELETE FROM scheduled_test_plans WHERE account_id = $1", id); err != nil && !isMissingRelationError(err) {
 				return nil, err
 			}
+			if err := cleanupChannelBindingsForDeletedAccount(ctx, txClient, isPostgres, id, &subsiteID); err != nil {
+				return nil, err
+			}
 			if _, err := txClient.Account.Delete().Where(dbaccount.IDEQ(id), dbaccount.SubsiteIDEQ(subsiteID)).Exec(ctx); err != nil {
 				return nil, err
+			}
+			if isPostgres {
+				delete(lockedOwned, id)
 			}
 		default:
 			return nil, fmt.Errorf("unsupported batch account action: %q", action)

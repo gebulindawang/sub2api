@@ -54,10 +54,12 @@ vi.mock('@/composables/useBatchImageAccess', async () => {
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
+  const { ref } = await vi.importActual<typeof import('vue')>('vue')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string) => key,
+      locale: ref('zh')
     })
   }
 })
@@ -327,7 +329,7 @@ describe('admin DashboardView', () => {
       authStore.setAuthFromResponse({
         access_token: 'test-token',
         token_type: 'Bearer',
-        user: { id: 2, role: 'admin', run_mode: 'standard' } as NonNullable<typeof authStore.user>
+        user: { id: 2, role: 'observer', run_mode: 'standard' } as NonNullable<typeof authStore.user>
       })
       await flushPromises()
       const observerLinks = wrapper.findAllComponents({ name: 'RouterLink' }).map((link) => link.props('to'))

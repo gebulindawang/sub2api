@@ -42,7 +42,7 @@ var (
 	ErrTeamMemberQuotaExhausted     = infraerrors.TooManyRequests("TEAM_MEMBER_QUOTA_EXHAUSTED", "Team member quota exhausted")
 	ErrTeamBudgetExhausted          = infraerrors.TooManyRequests("TEAM_BUDGET_EXHAUSTED", "Team budget limit exceeded")
 	ErrTeamSubscriptionDenied       = infraerrors.Forbidden("TEAM_SUBSCRIPTION_NOT_SUPPORTED", "Subscription groups are not supported for team API keys")
-	ErrTeamSelfOperatedNotSupported = infraerrors.Forbidden("TEAM_SELF_OPERATED_NOT_SUPPORTED", "Team API keys are not supported on subsite self-operated groups")
+	ErrTeamSelfOperatedNotSupported = infraerrors.Forbidden("TEAM_GROUP_NOT_SUPPORTED", "Team API keys are not supported on this group")
 	// ErrBalanceDisabled is a neutral white-label error returned when a user's
 	// balance spending has been frozen (login, billing views, and tickets stay open).
 	ErrBalanceDisabled = infraerrors.Forbidden("BALANCE_DISABLED", "Account balance is disabled")
@@ -1334,7 +1334,7 @@ func (s *BillingCacheService) CheckAPIKeyRouteEligibility(ctx context.Context, u
 	routeUser := *user
 	routeUser.RPMLimit = 0
 	routeUser.UserGroupRPMOverride = nil
-	routeUser.UserGroupRPMOverrideLoaded = false
+	routeUser.UserGroupRPMOverrideGroupID = 0
 	return s.CheckBillingEligibility(ctx, &routeUser, key, group, subscription, platform)
 }
 
@@ -1354,9 +1354,10 @@ func (s *BillingCacheService) checkRPM(ctx context.Context, user *User, group *G
 
 	// ── 第一层：分组级检查（override 或 group.rpm_limit） ──
 	if group != nil {
-		// 解析 override：优先从 auth cache snapshot；只有未确认时才回退 DB。
+		// 解析 override：优先从 auth cache snapshot；仅当 snapshot 明确归属当前分组时复用，
+		// 其余分组（或未确认 GroupID==0）回退 DB 查询，防止跨组串用。
 		var override *int
-		if user.UserGroupRPMOverrideLoaded || user.UserGroupRPMOverride != nil {
+		if group.ID > 0 && user.UserGroupRPMOverrideGroupID == group.ID {
 			override = user.UserGroupRPMOverride
 		} else if s.userGroupRateRepo != nil {
 			dbOverride, err := s.userGroupRateRepo.GetRPMOverrideByUserAndGroup(ctx, user.ID, group.ID)

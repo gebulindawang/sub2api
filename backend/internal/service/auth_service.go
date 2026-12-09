@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/mail"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -135,6 +136,7 @@ type AuthService struct {
 	personalAPIKeyRevoker PersonalAPIKeyRevoker
 	loginTwoFactorPolicy  LoginTwoFactorPolicy
 	subsiteService        *SubsiteService
+	loginLockout          LoginLockoutStore
 
 	// stats 是登录会话的进程内计数（refresh 结果、会话绑定、登录发令牌兜底），按需创建。
 	statsOnce sync.Once
@@ -329,12 +331,22 @@ func (s *AuthService) bindSubsitePostRegistrationWithCode(ctx context.Context, u
 	return false
 }
 
+type unconditionalPersonalAPIKeyRevoker interface {
+	Revoke(ctx context.Context, userID int64) (bool, error)
+}
+
 // RevokePersonalAPIKeyQuietly 尽力吊销目标用户的个人接口密钥（uak_），失败仅记录日志不回滚已完成的安全状态变更。
 func (s *AuthService) RevokePersonalAPIKeyQuietly(ctx context.Context, userID int64, reason string) {
 	if s == nil || s.personalAPIKeyRevoker == nil || userID <= 0 {
 		return
 	}
-	if _, err := s.personalAPIKeyRevoker.Delete(ctx, userID); err != nil {
+	var err error
+	if revoker, ok := s.personalAPIKeyRevoker.(unconditionalPersonalAPIKeyRevoker); ok {
+		_, err = revoker.Revoke(ctx, userID)
+	} else {
+		_, err = s.personalAPIKeyRevoker.Delete(ctx, userID)
+	}
+	if err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Failed to revoke personal API key after %s for user %d: %v", reason, userID, err)
 	}
 }
@@ -1624,6 +1636,63 @@ func buildEmailSuffixNotAllowedError(whitelist []string) error {
 	})
 }
 
+const (
+	DefaultJWTIssuer   = "sub2api"
+	DefaultJWTAudience = "sub2api-api"
+)
+
+func (s *AuthService) jwtIssuer() string {
+	if s != nil && s.cfg != nil {
+		if iss := strings.TrimSpace(s.cfg.JWT.Issuer); iss != "" {
+			return iss
+		}
+	}
+	return DefaultJWTIssuer
+}
+
+func (s *AuthService) jwtAudience() string {
+	if s != nil && s.cfg != nil {
+		if aud := strings.TrimSpace(s.cfg.JWT.Audience); aud != "" {
+			return aud
+		}
+	}
+	return DefaultJWTAudience
+}
+
+func (s *AuthService) jwtRequireIssAud() bool {
+	return s != nil && s.cfg != nil && s.cfg.JWT.RequireIssAud
+}
+
+// validateTokenIssAud enforces zero-logout phased iss/aud validation:
+//   - Any non-empty iss/aud that does not match expected values is rejected immediately.
+//   - Empty iss/aud (legacy pre-v2.4.45 tokens) is accepted while RequireIssAud is false,
+//     and rejected once JWT_REQUIRE_ISS_AUD=true is enabled.
+func (s *AuthService) validateTokenIssAud(claims *JWTClaims) bool {
+	if claims == nil {
+		return false
+	}
+	expectedIssuer := s.jwtIssuer()
+	expectedAudience := s.jwtAudience()
+	strict := s.jwtRequireIssAud()
+
+	if claims.Issuer != "" {
+		if claims.Issuer != expectedIssuer {
+			return false
+		}
+	} else if strict {
+		return false
+	}
+
+	if len(claims.Audience) > 0 {
+		if !slices.Contains(claims.Audience, expectedAudience) {
+			return false
+		}
+	} else if strict {
+		return false
+	}
+	return true
+}
+
 // ValidateToken 验证JWT token并返回用户声明
 func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 	// 先做长度校验，尽早拒绝异常超长 token，降低 DoS 风险。
@@ -1652,6 +1721,9 @@ func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 			// token 过期但仍返回 claims（用于 RefreshToken 等场景）
 			// jwt-go 在解析时即使遇到过期错误，token.Claims 仍会被填充
 			if claims, ok := token.Claims.(*JWTClaims); ok {
+				if !s.validateTokenIssAud(claims) {
+					return nil, ErrInvalidToken
+				}
 				return claims, ErrTokenExpired
 			}
 			return nil, ErrTokenExpired
@@ -1660,6 +1732,9 @@ func (s *AuthService) ValidateToken(tokenString string) (*JWTClaims, error) {
 	}
 
 	if claims, ok := token.Claims.(*JWTClaims); ok && token.Valid {
+		if !s.validateTokenIssAud(claims) {
+			return nil, ErrInvalidToken
+		}
 		return claims, nil
 	}
 
@@ -1749,6 +1824,8 @@ func (s *AuthService) generateAccessToken(user *User, sessionID, bindingHash, bi
 		BindingHash:   bindingHash,
 		BindingCoarse: bindingCoarse,
 		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    s.jwtIssuer(),
+			Audience:  jwt.ClaimStrings{s.jwtAudience()},
 			ExpiresAt: jwt.NewNumericDate(expiresAt),
 			IssuedAt:  jwt.NewNumericDate(now),
 			NotBefore: jwt.NewNumericDate(now),
@@ -2052,6 +2129,11 @@ func (s *AuthService) ResetPasswordForUser(ctx context.Context, email, token, ne
 
 	// 忘记密码重置属于账号找回/应急恢复场景：同步吊销个人接口密钥，防止遗留 uak_ 继续持有访问权限。
 	s.RevokePersonalAPIKeyQuietly(ctx, user.ID, "password reset")
+	// 密码重置成功后解除该邮箱的登录失败锁定，避免找回密码后仍被锁在外面。
+	_ = s.ClearLoginLockout(ctx, email)
+	if user.Email != "" && !strings.EqualFold(user.Email, email) {
+		_ = s.ClearLoginLockout(ctx, user.Email)
+	}
 
 	logger.LegacyPrintf("service.auth", "[Auth] Password reset successful for user: %s", email)
 	return user.ID, nil
@@ -2856,6 +2938,33 @@ func (s *AuthService) RevokeAccessTokensBefore(ctx context.Context, userID int64
 	return store.RevokeAccessTokensBefore(ctx, userID, before, accessTokenRevocationTTL)
 }
 
+// ActiveSessionFamilyIDs returns deduplicated active refresh-session family IDs
+// owned by userID (best-effort; never scans Redis). Used when revoking per-session
+// step-up grants across all active browser sessions after credential removal.
+func (s *AuthService) ActiveSessionFamilyIDs(ctx context.Context, userID int64) []string {
+	if s == nil || s.refreshTokenCache == nil || userID <= 0 {
+		return nil
+	}
+	hashes, err := s.refreshTokenCache.GetUserTokenHashes(ctx, userID)
+	if err != nil || len(hashes) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(hashes))
+	families := make([]string, 0, len(hashes))
+	for _, hash := range hashes {
+		data, err := s.refreshTokenCache.GetRefreshToken(ctx, hash)
+		if err != nil || data == nil || data.UserID != userID || data.FamilyID == "" {
+			continue
+		}
+		if _, dup := seen[data.FamilyID]; dup {
+			continue
+		}
+		seen[data.FamilyID] = struct{}{}
+		families = append(families, data.FamilyID)
+	}
+	return families
+}
+
 // IsAccessTokenRevoked reports whether the token's iat falls at or before the
 // last "revoke all sessions" instant. Read errors fail open (the token already
 // passed signature/expiry/version checks); an outage must not lock everyone out.
@@ -2894,33 +3003,14 @@ func resolvedTokenVersion(user *User) int64 {
 	return user.TokenVersion ^ fingerprint
 }
 
-// snapshotPlatformQuotaDefaults 把 plan.PlatformQuotas（platform × 3 window）以
+// snapshotPlatformQuotaDefaults 把 plan.PlatformQuotas 中至少配置了一档限额的平台以
 // BulkInsertInitial 形式写入 user_platform_quotas 表。失败 fail-open（仅 warn log）。
 func (s *AuthService) snapshotPlatformQuotaDefaults(ctx context.Context, userID int64, plan *signupGrantPlan) error {
-	if s.userPlatformQuotaRepo == nil || plan == nil || len(plan.PlatformQuotas) == 0 {
+	if plan == nil {
 		return nil
 	}
-	// 平台配额快照是 best-effort（fail-open）：必须脱离调用方事务执行。
-	// 否则某平台违反 user_platform_quotas 的 CHECK 约束（如尚未进约束的新平台）会让
-	// 整个调用方事务被 Postgres 标记 aborted，把"无关紧要的默认配额快照"放大成
-	// "整笔注册失败"（OAuth pending 路径曾因此 500 → 清 cookie → 404）。
-	ctx = dbent.WithoutTx(ctx)
-	records := make([]UserPlatformQuotaRecord, 0, len(plan.PlatformQuotas))
-	for platform, q := range plan.PlatformQuotas {
-		rec := UserPlatformQuotaRecord{
-			UserID:   userID,
-			Platform: platform,
-		}
-		if q != nil {
-			rec.DailyLimitUSD = q.DailyLimitUSD
-			rec.WeeklyLimitUSD = q.WeeklyLimitUSD
-			rec.MonthlyLimitUSD = q.MonthlyLimitUSD
-		}
-		records = append(records, rec)
-	}
-	if err := s.userPlatformQuotaRepo.BulkInsertInitial(ctx, records); err != nil {
+	if err := snapshotUserPlatformQuotaDefaults(ctx, s.userPlatformQuotaRepo, userID, plan.PlatformQuotas); err != nil {
 		logger.LegacyPrintf("service.auth", "[Auth] Warning: snapshot platform quota failed user=%d: %v (fail-open)", userID, err)
-		return nil // fail-open：返回 nil，让调用方继续
 	}
 	return nil
 }

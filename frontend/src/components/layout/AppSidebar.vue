@@ -25,7 +25,7 @@
           <router-link :to="homePath" class="sidebar-brand-title-link" :title="siteName" @click="closeMobile">
             <span class="sidebar-brand-title">{{ siteName }}</span>
           </router-link>
-          <VersionBadge v-if="!isSubsite" class="sidebar-version" :version="siteVersion" />
+          <VersionBadge v-if="showVersionBadge" class="sidebar-version" :version="siteVersion" />
         </div>
       </div>
     </template>
@@ -245,13 +245,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import type { NavigationMenuItem } from '@nuxt/ui'
-import { useAdminSettingsStore, useAppStore, useAuthStore, useOnboardingStore, useSubscriptionStore, useTeamsStore } from '@/stores'
+import { useAppStore, useAuthStore, useOnboardingStore, useSubscriptionStore, useTeamsStore } from '@/stores'
+import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useTicketNotificationStore, type TicketScope } from '@/stores/ticketNotifications'
-import VersionBadge from '@/components/common/VersionBadge.vue'
 import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMini.vue'
 import AgentBrandIcon from '@/components/docs/AgentBrandIcon.vue'
 import { sanitizeSvg } from '@/utils/sanitize'
@@ -269,6 +269,8 @@ import { SIDEBAR_TOUR_ANCHORS, SIDEBAR_TOUR_SELECTORS } from '@/components/Guide
 import UserMenu from './UserMenu.vue'
 import { applyFeatureFlags, isOperationsPageActive, useOperationsNavigation } from '@/components/admin/operations/opsNavigation'
 import { isDelegatedAdminPage } from '@/router/delegatedAdmin'
+
+const VersionBadge = defineAsyncComponent(() => import('@/components/common/VersionBadge.vue'))
 
 interface NavItem {
   path: string
@@ -344,6 +346,14 @@ const siteName = computed(() =>
 const siteLogo = computed(() => sanitizeUrl(appStore.siteLogo || '', { allowRelative: true, allowDataUrl: true }))
 const siteVersion = computed(() => appStore.siteVersion)
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)
+const showVersionBadge = computed(() => settingsLoaded.value && !isSubsite.value)
+const canProbeSubsiteAccess = computed(
+  () =>
+    settingsLoaded.value &&
+    appStore.cachedPublicSettings?.subsite_enabled === true &&
+    !isSubsite.value &&
+    !authStore.isSubsiteUser,
+)
 const showSubscriptions = computed(() => !!authStore.user && subscriptionStore.hasActiveSubscriptions)
 
 // Public-settings flags go through the registry in utils/featureFlags.ts,
@@ -356,13 +366,14 @@ const flagAvailableChannels = makeSidebarFlag(FeatureFlags.availableChannels)
 const flagAffiliate = makeSidebarFlag(FeatureFlags.affiliate)
 const flagTeams = makeSidebarFlag(FeatureFlags.teams)
 const flagSubsite = makeSidebarFlag(FeatureFlags.subsite)
+const flagAITools = makeSidebarFlag(FeatureFlags.aiTools)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
 const flagPluginManagement = makeSidebarFlag(FeatureFlags.pluginManagement)
 const operationsNavigation = useOperationsNavigation()
 const flagAdminPayment = () => authStore.isDelegatedAdmin ? flagPayment() : adminSettingsStore.paymentEnabled
 const flagInvoice = makeSidebarFlag(FeatureFlags.invoice)
 const flagAdminInvoice = () => flagAdminPayment() && flagInvoice()
-const flagBatchImageAccess = () => canUseBatchImage.value
+const flagBatchImageAccess = () => flagAITools() && canUseBatchImage.value
 const flagCcsImportVisible = () => appStore.cachedPublicSettings?.hide_ccs_import_button !== true
 const flagSubsiteOwner = () =>
   flagSubsite() && !isSubsite.value && !authStore.isSubsiteUser && ownsSubsite.value && !showSubsiteSecondaryEntry.value
@@ -472,7 +483,7 @@ const userNavItems = computed<NavItem[]>(() => sectionNavItems([
   },
   {
     id: '#user-tools', label: t('nav.sectionTools'), items: [
-      { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame' },
+      { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', featureFlag: flagAITools },
       { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
       { path: '#group-connect', label: t('nav.connectGuide'), icon: 'i-lucide-plug', expandOnly: true, children: [
         { path: '/connect/cc-switch', label: t('nav.connectCcSwitch'), brandIcon: 'ccswitch', featureFlag: flagCcsImportVisible },
@@ -529,7 +540,7 @@ function buildPersonalNavItems(): NavItem[] {
       id: '#section-tools',
       label: t('nav.sectionTools'),
       items: [
-        { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame' },
+        { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', featureFlag: flagAITools },
         { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
         { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
       ],
@@ -1059,12 +1070,12 @@ watch(
 )
 
 // Re-probe subsite owner & application visibility whenever the authenticated account switches
-// or the subsite feature flag is re-enabled.
+// or the main-site subsite feature flag becomes explicitly enabled after public settings hydrate.
 watch(
-  [() => authStore.user?.id ?? null, () => isFeatureFlagEnabled(FeatureFlags.subsite)],
-  ([userId, subsiteOn], [prevUserId, prevSubsiteOn]) => {
+  [() => authStore.user?.id ?? null, canProbeSubsiteAccess],
+  ([userId, subsiteProbeAllowed], [prevUserId, prevSubsiteProbeAllowed]) => {
     const accountChanged = userId !== prevUserId
-    const subsiteTurnedOn = subsiteOn && !prevSubsiteOn
+    const subsiteTurnedOn = subsiteProbeAllowed && !prevSubsiteProbeAllowed
     if (accountChanged) {
       if (showSidebarBalanceCard.value && userId) {
         void refreshTodaySpend(userId, { force: true, fresh: true })
@@ -1072,9 +1083,9 @@ watch(
         resetTodaySpendCache()
       }
     }
-    if ((accountChanged || subsiteTurnedOn) && subsiteOn) {
+    if ((accountChanged || subsiteTurnedOn) && subsiteProbeAllowed) {
       void refreshSubsiteOwnerAccess()
-      if (authStore.user && !authStore.isAdminObserver && !isSubsite.value && !authStore.isSubsiteUser && !ownsSubsite.value) {
+      if (authStore.user && !authStore.isAdminObserver && !ownsSubsite.value) {
         void refreshSubsiteApplicationAccess()
       }
     }
@@ -1103,10 +1114,12 @@ watch(showSidebarBalanceCard, (visible) => {
 })
 
 onMounted(() => {
-  void refreshBatchImageAccess()
-  if (isFeatureFlagEnabled(FeatureFlags.subsite)) {
+  if (isFeatureFlagEnabled(FeatureFlags.aiTools)) {
+    void refreshBatchImageAccess()
+  }
+  if (canProbeSubsiteAccess.value) {
     void refreshSubsiteOwnerAccess()
-    if (authStore.user && !authStore.isAdminObserver && !isSubsite.value && !authStore.isSubsiteUser && !ownsSubsite.value) {
+    if (authStore.user && !authStore.isAdminObserver && !ownsSubsite.value) {
       void refreshSubsiteApplicationAccess()
     }
   }

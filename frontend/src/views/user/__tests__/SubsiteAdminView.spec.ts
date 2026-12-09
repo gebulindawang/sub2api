@@ -1183,6 +1183,7 @@ describe('SubsiteAdminView', () => {
         enabled: true,
         display_name: 'DeepSeek Official',
         description: '',
+        hide_description: false,
         rate_multiplier: 0.36,
         sort_order: 0,
       },
@@ -1191,6 +1192,7 @@ describe('SubsiteAdminView', () => {
         enabled: true,
         display_name: 'Team Stable',
         description: 'Fast',
+        hide_description: false,
         rate_multiplier: 0.024,
         sort_order: 2,
       },
@@ -1319,6 +1321,140 @@ describe('SubsiteAdminView', () => {
     expect((wrapper.get('[data-testid="edit-group-display-name-input"]').element as HTMLInputElement).value).toBe(
       'DeepSeek Official',
     )
+    wrapper.unmount()
+  })
+
+  it('supports 3-state custom group description (inline edit, hide platform default, reset, modal platform preview, and batch preservation)', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          group_description: 'Platform default DeepSeek description',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.5,
+          enabled: true,
+          configured: true,
+          display_name: 'DeepSeek Official',
+          description: '',
+          hide_description: false,
+          sort_order: 1,
+        },
+      ],
+      max_markup_ratio: 3,
+    })
+    apiMock.updateGroup
+      .mockResolvedValueOnce({
+        group_id: 10,
+        group_name: 'DeepSeek Official',
+        group_description: 'Platform default DeepSeek description',
+        platform: 'deepseek',
+        floor_rate_multiplier: 0.3,
+        max_rate_multiplier: 0.9,
+        rate_multiplier: 0.5,
+        enabled: true,
+        configured: true,
+        display_name: 'DeepSeek Official',
+        description: 'Fast partner DeepSeek route',
+        hide_description: false,
+        sort_order: 1,
+      })
+      .mockResolvedValueOnce({
+        group_id: 10,
+        group_name: 'DeepSeek Official',
+        group_description: 'Platform default DeepSeek description',
+        platform: 'deepseek',
+        floor_rate_multiplier: 0.3,
+        max_rate_multiplier: 0.9,
+        rate_multiplier: 0.5,
+        enabled: true,
+        configured: true,
+        display_name: 'DeepSeek Official',
+        description: 'Fast partner DeepSeek route',
+        hide_description: true,
+        sort_order: 1,
+      })
+    apiMock.batchUpdateGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'DeepSeek Official',
+          group_description: 'Platform default DeepSeek description',
+          platform: 'deepseek',
+          floor_rate_multiplier: 0.3,
+          max_rate_multiplier: 0.9,
+          rate_multiplier: 0.36,
+          enabled: true,
+          configured: true,
+          display_name: 'DeepSeek Official',
+          description: 'Fast partner DeepSeek route',
+          hide_description: true,
+          sort_order: 1,
+        },
+      ],
+      updated_count: 1,
+      max_markup_ratio: 3,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    // Initially inherits platform default description
+    expect(wrapper.find('[data-testid="group-desc-inherit-badge-10"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="group-desc-preview-10"]').text()).toContain(
+      'Platform default DeepSeek description',
+    )
+
+    // Inline custom description edit sends description + hide_description only (never overwrites rate)
+    await wrapper.get('[data-testid="edit-group-desc-10"]').trigger('click')
+    expect(wrapper.find('[data-testid="inline-group-desc-editor-10"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="inline-group-desc-input-10"]').setValue('  Fast partner DeepSeek route  ')
+    await wrapper.get('[data-testid="inline-group-desc-save-10"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenNthCalledWith(1, 10, {
+      description: 'Fast partner DeepSeek route',
+      hide_description: false,
+    })
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.pricing.descriptionSaveSuccess')
+    expect(wrapper.find('[data-testid="group-desc-custom-badge-10"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="group-desc-preview-10"]').text()).toContain('Fast partner DeepSeek route')
+
+    // Inline hide platform description toggle
+    await wrapper.get('[data-testid="edit-group-desc-10"]').trigger('click')
+    await wrapper.get('[data-testid="inline-group-desc-hide-10"]').trigger('click')
+    await wrapper.get('[data-testid="inline-group-desc-save-10"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.updateGroup).toHaveBeenNthCalledWith(2, 10, {
+      description: 'Fast partner DeepSeek route',
+      hide_description: true,
+    })
+    expect(wrapper.find('[data-testid="group-desc-hidden-badge-10"]').exists()).toBe(true)
+
+    // Quick bulk pricing preserves both description and hide_description
+    await wrapper.get('[data-testid="owner-quick-apply-groups-btn"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-yes"]').trigger('click')
+    await flushPromises()
+    expect(apiMock.batchUpdateGroups).toHaveBeenCalledWith([
+      expect.objectContaining({
+        group_id: 10,
+        description: 'Fast partner DeepSeek route',
+        hide_description: true,
+      }),
+    ])
+
+    // Full edit modal displays platform default reference and supports 1-click reset
+    await wrapper.get('[data-testid="edit-group-10"]').trigger('click')
+    expect(wrapper.get('[data-testid="edit-group-platform-description"]').text()).toContain(
+      'Platform default DeepSeek description',
+    )
+    expect(wrapper.find('[data-testid="reset-group-description-btn"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="reset-group-description-btn"]').trigger('click')
+    expect(
+      (wrapper.get('[data-testid="edit-group-description-input"]').element as HTMLTextAreaElement).value,
+    ).toBe('')
     wrapper.unmount()
   })
 
@@ -2099,7 +2235,16 @@ describe('SubsiteAdminView', () => {
       self_operated_funding_mode: 'balance_only',
     })
     apiMock.bindSelfOperatedGroupAccounts.mockResolvedValue({ group_id: 8101, account_ids: [9101] })
-    apiMock.createSelfOperatedAccount.mockResolvedValue({ id: 9102, name: 'Anthropic Key #2' })
+    apiMock.createSelfOperatedAccount.mockResolvedValue({
+      id: 9102,
+      name: 'Anthropic Key #2',
+      platform: 'anthropic',
+      type: 'apikey',
+      status: 'active',
+      schedulable: true,
+      concurrency: 5,
+      priority: 50,
+    })
 
     const wrapper = mountView()
     await flushPromises()
@@ -2124,9 +2269,13 @@ describe('SubsiteAdminView', () => {
     expect(wrapper.text()).toContain('Anthropic Key #1')
 
     await wrapper.get('[data-testid="open-create-self-operated-account-btn"]').trigger('click')
-    await wrapper.get('[data-testid="self-operated-account-name-input"]').setValue('Anthropic Key #2')
-    await wrapper.get('[data-testid="self-operated-account-apikey-input"]').setValue('test-key-must-not-leak')
-    await wrapper.get('#self-operated-account-form').trigger('submit')
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Anthropic Key #2')
+    await wrapper.get('[data-testid="wizard-next"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-key-must-not-leak')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
     await flushPromises()
     expect(apiMock.createSelfOperatedAccount).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -3302,6 +3451,53 @@ describe('SubsiteAdminView', () => {
     expect(
       (wrapper.find('[data-testid="auto-sync-pricing-value"]').element as HTMLInputElement).value,
     ).toBe('35')
+    wrapper.unmount()
+  })
+
+  it('renders funding breakdown alongside total_spent in the Users tab for desktop and mobile cards', async () => {
+    apiMock.listUsers.mockResolvedValueOnce({
+      items: [
+        {
+          id: 910099,
+          email: 'transfer-user@example.test',
+          username: 'TransferUser',
+          status: 'active',
+          balance: 35,
+          bonus_balance: 0,
+          owner_net_funded: 50,
+          max_refundable_clawback: 35,
+          max_balance_clawback: 35,
+          total_spent: 15,
+          total_recharged: 0,
+          funding_breakdown: {
+            owner_transfer_in: 50,
+            owner_redeem_in: 0,
+            owner_clawback_out: 0,
+            owner_net_funded: 50,
+            user_recharged: 0,
+            total_funded: 50,
+          },
+          allowed_groups: null,
+          group_rates: {},
+          created_at: '2026-12-09T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(wrapper.get('[data-testid="mobile-user-total-funded-910099"]').text()).toBe('$50.00')
+    expect(wrapper.get('[data-testid="user-total-funded-910099"]').text()).toBe('$50.00')
+    expect(wrapper.get('[data-testid="user-funding-hints-910099"]').text()).toContain(
+      'subsiteAdmin.users.funding.shortTransfer $50.00',
+    )
+    expect(wrapper.text()).toContain('$15.00')
     wrapper.unmount()
   })
 })

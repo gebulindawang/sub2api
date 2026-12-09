@@ -17,6 +17,7 @@ func TestCheckMigrationsRecognizesRenamedHistory(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"324_user_debt.sql", "323_user_debt.sql"},
 		{"325_crypto_signer_audit_actor.sql", "323_crypto_signer_audit_actor.sql"},
+		{"445_explicit_observer_role.sql", "431_explicit_observer_role.sql"},
 	} {
 		current, previous := pair[0], pair[1]
 		t.Run(current, func(t *testing.T) {

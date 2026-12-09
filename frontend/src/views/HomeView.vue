@@ -592,6 +592,20 @@
             class="underline decoration-current/45 underline-offset-4 transition-colors hover:text-primary"
           >{{ t('common.contactSupport') }}</a>
         </p>
+        <p v-if="docUrl" class="mt-2">
+          <router-link
+            v-if="!docsLink.external"
+            :to="docsLink.to"
+            class="underline decoration-current/45 underline-offset-4 transition-colors hover:text-primary"
+          >{{ t('home.docs') }}</router-link>
+          <a
+            v-else
+            :href="docUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="underline decoration-current/45 underline-offset-4 transition-colors hover:text-primary"
+          >{{ t('home.docs') }}</a>
+        </p>
         <p class="home-footer-copyright">
           <template v-if="isSubsite">&copy; {{ currentYear }} {{ siteName }}</template>
           <template v-else>© 2026 MENGHUAN CLOUD LLC</template>

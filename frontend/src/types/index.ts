@@ -351,6 +351,12 @@ export interface PublicSettings {
   subsite_enabled?: boolean
   subsite_self_apply_enabled?: boolean
   teams_enabled?: boolean
+  ai_tools_enabled?: boolean
+  personal_api_key_enabled?: boolean
+  api_key_create_verification_enabled?: boolean
+  bark_notify_enabled?: boolean
+  feishu_notify_enabled?: boolean
+  wecom_notify_enabled?: boolean
 }
 
 export interface AuthResponse {
@@ -1818,6 +1824,7 @@ export interface WindowStats {
 
 export interface UsageProgress {
   utilization: number // Percentage (0-100+, 100 = 100%)
+  utilization_unknown?: boolean
   resets_at: string | null
   remaining_seconds: number
   window_stats?: WindowStats | null // 窗口期统计（从窗口开始到当前的使用量）
@@ -1919,9 +1926,9 @@ export interface AccountUsageInfo {
   // 状态标记（后端自动推导）
   needs_verify?: boolean    // 需要人工验证（forbidden_type=validation）
   is_banned?: boolean       // 账号被封（forbidden_type=violation）
-  needs_reauth?: boolean    // token 失效需重新授权（401）
+  needs_reauth?: boolean    // 已确认需要重新授权
 
-  // 机器可读错误码：forbidden / unauthenticated / rate_limited / network_error
+  // 机器可读错误码：forbidden / unauthenticated / access_token_expired / rate_limited / network_error / quota_refresh_failed
   error_code?: string
 
   error?: string            // usage 获取失败时的错误信息
@@ -2183,7 +2190,7 @@ export interface CodexSessionImportResult {
 // ==================== Usage & Redeem Types ====================
 
 export type RedeemCodeType = 'balance' | 'concurrency' | 'subscription' | 'invitation' | 'bonus' | 'subsite_bonus'
-export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal'
+export type UsageRequestType = 'unknown' | 'sync' | 'stream' | 'ws_v2' | 'cyber' | 'live' | 'claude_refusal' | 'upstream_zero_output'
 export type ImageSizeSource = 'output' | 'input' | 'default' | 'legacy'
 export type ImageSizeBreakdown = Record<string, number>
 
@@ -2501,6 +2508,7 @@ export interface EndpointStat {
   total_tokens: number
   cost: number
   actual_cost: number
+  account_cost?: number
 }
 
 export interface GroupStat {

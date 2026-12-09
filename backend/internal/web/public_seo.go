@@ -6,8 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
+	htmlpkg "html"
 	"html/template"
 	"io/fs"
 	"net/http"
@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/singleflight"
 )
@@ -276,8 +277,10 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 	path := strings.ToLower(strings.TrimSuffix(c.Request.URL.Path, "/"))
 	switch path {
 	case "/robots.txt":
-		c.Header("Cache-Control", "no-cache")
-		c.String(http.StatusOK, "User-agent: *\nAllow: /\n\nSitemap: %s/sitemap.xml\n", seo.origin)
+		middleware.AppendVaryHeader(c, "Host")
+		middleware.AppendVaryHeader(c, "X-Forwarded-Proto")
+		c.Header("Cache-Control", "public, max-age=3600")
+		c.Data(http.StatusOK, "text/plain; charset=utf-8", buildRobotsTxt(seo.origin, false))
 		c.Abort()
 		return true
 	case "/sitemap.xml":
@@ -295,14 +298,9 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		return true
 	}
 	if !seo.isKnown(c.Request.URL.Path) {
-		c.Header("X-Robots-Tag", "noindex")
-		s.serveIndexHTMLPage(c, http.StatusNotFound, nil)
-		return true
+		return false
 	}
 	if path != "" && path != "/docs" && path != "/model-plaza" {
-		if path != "/legal" && !strings.HasPrefix(path, "/legal/") && !strings.HasPrefix(path, "/agent-setup") {
-			c.Header("X-Robots-Tag", "noindex")
-		}
 		return false
 	}
 	cfg, ok := s.seoSettings(c)
@@ -312,10 +310,13 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 	}
 	plaza := !cfg.BackendMode && cfg.ModelPlaza && !cfg.PlazaRequiresAuth
 	page := seoPage{Site: cfg.SiteName, Links: seo.pageLinks(plaza)}
+	if cfg.BackendMode {
+		c.Header("X-Robots-Tag", "noindex, nofollow")
+	}
 	switch path {
 	case "":
 		if cfg.BackendMode {
-			c.Header("X-Robots-Tag", "noindex")
+			c.Header("X-Robots-Tag", "noindex, nofollow")
 			return false
 		}
 		if strings.TrimSpace(cfg.CustomHome) != "" {
@@ -332,7 +333,7 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 	case "/docs":
 		doc, canonical, exists := seo.documentPage(c.Request)
 		if !exists {
-			c.Header("X-Robots-Tag", "noindex")
+			c.Header("X-Robots-Tag", "noindex, nofollow")
 			s.serveIndexHTMLPage(c, http.StatusNotFound, nil)
 			return true
 		}
@@ -367,12 +368,12 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		}
 	case "/model-plaza":
 		if !plaza || c.Query("embedded") == "1" {
-			c.Header("X-Robots-Tag", "noindex")
+			c.Header("X-Robots-Tag", "noindex, nofollow")
 			return false
 		}
 		family := c.Query("family")
 		if family != "" && !slices.ContainsFunc(seo.families, func(item seoFamily) bool { return item.ID == family }) {
-			c.Header("X-Robots-Tag", "noindex")
+			c.Header("X-Robots-Tag", "noindex, nofollow")
 			s.serveIndexHTMLPage(c, http.StatusNotFound, nil)
 			return true
 		}
@@ -383,7 +384,7 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 			return true
 		}
 		if page.Catalog == nil {
-			c.Header("X-Robots-Tag", "noindex")
+			c.Header("X-Robots-Tag", "noindex, nofollow")
 			return false
 		}
 		page.seoCopy = seo.manifest.Plaza
@@ -393,7 +394,7 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		if family != "" {
 			if len(page.Catalog) == 0 {
 				// A signed-in user may have a model in this family through a private group.
-				c.Header("X-Robots-Tag", "noindex")
+				c.Header("X-Robots-Tag", "noindex, nofollow")
 				return false
 			}
 			page.Canonical += "?family=" + url.QueryEscape(family)
@@ -407,12 +408,16 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 }
 
 func (seo *publicSEO) serveSitemap(c *gin.Context, home, plaza bool) {
-	type sitemapURL struct {
-		Location string `xml:"loc"`
-	}
-	paths := []string{"/docs", "/docs?page=codex", "/docs?page=claude-code", "/docs?page=gemini", "/docs?page=gemini-cli", "/docs?page=deepseek", "/docs?page=pricing", "/docs?page=authentication", "/docs?page=models", "/docs?page=image-generation", "/docs?page=video-generation"}
+	paths := make([]string, 0, len(seo.manifest.Docs)+len(seoLegalCatalog)+4)
 	if home {
-		paths = append([]string{"/"}, paths...)
+		paths = append(paths, "/")
+	}
+	for _, doc := range seo.manifest.Docs {
+		if doc.ID == seo.manifest.DefaultDoc {
+			paths = append(paths, "/docs")
+			continue
+		}
+		paths = append(paths, "/docs?page="+url.QueryEscape(doc.ID))
 	}
 	if home && plaza {
 		if families, err := seo.modelCatalog(c.Request.Context(), ""); err == nil && families != nil {
@@ -422,21 +427,24 @@ func (seo *publicSEO) serveSitemap(c *gin.Context, home, plaza bool) {
 			}
 		}
 	}
-	output := struct {
-		XMLName xml.Name     `xml:"http://www.sitemaps.org/schemas/sitemap/0.9 urlset"`
-		URLs    []sitemapURL `xml:"url"`
-	}{}
-	for _, p := range paths {
-		output.URLs = append(output.URLs, sitemapURL{seo.origin + p})
+	paths = append(paths, "/key-usage")
+	for _, legal := range seoLegalCatalog {
+		paths = append(paths, "/legal/"+legal.ID)
 	}
-	b, err := xml.Marshal(output)
-	if err != nil {
-		c.Status(http.StatusInternalServerError)
-		c.Abort()
-		return
+
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n")
+	for _, path := range paths {
+		b.WriteString("  <url><loc>")
+		b.WriteString(htmlpkg.EscapeString(seo.origin + path))
+		b.WriteString("</loc></url>\n")
 	}
-	c.Header("Cache-Control", "no-cache")
-	c.Data(http.StatusOK, "application/xml; charset=utf-8", append([]byte(xml.Header), b...))
+	b.WriteString("</urlset>\n")
+	middleware.AppendVaryHeader(c, "Host")
+	middleware.AppendVaryHeader(c, "X-Forwarded-Proto")
+	c.Header("Cache-Control", "public, max-age=3600")
+	c.Data(http.StatusOK, "application/xml; charset=utf-8", []byte(b.String()))
 	c.Abort()
 }
 
@@ -463,6 +471,7 @@ func renderPublicSEO(content []byte, page *seoPage) []byte {
 	if publicSEOHead.Execute(&head, page) != nil || publicSEOBody.Execute(&body, page) != nil {
 		return content
 	}
+	content = stripStaticMetaDescription(content)
 	start := bytes.Index(content, []byte("<title>"))
 	end := bytes.Index(content, []byte("</title>"))
 	marker := []byte(`<div id="app" class="isolate">`)

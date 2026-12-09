@@ -182,42 +182,58 @@ func (s *GatewayService) ForwardAsResponses(
 		proxyURL = account.Proxy.URL()
 	}
 
-	// 10. Build upstream request. The call ends with the client: a departed client
-	// closes the upstream at once, also while the response headers are awaited.
+	// 10. Build and send request, recovering a concurrent token rotation once.
+	// The call ends with the client: a departed client closes the upstream at once.
 	upstream := newAnthropicUpstreamCall(ctx, c, reqStream)
 	defer upstream.close()
-	upstreamReq, wireBody, err := s.buildUpstreamRequest(upstream.attempt(), c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-	// 入站 query 只放行白名单内的键（目前仅 beta），且不覆盖 buildUpstreamRequest
-	// 已写入的 ?beta=true；其余键（access_token、alt、key 等会改变上游鉴权或
-	// 响应形态的参数）一律丢弃，不原样带给上游。
-	mergeInboundQueryParams(upstreamReq, c)
+	var (
+		upstreamReq *http.Request
+		wireBody    []byte
+		resp        *http.Response
+	)
+	for retriedRotatedToken := false; ; {
+		upstreamReq, wireBody, err = s.buildUpstreamRequest(upstream.attempt(), c, account, anthropicBody, token, tokenType, mappedModel, reqStream, shouldMimicClaudeCode)
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+		// 入站 query 只放行白名单内的键（目前仅 beta），且不覆盖 buildUpstreamRequest
+		// 已写入的 ?beta=true；其余键（access_token、alt、key 等会改变上游鉴权或
+		// 响应形态的参数）一律丢弃，不原样带给上游。
+		mergeInboundQueryParams(upstreamReq, c)
 
-	// 11. Send request
-	upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
-	resp, err := s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
-	releaseUpstreamRequestPayload(upstreamReq, resp)
-	if err != nil {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
-		// The client left: no failover, no account fault. A request that was fully
-		// written to the upstream is billed for its input, estimated.
-		if upstream.departedClient(err) {
-			var gone *ForwardResult
-			if upstream.dispatched() {
-				gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, clientStream, startTime, nil)
-				if gone != nil {
-					gone.ReasoningEffort = reasoningEffort
-				}
+		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
+		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, s.tlsFPProfileService.ResolveTLSProfile(account))
+		releaseUpstreamRequestPayload(upstreamReq, resp)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
 			}
-			return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			// The client left: no failover, no account fault. A request that was fully
+			// written to the upstream is billed for its input, estimated.
+			if upstream.departedClient(err) {
+				var gone *ForwardResult
+				if upstream.dispatched() {
+					gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, clientStream, startTime, nil)
+					if gone != nil {
+						gone.ReasoningEffort = reasoningEffort
+					}
+				}
+				return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			transportEvent := OpsUpstreamErrorEvent{
+				UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
+			}
+			return nil, s.handleUpstreamTransportError(ctx, c, account, err, transportEvent)
 		}
-		return nil, s.handleUpstreamTransportError(ctx, c, account, err, OpsUpstreamErrorEvent{
-			UpstreamURL: safeUpstreamURL(upstreamReq.URL.String()),
-		})
+		if resp.StatusCode == http.StatusUnauthorized && !retriedRotatedToken {
+			if rotatedToken := s.rotatedClaudeAccessToken(ctx, account, token); rotatedToken != "" {
+				_ = resp.Body.Close()
+				token = rotatedToken
+				retriedRotatedToken = true
+				continue
+			}
+		}
+		break
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -271,7 +287,7 @@ func (s *GatewayService) ForwardAsResponses(
 	estimate := anthropicEstimateSource{
 		account:   account,
 		body:      wireBody,
-		outputCap: resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(wireBody), resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)),
+		outputCap: resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(wireBody, incompleteProtocolAnthropic), resolveModelMaxOutputTokens(s.billingService, account, mappedModel, originalModel)),
 		model:     originalModel,
 	}
 	var result *ForwardResult
@@ -280,7 +296,7 @@ func (s *GatewayService) ForwardAsResponses(
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(estimate.body) > 0 {
-				estimate.precomputedInputToks = estimateRequestInputTokens(estimate.body)
+				estimate.precomputedInputToks = estimateRequestInputTokensForProtocol(estimate.body, incompleteProtocolAnthropic, mappedModel, originalModel)
 				estimate.hasPrecomputed = true
 			}
 			estimate.body = nil
@@ -621,7 +637,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 	scanErr := scanner.Err()
 	// The client left before the answer was complete: the upstream was closed, there
 	// is nobody to write to, and no usage will ever arrive. Bill what was produced.
-	if !sawStop && clientWatch.isGone() {
+	if !sawStop && isGinClientStreamDisconnect(c, false, clientWatch.isGone()) {
 		clientWatch.markGone()
 		estimate.fill(&usage, progress, requestID, true, scanErr)
 		responseMsgID := ""
@@ -644,6 +660,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 			SearchCount: usage.WebSearchRequests,
 		}, newAnthropicClientGoneError(anthropicGoneStream, scanErr)
 	}
+	scanErr = normalizeNonClientCancelError(scanErr)
 	if scanErr != nil {
 		if !errors.Is(scanErr, context.Canceled) && !errors.Is(scanErr, context.DeadlineExceeded) {
 			logger.L().Warn("forward_as_responses buffered: read error",
@@ -961,11 +978,12 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 	// A departed client is billed for the dispatched request; an attached client
 	// only for the output that was really produced.
 	if !sawStop {
-		if clientDisconnected || clientWatch.isGone() {
+		if isGinClientStreamDisconnect(c, clientDisconnected, clientWatch.isGone()) {
 			markClientGone("request context ended")
 			estimate.fill(&usage, progress, requestID, true, readErr)
 			return resultWithUsage(), newAnthropicClientGoneError(anthropicGoneStream, readErr)
 		}
+		readErr = normalizeNonClientCancelError(readErr)
 		estimate.fill(&usage, progress, requestID, false, readErr)
 	}
 

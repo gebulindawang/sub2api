@@ -123,9 +123,10 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			return nil, s.writeChatCompletionsError(c, http.StatusBadGateway, "upstream_error", err.Error())
 		}
 		requestIDHeader = idHeader
@@ -140,8 +141,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 					clientErr = c.Request.Context().Err()
 				}
 				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, originalChatBody, originalModel, mappedModel, clientStream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, originalChatBody, originalModel, mappedModel, clientStream, startTime, incompleteProtocolOpenAIChat,
 					), clientErr
 				}
 				return nil, clientErr
@@ -295,8 +296,8 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(originalChatBody) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(originalChatBody)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(originalChatBody)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(originalChatBody, incompleteProtocolOpenAIChat, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(originalChatBody, incompleteProtocolOpenAIChat)
 				hasEstimatedInputTokens = true
 			}
 			originalChatBody = nil
@@ -323,7 +324,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		}
 	} else if useUpstreamStream {
 		collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-		collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, account.Type == AccountTypeOAuth, nil)
+		collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, account.Type == AccountTypeOAuth, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), nil)
 		if err != nil {
 			if isBalanceHoldTopUpError(err) {
 				_ = resp.Body.Close()
@@ -352,7 +353,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		usageResp, err := s.handleChatCompletionsNonStreamingResponseFromGemini(c, resp, originalModel, account.Type == AccountTypeOAuth)
 		if err != nil {
 			if !geminiClientGoneCtx(ctx, c) {
-				return nil, err
+				return nil, normalizeNonClientCancelError(err)
 			}
 			clientGone, usage = true, nil
 		} else {
@@ -368,7 +369,7 @@ func (s *GeminiMessagesCompatService) forwardClaudeBodyAsChatCompletions(
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, originalChatBody, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolOpenAIChat, originalModel)
 	}
 
 	imageCount := 0
@@ -695,10 +696,10 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 	nextBlockIndex := 0
 	openBlockIndex := -1
 	openBlockType := ""
-	seenText := ""
+	var seenText geminiTextDelta
 	openToolIndex := -1
 	openToolName := ""
-	seenToolJSON := ""
+	var seenToolJSON geminiTextDelta
 
 	closeOpenBlock := func() bool {
 		if openBlockIndex < 0 {
@@ -716,16 +717,17 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 		disconnected := emitAnthropicEvent(&apicompat.AnthropicStreamEvent{Type: "content_block_stop"})
 		openToolIndex = -1
 		openToolName = ""
-		seenToolJSON = ""
+		seenToolJSON.reset()
 		return disconnected
 	}
 
+	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	reader := bufio.NewReader(resp.Body)
 	for {
 		if geminiClientGone(c) {
 			return disconnectedResult(), nil
 		}
-		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, err := readSSELineStringLimited(reader, lineLimit)
 		if len(line) > 0 {
 			trimmed := strings.TrimRight(line, "\r\n")
 			if strings.HasPrefix(trimmed, "data:") {
@@ -759,8 +761,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 										return disconnectedResult(), nil
 									}
 								}
-								delta, newSeen := computeGeminiTextDelta(seenText, text)
-								seenText = newSeen
+								delta := seenText.next(text)
 								if delta == "" {
 									continue
 								}
@@ -855,8 +856,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 										argsJSONText = string(b)
 									}
 								}
-								delta, newSeen := computeGeminiTextDelta(seenToolJSON, argsJSONText)
-								seenToolJSON = newSeen
+								delta := seenToolJSON.next(argsJSONText)
 								if delta != "" {
 									meter.addText(delta)
 									observedToolBytes += len(delta)
@@ -905,7 +905,7 @@ func (s *GeminiMessagesCompatService) handleChatCompletionsStreamingResponseFrom
 			if geminiClientGone(c) {
 				return disconnectedResult(), nil
 			}
-			return nil, fmt.Errorf("stream read error: %w", err)
+			return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(err))
 		}
 	}
 

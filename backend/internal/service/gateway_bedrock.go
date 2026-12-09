@@ -129,6 +129,9 @@ func (s *GatewayService) forwardBedrock(
 			}
 			return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
 		}
+		if !isClientContextEnded(ctx, c) {
+			return nil, normalizeNonClientCancelError(err)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -141,7 +144,7 @@ func (s *GatewayService) forwardBedrock(
 
 	// 错误/failover 处理
 	if resp.StatusCode >= 400 {
-		return s.handleBedrockUpstreamErrors(ctx, resp, c, account)
+		return s.handleBedrockUpstreamErrors(ctx, resp, c, account, bedrockSchedulingModelKey(ctx, account, reqModel))
 	}
 
 	// Bedrock 分支绕过通用 Forward 成功路径，这里保持上游接受回调语义一致。
@@ -156,13 +159,13 @@ func (s *GatewayService) forwardBedrock(
 	var nonBillableUpstreamError bool
 	if reqStream {
 		modelMaxOutputTokens := resolveModelMaxOutputTokens(s.billingService, account, mappedModel, reqModel)
-		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokens(body), modelMaxOutputTokens)
+		incompleteOutputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic), modelMaxOutputTokens)
 		var estimatedInputTokens int
 		var hasEstimatedInputTokens bool
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if !IsStreamInputUsageObserved(ctx, c) && len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, mappedModel, reqModel)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -195,7 +198,7 @@ func (s *GatewayService) forwardBedrock(
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, reqModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
 			}
-			return nil, err
+			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}
 		usage = nonStreamResult.ClaudeUsage
 		nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
@@ -329,10 +332,16 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
+	modelKey string,
 ) (*ForwardResult, error) {
 	respBody, _ := s.readUpstreamErrorBody(resp)
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
+
+	// 内容过滤由请求内容决定，换号结果相同：不换号，按普通错误返回客户端。
+	if resp.StatusCode >= http.StatusInternalServerError && isBedrockContentFilterError(resp.StatusCode, respBody) {
+		return s.handleErrorResponse(ctx, resp, c, account, modelKey)
+	}
 
 	if s.shouldRetryUpstreamErrorForResponse(account, resp) {
 		if s.shouldFailoverUpstreamResponse(resp.StatusCode, resp.Header, respBody) {
@@ -361,7 +370,7 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 	}
 
 	if s.shouldFailoverUpstreamResponse(resp.StatusCode, resp.Header, respBody) {
-		s.handleFailoverSideEffects(ctx, resp, account)
+		s.handleFailoverSideEffects(ctx, resp, account, modelKey)
 		appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 			ProxyID:            opsUpstreamProxyID(account),
 			ProxyName:          opsUpstreamProxyName(account),
@@ -380,7 +389,7 @@ func (s *GatewayService) handleBedrockUpstreamErrors(
 		}
 	}
 
-	return s.handleErrorResponse(ctx, resp, c, account)
+	return s.handleErrorResponse(ctx, resp, c, account, modelKey)
 }
 
 // buildUpstreamRequestBedrock 构建 Bedrock 上游请求

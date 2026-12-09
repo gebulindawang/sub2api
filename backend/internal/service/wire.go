@@ -1504,6 +1504,7 @@ func ProvideSubsiteConsoleService(
 	upstreamBillingProbeSvc *UpstreamBillingProbeService,
 	rateLimitSvc *RateLimitService,
 	paymentService *PaymentService,
+	concurrencyService *ConcurrencyService,
 ) *SubsiteConsoleService {
 	svc := NewSubsiteConsoleService(subsiteService, userRepo, apiKeyRepo, announcementSvc, authService, emailService, totpService, billingCache, authCache, settingService)
 	svc.SetSecurityService(securityService)
@@ -1519,6 +1520,7 @@ func ProvideSubsiteConsoleService(
 	svc.SetSelfOperatedDeps(accountRepo, groupRepo, schedulerSnapshot)
 	svc.SetSelfOperatedR4Deps(accountTestSvc, upstreamBillingProbeSvc, rateLimitSvc)
 	svc.SetPaymentService(paymentService)
+	svc.SetConcurrencyService(concurrencyService)
 	return svc
 }
 
@@ -1663,6 +1665,7 @@ func ProvideAdminService(
 	channelCacheInvalidator ChannelCacheInvalidator,
 	subsiteService *SubsiteService,
 	teamRepo TeamRepository,
+	userPlatformQuotaRepo UserPlatformQuotaRepository,
 ) AdminService {
 	svc := NewAdminService(
 		cfg,
@@ -1698,6 +1701,11 @@ func ProvideAdminService(
 		SetTeamRepository(TeamRepository)
 	}); ok {
 		setter.SetTeamRepository(teamRepo)
+	}
+	if setter, ok := svc.(interface {
+		SetUserPlatformQuotaRepository(UserPlatformQuotaRepository)
+	}); ok {
+		setter.SetUserPlatformQuotaRepository(userPlatformQuotaRepo)
 	}
 	return svc
 }

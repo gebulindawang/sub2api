@@ -781,6 +781,20 @@ func TestGetFallbackPricing_FamilyMatching(t *testing.T) {
 
 		// ---- MiniMax M 系列 ----
 		{
+			name:              "minimax m4",
+			model:             "MiniMax-M4",
+			expectedInput:     0.80e-6,
+			expectedOutput:    floatPtr(3.10e-6),
+			expectedCacheRead: floatPtr(0.05e-6),
+		},
+		{
+			name:              "minimax m4 prefixed",
+			model:             "minimax/MiniMax-M4",
+			expectedInput:     0.80e-6,
+			expectedOutput:    floatPtr(3.10e-6),
+			expectedCacheRead: floatPtr(0.05e-6),
+		},
+		{
 			name:              "minimax m3",
 			model:             "minimax-m3",
 			expectedInput:     0.60e-6,
@@ -967,6 +981,28 @@ func TestComputeTokenBreakdown_GptImage2ImageEditIssue4386(t *testing.T) {
 	require.Zero(t, cost.OutputCost, "输出全部为图片，文本输出费用为 0")
 	require.InDelta(t, wantImageOutput, cost.ImageOutputCost, 1e-15)
 	require.InDelta(t, 0.016081, cost.TotalCost, 1e-9, "总额应为 $0.016081（修复前为 $0.015025）")
+}
+
+func TestComputeTokenBreakdown_ZeroImageInputPriceDoesNotSplitGhostImageInputCost(t *testing.T) {
+	svc := newTestBillingService()
+
+	pricing := &ModelPricing{
+		InputPricePerToken:      2e-6,
+		OutputPricePerToken:     8e-6,
+		ImageInputPricePerToken: 0,
+	}
+	tokens := UsageTokens{
+		InputTokens:      1200,
+		ImageInputTokens: 3000, // e.g. cached image tokens exceeding uncached input_tokens
+		OutputTokens:     500,
+	}
+
+	cost := svc.computeTokenBreakdown(pricing, tokens, 1.0, "", false)
+
+	require.InDelta(t, float64(1200)*2e-6, cost.InputCost, 1e-15, "all input tokens stay in InputCost when ImageInputPricePerToken==0")
+	require.Zero(t, cost.ImageInputCost, "must not synthesize ghost ImageInputCost")
+	require.InDelta(t, float64(500)*8e-6, cost.OutputCost, 1e-15)
+	require.InDelta(t, float64(1200)*2e-6+float64(500)*8e-6, cost.TotalCost, 1e-15)
 }
 func TestCalculateImageCost(t *testing.T) {
 	svc := newTestBillingService()

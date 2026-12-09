@@ -877,9 +877,10 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			// Local build error: don't retry.
 			if strings.Contains(err.Error(), "missing project_id") {
 				return nil, s.writeClaudeError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
@@ -898,8 +899,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					clientErr = c.Request.Context().Err()
 				}
 				if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, req.Stream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, req.Stream, startTime, incompleteProtocolAnthropic,
 					), clientErr
 				}
 				return nil, clientErr
@@ -1226,8 +1227,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolAnthropic, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolAnthropic)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1269,7 +1270,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 	} else {
 		if useUpstreamStream {
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, true, nil)
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, true, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), nil)
 			if stats.dataEvents == 0 && !stats.fallback.Truncated() {
 				stats.errorSignal, _ = detectGeminiResponseSignalInBody(stats.fallback.Bytes())
 				stats.nonBillableUpstreamError = stats.errorSignal.Kind == geminiSignalError
@@ -1319,7 +1320,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 					responseErr = err
 				} else {
 					if !geminiClientGoneCtx(ctx, c) {
-						return nil, err
+						return nil, normalizeNonClientCancelError(err)
 					}
 					clientGone, usage = true, nil
 				}
@@ -1334,7 +1335,7 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolAnthropic, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -1564,9 +1565,10 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
 		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
+			err = normalizeNonClientCancelError(err)
 			// Local build error: don't retry, and always sanitize before writing
 			// so malformed or private relay base URLs never leak even when the
 			// group disables upstream-error redaction.
@@ -1588,8 +1590,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 					clientErr = c.Request.Context().Err()
 				}
 				if action != "countTokens" && geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime,
+					return geminiClientGoneForwardResultForProtocol(
+						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime, incompleteProtocolGemini,
 					), clientErr
 				}
 				return nil, clientErr
@@ -1741,14 +1743,15 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			estimated := estimateGeminiCountTokens(body)
 			c.JSON(http.StatusOK, map[string]any{"totalTokens": estimated})
 			return &ForwardResult{
-				RequestID:       requestID,
-				UpstreamHeaders: resp.Header,
-				Usage:           ClaudeUsage{},
-				Model:           originalModel,
-				UpstreamModel:   mappedModel,
-				Stream:          false,
-				Duration:        time.Since(startTime),
-				FirstTokenMs:    nil,
+				RequestID:        requestID,
+				UpstreamHeaders:  resp.Header,
+				Usage:            ClaudeUsage{},
+				Model:            originalModel,
+				UpstreamModel:    mappedModel,
+				Stream:           false,
+				Duration:         time.Since(startTime),
+				FirstTokenMs:     nil,
+				noOutputExpected: isGeminiNonGenerationAction(action),
 			}, nil
 		}
 
@@ -1891,8 +1894,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		var popRelease func()
 		ctx, popRelease = PushServiceRequestBodyRelease(ctx, c, func(_ *Account) {
 			if len(body) > 0 {
-				estimatedInputTokens = estimateRequestInputTokens(body)
-				requestedMaxOutputTokens = extractRequestedMaxOutputTokens(body)
+				estimatedInputTokens = estimateRequestInputTokensForProtocol(body, incompleteProtocolGemini, mappedModel, originalModel)
+				requestedMaxOutputTokens = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolGemini)
 				hasEstimatedInputTokens = true
 			}
 			body = nil
@@ -1920,7 +1923,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if useUpstreamStream {
 			var best geminiResponseSignal
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
-			collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, isOAuth, func(rawBytes []byte) {
+			collected, usageObj, stats, err := collectGeminiSSEObservedWithLimits(collectCtx, resp.Body, isOAuth, resolveGeminiSSELineLimit(s.cfg), resolveUpstreamResponseReadLimit(s.cfg), func(rawBytes []byte) {
 				if observeGrounding != nil {
 					observeGrounding(rawBytes)
 				}
@@ -1986,7 +1989,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			nonBillableUpstreamError = c.GetBool(geminiNativeNonBillableErrorKey)
 			if err != nil {
 				if errors.Is(err, ErrUpstreamResponseBodyTooLarge) || !geminiClientGoneCtx(ctx, c) {
-					return nil, err
+					return nil, normalizeNonClientCancelError(err)
 				}
 				if action == "countTokens" {
 					return nil, geminiClientErr(ctx, c, err)
@@ -2006,7 +2009,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if balanceAborted {
 			event = "gemini_usage.balance_abort_estimated"
 		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
+		applyIncompleteGeminiUsageWithCapForProtocol(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, incompleteProtocolGemini, originalModel)
 	}
 
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
@@ -2040,7 +2043,17 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		geminiGroundingQueryCount:     queryCount,
+		noOutputExpected:              isGeminiNonGenerationAction(action),
 	}, responseErr
+}
+
+func isGeminiNonGenerationAction(action string) bool {
+	switch strings.TrimSpace(action) {
+	case "countTokens", "embedContent", "batchEmbedContents":
+		return true
+	default:
+		return false
+	}
 }
 
 // checkErrorPolicyInLoop 在重试循环内预检查错误策略。
@@ -2473,8 +2486,11 @@ func (w *geminiWriteTracker) WriteString(s string) (int, error) {
 }
 
 func (s *GeminiMessagesCompatService) handleNonStreamingResponse(c *gin.Context, resp *http.Response, originalModel string) (*ClaudeUsage, geminiResponseSignal, error) {
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, anthropicTooLargeError)
 	if err != nil {
+		if errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+			return nil, geminiResponseSignal{}, err
+		}
 		return nil, geminiResponseSignal{}, s.writeClaudeError(c, http.StatusBadGateway, "upstream_error", "Failed to read upstream response")
 	}
 
@@ -2575,11 +2591,11 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 	nextBlockIndex := 0
 	openBlockIndex := -1
 	openBlockType := ""
-	seenText := ""
+	var seenText geminiTextDelta
 	openToolIndex := -1
 	openToolID := ""
 	openToolName := ""
-	seenToolJSON := ""
+	var seenToolJSON geminiTextDelta
 
 	var meter geminiOutputMeter
 	goneResult := func() (*geminiStreamResult, error) {
@@ -2608,13 +2624,14 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 		}, wrapStreamOutputHoldTopUpFailure(topUpErr)
 	}
 
+	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	reader := bufio.NewReader(resp.Body)
 	var parser openAICompatSSEFrameParser
 	for {
 		if tracker.failed || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, readErr := readSSELineStringLimited(reader, lineLimit)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			if tracker.failed || geminiClientGone(c) {
 				return goneResult()
@@ -2622,7 +2639,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 			if nonBillableUpstreamError {
 				return &geminiStreamResult{usage: &usage, firstTokenMs: firstTokenMs, nonBillableUpstreamError: true}, s.writeGeminiMessagesSignalError(c, errorSignal, true)
 			}
-			return nil, fmt.Errorf("stream read error: %w", readErr)
+			return nil, fmt.Errorf("stream read error: %w", normalizeNonClientCancelError(readErr))
 		}
 
 		trimmed := strings.TrimRight(line, "\r\n")
@@ -2688,11 +2705,10 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 					openToolIndex = -1
 					openToolName = ""
-					seenToolJSON = ""
+					seenToolJSON.reset()
 				}
 
-				delta, newSeen := computeGeminiTextDelta(seenText, text)
-				seenText = newSeen
+				delta := seenText.next(text)
 				if delta == "" {
 					continue
 				}
@@ -2773,7 +2789,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					})
 					openToolIndex = -1
 					openToolName = ""
-					seenToolJSON = ""
+					seenToolJSON.reset()
 				}
 
 				observedToolBytes := 0
@@ -2812,8 +2828,7 @@ func (s *GeminiMessagesCompatService) handleStreamingResponse(c *gin.Context, re
 					}
 				}
 
-				delta, newSeen := computeGeminiTextDelta(seenToolJSON, argsJSONText)
-				seenToolJSON = newSeen
+				delta := seenToolJSON.next(argsJSONText)
 				meter.addText(delta)
 				observedToolBytes += len(delta)
 				if delta != "" {
@@ -2994,8 +3009,54 @@ type geminiSSECollectStats struct {
 // active BalancePreauthorizationGuard on ctx so low-balance buffered streams
 // abort immediately rather than draining unbounded upstream output.
 func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, isOAuth bool, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
+	return collectGeminiSSEObservedWithLimit(ctx, body, isOAuth, sseScannerTokenMax, observe)
+}
+
+func collectGeminiSSEObservedWithLimit(ctx context.Context, body io.Reader, isOAuth bool, maxLineSize int, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
+	return collectGeminiSSEObservedWithLimits(ctx, body, isOAuth, maxLineSize, resolveUpstreamResponseReadLimit(nil), observe)
+}
+
+var errUpstreamStreamCollectTooLarge = errors.New("upstream stream response exceeds total size limit")
+
+type boundedTotalBytesReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func newBoundedTotalBytesReader(r io.Reader, limit int64) io.Reader {
+	if r == nil || limit <= 0 {
+		return r
+	}
+	return &boundedTotalBytesReader{r: r, limit: limit}
+}
+
+func (b *boundedTotalBytesReader) Read(p []byte) (int, error) {
+	if b.read > b.limit {
+		return 0, errUpstreamStreamCollectTooLarge
+	}
+	remaining := b.limit - b.read
+	if remaining < math.MaxInt64 && int64(len(p)) > remaining+1 {
+		p = p[:remaining+1]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	if b.read > b.limit {
+		return 0, errUpstreamStreamCollectTooLarge
+	}
+	return n, err
+}
+
+func collectGeminiSSEObservedWithLimits(ctx context.Context, body io.Reader, isOAuth bool, maxLineSize int, maxTotalBytes int64, observe func(rawBytes []byte)) (map[string]any, *ClaudeUsage, geminiSSECollectStats, error) {
 	streamBalanceGuard, _ := BalancePreauthorizationGuardFromContext(ctx)
-	reader := bufio.NewReader(body)
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = resolveUpstreamResponseReadLimit(nil)
+	}
+	frameLimit := int64(maxLineSize)
+	if frameLimit <= 0 || frameLimit > maxTotalBytes {
+		frameLimit = maxTotalBytes
+	}
+	reader := bufio.NewReader(newUpstreamErrorFrameReader(newBoundedTotalBytesReader(body, maxTotalBytes), frameLimit))
 	var parser openAICompatSSEFrameParser
 	var last map[string]any
 	var lastWithParts map[string]any
@@ -3005,7 +3066,7 @@ func collectGeminiSSEObservedWithContext(ctx context.Context, body io.Reader, is
 	sawFinishReason := false
 
 	for {
-		line, readErr := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, readErr := readSSELineStringLimited(reader, maxLineSize)
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			// Drop a truncated line, but retain errors and usage from complete events.
 			return nil, usage, stats, readErr
@@ -3245,9 +3306,10 @@ func estimateTokensForText(s string) int {
 }
 
 type UpstreamHTTPResult struct {
-	StatusCode int
-	Headers    http.Header
-	Body       []byte
+	StatusCode      int
+	Headers         http.Header
+	WWWAuthenticate string
+	Body            []byte
 }
 
 func (s *GeminiMessagesCompatService) handleNativeNonStreamingResponse(c *gin.Context, resp *http.Response, isOAuth bool, account *Account, upstreamRequestID string, observeGrounding func([]byte)) (*ClaudeUsage, error) {
@@ -3550,9 +3612,10 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		return nil, errors.New("streaming not supported")
 	}
 
+	lineLimit := resolveGeminiSSELineLimit(s.cfg)
 	readLimit := resolveUpstreamResponseReadLimit(s.cfg)
-	if readLimit <= 0 || readLimit > int64(sseScannerTokenMax) {
-		readLimit = int64(sseScannerTokenMax)
+	if readLimit <= 0 || readLimit > int64(lineLimit) {
+		readLimit = int64(lineLimit)
 	}
 	reader := bufio.NewReader(newUpstreamErrorFrameReader(resp.Body, readLimit))
 	usage := &ClaudeUsage{}
@@ -3603,7 +3666,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 		if clientGone || geminiClientGone(c) {
 			return goneResult()
 		}
-		line, err := readSSELineStringLimited(reader, sseScannerTokenMax)
+		line, err := readSSELineStringLimited(reader, lineLimit)
 		if err != nil && !errors.Is(err, io.EOF) && (clientGone || geminiClientGone(c)) {
 			// A line cut short by the disconnect is dropped: a truncated usageMetadata
 			// would parse into a smaller number than the upstream reported.
@@ -3712,7 +3775,7 @@ func (s *GeminiMessagesCompatService) handleNativeStreamingResponse(c *gin.Conte
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, normalizeNonClientCancelError(err)
 		}
 	}
 
@@ -3788,13 +3851,11 @@ func (s *GeminiMessagesCompatService) ForwardAIStudioGET(ctx context.Context, ac
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	wwwAuthenticate := resp.Header.Get("Www-Authenticate")
 	filteredHeaders := responseheaders.FilterHeaders(resp.Header, s.responseHeaderFilter)
-	if wwwAuthenticate != "" {
-		filteredHeaders.Set("Www-Authenticate", wwwAuthenticate)
-	}
 	return &UpstreamHTTPResult{
-		StatusCode: resp.StatusCode,
-		Headers:    filteredHeaders,
-		Body:       body,
+		StatusCode:      resp.StatusCode,
+		Headers:         filteredHeaders,
+		WWWAuthenticate: wwwAuthenticate,
+		Body:            body,
 	}, nil
 }
 
@@ -4164,22 +4225,38 @@ func extractGeminiParts(geminiResp map[string]any) []map[string]any {
 	return nil
 }
 
-func computeGeminiTextDelta(seen, incoming string) (delta, newSeen string) {
+// geminiTextDelta tracks the text already emitted for one stream block. Only the
+// storage differs from concatenating strings: appends are amortized, so
+// delta-mode streams no longer copy the whole prefix on every chunk.
+type geminiTextDelta struct {
+	seen strings.Builder
+}
+
+// next returns the part of incoming that has not been emitted yet.
+func (d *geminiTextDelta) next(incoming string) string {
 	incoming = strings.TrimSuffix(incoming, "\u0000")
 	if incoming == "" {
-		return "", seen
+		return ""
 	}
+	seen := d.seen.String()
 
 	// Cumulative mode: incoming contains full text so far.
 	if strings.HasPrefix(incoming, seen) {
-		return strings.TrimPrefix(incoming, seen), incoming
+		delta := incoming[len(seen):]
+		_, _ = d.seen.WriteString(delta)
+		return delta
 	}
 	// Duplicate/rewind: ignore.
 	if strings.HasPrefix(seen, incoming) {
-		return "", seen
+		return ""
 	}
 	// Delta mode: treat incoming as incremental chunk.
-	return incoming, seen + incoming
+	_, _ = d.seen.WriteString(incoming)
+	return incoming
+}
+
+func (d *geminiTextDelta) reset() {
+	d.seen.Reset()
 }
 
 func mapGeminiFinishReasonToClaudeStopReason(finishReason string) string {

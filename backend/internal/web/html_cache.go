@@ -22,6 +22,7 @@ const (
 type htmlCacheEntry struct {
 	cachedHTML      []byte
 	settingsJSON    []byte
+	seoMeta         seoSiteMeta
 	etag            string
 	renderedVersion uint64
 	expiresAt       time.Time
@@ -39,8 +40,9 @@ type HTMLCache struct {
 // CachedHTML represents the cache state
 type CachedHTML struct {
 	Content      []byte
-	ETag         string
 	settingsJSON []byte
+	SEOMeta      seoSiteMeta
+	ETag         string
 }
 
 // NewHTMLCache creates a new HTML cache instance with the default TTL
@@ -130,8 +132,9 @@ func (c *HTMLCache) getLocked(tenantKey string, version uint64, checkVersion boo
 	}
 	return &CachedHTML{
 		Content:      entry.cachedHTML,
-		ETag:         entry.etag,
 		settingsJSON: entry.settingsJSON,
+		SEOMeta:      entry.seoMeta,
+		ETag:         entry.etag,
 	}
 }
 
@@ -200,6 +203,7 @@ func (c *HTMLCache) SetForKeyAndVersion(tenantKey string, html []byte, settingsJ
 	c.entries[tenantKey] = &htmlCacheEntry{
 		cachedHTML:      html,
 		settingsJSON:    settingsJSON,
+		seoMeta:         extractSEOSiteMeta(settingsJSON),
 		renderedVersion: version,
 		etag:            etag,
 		expiresAt:       time.Now().Add(c.ttl),

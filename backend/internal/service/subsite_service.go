@@ -122,16 +122,31 @@ type SubsiteDomain struct {
 }
 
 type SubsiteGroupConfig struct {
-	ID             int64     `json:"id"`
-	SubsiteID      int64     `json:"subsite_id"`
-	GroupID        int64     `json:"group_id"`
-	Enabled        bool      `json:"enabled"`
-	DisplayName    string    `json:"display_name"`
-	Description    string    `json:"description"`
-	RateMultiplier float64   `json:"rate_multiplier"`
-	SortOrder      int       `json:"sort_order"`
-	CreatedAt      time.Time `json:"created_at"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	ID              int64     `json:"id"`
+	SubsiteID       int64     `json:"subsite_id"`
+	GroupID         int64     `json:"group_id"`
+	Enabled         bool      `json:"enabled"`
+	DisplayName     string    `json:"display_name"`
+	Description     string    `json:"description"`
+	HideDescription bool      `json:"hide_description"`
+	RateMultiplier  float64   `json:"rate_multiplier"`
+	SortOrder       int       `json:"sort_order"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// SubsiteGroupDisplayPatch selectively updates display metadata on a
+// subsite_group_configs row without touching unspecified columns.
+type SubsiteGroupDisplayPatch struct {
+	DisplayName     *string
+	Description     *string
+	HideDescription *bool
+}
+
+// SubsiteGroupDisplayRepository is an optional SubsiteRepository extension
+// providing atomic partial display-metadata upserts on subsite_group_configs.
+type SubsiteGroupDisplayRepository interface {
+	UpsertGroupDisplay(ctx context.Context, subsiteID, groupID int64, patch SubsiteGroupDisplayPatch, defaultRateMultiplier float64) (*SubsiteGroupConfig, error)
 }
 
 type SubsiteUserGroupRate struct {
@@ -148,6 +163,7 @@ type SubsiteWallet struct {
 	SubsiteID           int64     `json:"subsite_id"`
 	FrozenCommission    float64   `json:"frozen_commission"`
 	AvailableCommission float64   `json:"available_commission"`
+	PendingWithdrawal   float64   `json:"pending_withdrawal"`
 	TotalEarned         float64   `json:"total_earned"`
 	TotalWithdrawn      float64   `json:"total_withdrawn"`
 	DebtBalance         float64   `json:"debt_balance"`
@@ -234,33 +250,53 @@ type SubsiteDashboardSummary struct {
 	Last30DaysRecharge  float64 `json:"last_30d_recharge"`
 	FrozenCommission    float64 `json:"frozen_commission"`
 	AvailableCommission float64 `json:"available_commission"`
+	PendingWithdrawal   float64 `json:"pending_withdrawal"`
 	TotalEarned         float64 `json:"total_earned"`
 	TotalWithdrawn      float64 `json:"total_withdrawn"`
 	DebtBalance         float64 `json:"debt_balance"`
 }
 
+// SubsiteUserFundingBreakdown splits a subsite downstream user's funding inflows
+// and owner-reclaimed clawbacks for display without altering users.total_recharged
+// or total_spent ledger semantics:
+//   - OwnerTransferIn: settled direct owner-to-sub-user balance transfers (subsite_commission_ledger source_type='sub_user_transfer').
+//   - OwnerRedeemIn: used subsite-issued balance redeem codes (redeem_codes subsite_id=$1, type='balance', status='used').
+//   - OwnerClawbackOut: owner-funded balance clawbacks returned to owner / owner debt (subsite_offline_clawbacks channel='balance', SUM(debt_offset + owner_refunded)).
+//   - OwnerNetFunded: max(0, OwnerTransferIn + OwnerRedeemIn - OwnerClawbackOut), matching top-level OwnerNetFunded.
+//   - UserRecharged: max(0, TotalRecharged - OwnerRedeemIn), avoiding double-counting owner balance redeem codes that also increment users.total_recharged.
+//   - TotalFunded: UserRecharged + OwnerTransferIn + OwnerRedeemIn (reconciled gross funding received).
+type SubsiteUserFundingBreakdown struct {
+	OwnerTransferIn  float64 `json:"owner_transfer_in"`
+	OwnerRedeemIn    float64 `json:"owner_redeem_in"`
+	OwnerClawbackOut float64 `json:"owner_clawback_out"`
+	OwnerNetFunded   float64 `json:"owner_net_funded"`
+	UserRecharged    float64 `json:"user_recharged"`
+	TotalFunded      float64 `json:"total_funded"`
+}
+
 type SubsiteUserSummary struct {
-	ID                    int64             `json:"id"`
-	Email                 string            `json:"email"`
-	Username              string            `json:"username"`
-	Status                string            `json:"status"`
-	BalanceDisabled       bool              `json:"balance_disabled"`
-	Balance               float64           `json:"balance"`
-	BonusBalance          float64           `json:"bonus_balance"`
-	OwnerNetFunded        float64           `json:"owner_net_funded"`
-	MaxRefundableClawback float64           `json:"max_refundable_clawback"`
-	MaxBalanceClawback    float64           `json:"max_balance_clawback"`
-	TotalSpent            float64           `json:"total_spent"`
-	TotalRecharged        float64           `json:"total_recharged"`
-	TotalRequests         int64             `json:"total_requests"`
-	RestrictPublicGroups  bool              `json:"restrict_public_groups"`
-	AllowedGroups         []int64           `json:"allowed_groups"`
-	GroupRates            map[int64]float64 `json:"group_rates,omitempty"`
-	APIKeysCount          int64             `json:"api_keys_count"`
-	SubsiteID             int64             `json:"subsite_id"`
-	LastLoginAt           *time.Time        `json:"last_login_at,omitempty"`
-	LastActiveAt          *time.Time        `json:"last_active_at,omitempty"`
-	CreatedAt             time.Time         `json:"created_at"`
+	ID                    int64                       `json:"id"`
+	Email                 string                      `json:"email"`
+	Username              string                      `json:"username"`
+	Status                string                      `json:"status"`
+	BalanceDisabled       bool                        `json:"balance_disabled"`
+	Balance               float64                     `json:"balance"`
+	BonusBalance          float64                     `json:"bonus_balance"`
+	OwnerNetFunded        float64                     `json:"owner_net_funded"`
+	MaxRefundableClawback float64                     `json:"max_refundable_clawback"`
+	MaxBalanceClawback    float64                     `json:"max_balance_clawback"`
+	TotalSpent            float64                     `json:"total_spent"`
+	TotalRecharged        float64                     `json:"total_recharged"`
+	FundingBreakdown      SubsiteUserFundingBreakdown `json:"funding_breakdown"`
+	TotalRequests         int64                       `json:"total_requests"`
+	RestrictPublicGroups  bool                        `json:"restrict_public_groups"`
+	AllowedGroups         []int64                     `json:"allowed_groups"`
+	GroupRates            map[int64]float64           `json:"group_rates,omitempty"`
+	APIKeysCount          int64                       `json:"api_keys_count"`
+	SubsiteID             int64                       `json:"subsite_id"`
+	LastLoginAt           *time.Time                  `json:"last_login_at,omitempty"`
+	LastActiveAt          *time.Time                  `json:"last_active_at,omitempty"`
+	CreatedAt             time.Time                   `json:"created_at"`
 }
 
 type SubsiteDistributableGroup struct {
@@ -538,17 +574,19 @@ type SubsiteDomainHTTPSCheckResult struct {
 }
 
 type SubsiteSelfApplyConfig struct {
-	SelfApplyEnabled  bool    `json:"self_apply_enabled"`
-	AutoApprove       bool    `json:"auto_approve"`
-	MinTotalRecharged float64 `json:"min_total_recharged"`
-	BalanceFee        float64 `json:"balance_fee"`
+	SelfApplyEnabled    bool    `json:"self_apply_enabled"`
+	AutoApprove         bool    `json:"auto_approve"`
+	MinTotalRecharged   float64 `json:"min_total_recharged"`
+	BalanceFee          float64 `json:"balance_fee"`
+	MinWithdrawalAmount float64 `json:"min_withdrawal_amount"`
 }
 
 type SubsiteSelfApplyConfigUpdate struct {
-	SelfApplyEnabled  *bool
-	AutoApprove       *bool
-	MinTotalRecharged *float64
-	BalanceFee        *float64
+	SelfApplyEnabled    *bool
+	AutoApprove         *bool
+	MinTotalRecharged   *float64
+	BalanceFee          *float64
+	MinWithdrawalAmount *float64
 }
 
 type SubsiteApplication struct {
@@ -1100,14 +1138,48 @@ func parseSubsiteMonetarySetting(raw string, defaultVal float64, settingKey stri
 	return parsed
 }
 
+func parseSubsiteMinWithdrawalSetting(raw string) float64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return SubsiteDefaultMinWithdrawalAmount
+	}
+	parsed, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) ||
+		parsed < SubsiteMinWithdrawalAmountMin || parsed > SubsiteMinWithdrawalAmountMax {
+		slog.Warn("subsite min withdrawal setting invalid; falling back to default",
+			"key", SettingKeySubsiteMinWithdrawalAmount, "raw", trimmed, "default", SubsiteDefaultMinWithdrawalAmount)
+		return SubsiteDefaultMinWithdrawalAmount
+	}
+	dec := decimal.NewFromFloat(parsed).Truncate(2)
+	out, _ := dec.Float64()
+	return out
+}
+
+// ResolveMinWithdrawalAmountStrict reads the platform-wide minimum commission
+// withdrawal amount directly from settings, defaulting to 10.0 when unset.
+func (s *SubsiteService) ResolveMinWithdrawalAmountStrict(ctx context.Context) (float64, error) {
+	if s == nil || s.settingService == nil {
+		return SubsiteDefaultMinWithdrawalAmount, nil
+	}
+	raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteMinWithdrawalAmount)
+	if err != nil {
+		return SubsiteDefaultMinWithdrawalAmount, err
+	}
+	if !found {
+		return SubsiteDefaultMinWithdrawalAmount, nil
+	}
+	return parseSubsiteMinWithdrawalSetting(raw), nil
+}
+
 // ResolveSelfApplyConfigStrict reads the platform-wide self-application settings
 // directly from the settings store, returning defaults when keys are absent.
 func (s *SubsiteService) ResolveSelfApplyConfigStrict(ctx context.Context) (SubsiteSelfApplyConfig, error) {
 	out := SubsiteSelfApplyConfig{
-		SelfApplyEnabled:  SubsiteDefaultSelfApplyEnabled,
-		AutoApprove:       SubsiteDefaultApplyAutoApprove,
-		MinTotalRecharged: SubsiteDefaultApplyMinTotalRecharged,
-		BalanceFee:        SubsiteDefaultApplyBalanceFee,
+		SelfApplyEnabled:    SubsiteDefaultSelfApplyEnabled,
+		AutoApprove:         SubsiteDefaultApplyAutoApprove,
+		MinTotalRecharged:   SubsiteDefaultApplyMinTotalRecharged,
+		BalanceFee:          SubsiteDefaultApplyBalanceFee,
+		MinWithdrawalAmount: SubsiteDefaultMinWithdrawalAmount,
 	}
 	if s == nil || s.settingService == nil {
 		return out, nil
@@ -1132,6 +1204,11 @@ func (s *SubsiteService) ResolveSelfApplyConfigStrict(ctx context.Context) (Subs
 	} else if found {
 		out.BalanceFee = parseSubsiteMonetarySetting(raw, SubsiteDefaultApplyBalanceFee, SettingKeySubsiteApplyBalanceFee)
 	}
+	if raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteMinWithdrawalAmount); err != nil {
+		return out, err
+	} else if found {
+		out.MinWithdrawalAmount = parseSubsiteMinWithdrawalSetting(raw)
+	}
 	return out, nil
 }
 
@@ -1147,6 +1224,16 @@ func ValidateSelfApplyConfigUpdate(input SubsiteSelfApplyConfigUpdate) error {
 		v := *input.BalanceFee
 		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > SubsiteMaxMonetaryAmount {
 			return infraerrors.BadRequest("INVALID_BALANCE_FEE", "balance_fee must be between 0 and 1000000000")
+		}
+	}
+	if input.MinWithdrawalAmount != nil {
+		v := *input.MinWithdrawalAmount
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < SubsiteMinWithdrawalAmountMin || v > SubsiteMinWithdrawalAmountMax {
+			return infraerrors.BadRequest("INVALID_MIN_WITHDRAWAL_AMOUNT", "min_withdrawal_amount must be between 1 and 100000")
+		}
+		dec := decimal.NewFromFloat(v)
+		if !dec.Equal(dec.Truncate(2)) {
+			return infraerrors.BadRequest("INVALID_MIN_WITHDRAWAL_AMOUNT", "min_withdrawal_amount supports at most 2 decimal places")
 		}
 	}
 	return nil
@@ -1200,7 +1287,9 @@ func (s *SubsiteService) UpdateAdminSubsiteConfig(ctx context.Context, cnameTarg
 	}
 
 	var selfApplyCfg SubsiteSelfApplyConfig
-	if selfApply.SelfApplyEnabled == nil || selfApply.AutoApprove == nil || selfApply.MinTotalRecharged == nil || selfApply.BalanceFee == nil {
+	if selfApply.SelfApplyEnabled == nil || selfApply.AutoApprove == nil ||
+		selfApply.MinTotalRecharged == nil || selfApply.BalanceFee == nil ||
+		selfApply.MinWithdrawalAmount == nil {
 		var err error
 		selfApplyCfg, err = s.ResolveSelfApplyConfigStrict(ctx)
 		if err != nil {
@@ -1225,6 +1314,11 @@ func (s *SubsiteService) UpdateAdminSubsiteConfig(ctx context.Context, cnameTarg
 		dec := decimal.NewFromFloat(*selfApply.BalanceFee).Truncate(8)
 		selfApplyCfg.BalanceFee, _ = dec.Float64()
 		updates[SettingKeySubsiteApplyBalanceFee] = dec.String()
+	}
+	if selfApply.MinWithdrawalAmount != nil {
+		dec := decimal.NewFromFloat(*selfApply.MinWithdrawalAmount).Truncate(2)
+		selfApplyCfg.MinWithdrawalAmount, _ = dec.Float64()
+		updates[SettingKeySubsiteMinWithdrawalAmount] = dec.String()
 	}
 
 	if len(updates) > 0 {
@@ -1330,6 +1424,17 @@ func (s *SubsiteService) OnInvalidate(fn func()) {
 	s.callbacksMu.Lock()
 	s.onInvalidateFns = append(s.onInvalidateFns, fn)
 	s.callbacksMu.Unlock()
+}
+
+// PlazaCacheVersions returns the monotonically increasing in-process cache
+// invalidation generations for subsite pricing/distributable-group state and
+// tenant metadata, allowing downstream snapshot caches to detect invalidations
+// lock-free.
+func (s *SubsiteService) PlazaCacheVersions() (pricingGen uint64, tenantGen uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	return s.pricingCacheGen.Load(), s.tenantCacheGen.Load()
 }
 
 // InvalidateLocalCaches drops all in-process caches and invokes registered listeners.
@@ -1835,6 +1940,36 @@ func (s *SubsiteService) isReservedDomain(ctx context.Context, normalizedDomain 
 	return false
 }
 
+func (s *SubsiteService) isMainSiteBrandURLHost(ctx context.Context, rawURL string) bool {
+	if s == nil {
+		return false
+	}
+	host := extractHostFromURLString(rawURL)
+	if host == "" {
+		return false
+	}
+	matchHost := func(candidate string) bool {
+		candidate = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(candidate), "."))
+		return candidate != "" && (host == candidate || strings.HasSuffix(host, "."+candidate))
+	}
+	if s.cfg != nil {
+		if matchHost(extractHostFromURLString(s.cfg.Server.FrontendURL)) {
+			return true
+		}
+	}
+	if s.settingService != nil {
+		if matchHost(extractHostFromURLString(s.settingService.GetFrontendURL(ctx))) {
+			return true
+		}
+		if pub, err := s.settingService.GetPublicSettings(context.Background()); err == nil && pub != nil {
+			if matchHost(extractHostFromURLString(pub.APIBaseURL)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func extractHostFromURLString(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -2086,6 +2221,9 @@ func (s *SubsiteService) UpdateSubsiteBranding(ctx context.Context, subsiteID in
 		v, err := SanitizeSubsiteBrandURL(*input.LogoURL, true)
 		if err != nil {
 			return nil, err
+		}
+		if v != "" && s.isMainSiteBrandURLHost(ctx, v) {
+			return nil, infraerrors.BadRequest("INVALID_BRAND_URL", "logo_url cannot reference the main platform host")
 		}
 		sanitized.LogoURL = &v
 	}

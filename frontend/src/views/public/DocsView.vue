@@ -201,9 +201,9 @@
             <h1 class="text-[32px] font-semibold leading-[1.16] tracking-[-0.028em] text-highlighted sm:text-[38px]">{{ page.title }}</h1>
             <p class="mt-4 max-w-3xl text-[16px] leading-8 text-toned sm:text-[17px]">{{ page.description }}</p>
             <router-link v-if="publicModelGuide" :to="{ path: '/model-plaza', query: { family: publicModelGuide.id } }" class="mt-3 inline-block text-sm text-primary underline">{{ publicModelGuide.name }} · {{ t('docs.agentSetup.browseModelPlaza') }}</router-link>
-            <div v-if="page.quickActions?.length" class="mt-6 flex flex-wrap items-center gap-3" data-testid="docs-quick-actions">
+            <div class="mt-6 flex flex-wrap items-center gap-3" data-testid="docs-quick-actions">
               <router-link
-                v-for="(action, idx) in page.quickActions"
+                v-for="(action, idx) in page.quickActions || []"
                 :key="`${action.kind}-${action.page || idx}`"
                 :to="quickActionTo(action)"
                 :data-testid="quickActionTestId(action)"
@@ -215,6 +215,16 @@
                 <span>{{ quickActionLabel(action) }}</span>
                 <Icon v-if="action.kind === 'doc'" name="arrowRight" size="xs" />
               </router-link>
+              <AgentSetupPillButton
+                :site-name="siteName"
+                :origin="agentSetupOrigin"
+                :label="t('docs.agentSetup.agentPillLabel')"
+                :copied-label="t('docs.agentSetup.agentPillCopied')"
+                :tooltip="t('docs.agentSetup.agentPillTooltip')"
+                tooltip-placement="bottom"
+                tooltip-align="start"
+                data-testid="docs-agent-setup-pill"
+              />
             </div>
           </div>
 
@@ -439,8 +449,10 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import Icon from '@/components/icons/Icon.vue'
+import AgentSetupPillButton from '@/components/common/AgentSetupPillButton.vue'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import AgentSetupGuide, { type AgentTocItem } from '@/components/docs/AgentSetupGuide.vue'
+import { applyRouteSeoMeta, expandSeoDescription } from '@/router/seo'
 import DocsBreadcrumbs from '@/components/docs/DocsBreadcrumbs.vue'
 import DocsCallout from '@/components/docs/DocsCallout.vue'
 import DocsCodeBlock from '@/components/docs/DocsCodeBlock.vue'
@@ -945,10 +957,23 @@ watch(() => route.query.page, async () => {
   await nextTick()
   if (route.hash) document.getElementById(route.hash.slice(1))?.scrollIntoView({ block: 'start' })
 })
-watch([() => page.value.title, siteName, locale], () => {
+watch([() => page.value.id, () => page.value.title, () => page.value.description, siteName, locale], () => {
   if (typeof document === 'undefined') return
-  const title = !isSubsite.value && locale.value.startsWith('zh') && docsSeo[page.value.id]?.title
-  document.title = (title || page.value.title + ' · ' + t('docs.title')) + ' - ' + siteName.value
+  const customSeo = !isSubsite.value && locale.value.startsWith('zh') ? docsSeo[page.value.id] : undefined
+  const fallbackTitle = `${page.value.title} · ${t('docs.title')}`
+  const title = `${customSeo?.title || fallbackTitle} - ${siteName.value}`
+  document.title = title
+  const canonicalPath = page.value.id === 'quick-start'
+    ? '/docs'
+    : `/docs?page=${encodeURIComponent(page.value.id)}`
+  applyRouteSeoMeta({
+    title,
+    description: expandSeoDescription(customSeo?.description || page.value.description || '', page.value.title, siteName.value),
+    canonicalPath,
+    indexable: true,
+    siteName: siteName.value,
+    ogType: 'article',
+  })
 }, { immediate: true })
 onMounted(() => {
   wideQuery?.addEventListener?.('change', syncWideLayout)

@@ -85,24 +85,30 @@ func TestPublicSEOHTTP(t *testing.T) {
 	require.Equal(t, http.StatusOK, family.Code)
 	require.Contains(t, family.Body.String(), "<code>gpt-image-2.6</code>")
 	require.NotContains(t, family.Body.String(), "<code>gpt-6.2-sol</code>")
-	for _, path := range []string{"/missing", "/tickets/nope", "/docs?page=missing", "/model-plaza?family=missing"} {
+	for _, path := range []string{"/missing", "/tickets/nope"} {
+		response := request(path)
+		require.Equal(t, http.StatusOK, response.Code, path)
+		require.Equal(t, "noindex, nofollow", response.Header().Get("X-Robots-Tag"), path)
+	}
+	for _, path := range []string{"/docs?page=missing", "/model-plaza?family=missing"} {
 		response := request(path)
 		require.Equal(t, http.StatusNotFound, response.Code, path)
-		require.Equal(t, "noindex", response.Header().Get("X-Robots-Tag"), path)
+		require.Equal(t, "noindex, nofollow", response.Header().Get("X-Robots-Tag"), path)
 	}
 	require.Equal(t, http.StatusOK, request("/tickets/42").Code)
 	require.Equal(t, http.StatusOK, request("/tickets").Code)
 	require.Equal(t, http.StatusNoContent, request("/api/v1/untouched").Code)
 	require.Empty(t, request("/legal/privacy").Header().Get("X-Robots-Tag"))
-	require.Equal(t, "noindex", request("/login").Header().Get("X-Robots-Tag"))
+	require.Equal(t, "noindex, nofollow", request("/login").Header().Get("X-Robots-Tag"))
 	other := httptest.NewRecorder()
 	router.ServeHTTP(other, httptest.NewRequest(http.MethodGet, "https://tenant.example.test/", nil))
-	require.NotContains(t, other.Body.String(), "rel=\"canonical\"")
+	require.NotContains(t, other.Body.String(), "public-seo-preview")
+	require.NotContains(t, other.Body.String(), "gpt-6.2-sol")
 	settings["model_plaza_require_auth"] = true
 	server.InvalidateCache()
 	before := calls
 	private := request("/model-plaza")
-	require.Equal(t, "noindex", private.Header().Get("X-Robots-Tag"))
+	require.Equal(t, "noindex, nofollow", private.Header().Get("X-Robots-Tag"))
 	require.NotContains(t, private.Body.String(), "gpt-6.2-sol")
 	require.NotContains(t, request("/sitemap.xml").Body.String(), "/model-plaza")
 	require.Equal(t, before, calls)

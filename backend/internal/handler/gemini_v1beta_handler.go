@@ -20,6 +20,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requesttiming"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/google/uuid"
@@ -415,11 +416,11 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 
 	body, err := pkghttputil.ReadRequestBodyWithPrealloc(c.Request)
 	if err != nil {
-		if maxErr, ok := extractMaxBytesError(err); ok {
-			googleError(c, http.StatusRequestEntityTooLarge, buildBodyTooLargeMessage(maxErr.Limit))
+		if handleRequestBodyReadError(c, reqLog, err) {
 			return
 		}
-		googleError(c, http.StatusBadRequest, "Failed to read request body")
+		status, message := requestBodyReadFailure(reqLog, c.Request, err)
+		googleError(c, status, message)
 		return
 	}
 	if len(body) == 0 {
@@ -815,7 +816,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 			finishAccountSlot()
 			if err != nil {
 				reqLog.Warn("gemini.account_slot_acquire_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-				if !failoverClientGone(c) && !errors.Is(err, context.Canceled) && fs.LastFailoverErr != nil {
+				if !failoverClientGone(c) && !service.IsGinClientContextErrorMatch(c, err) && fs.LastFailoverErr != nil {
 					h.handleGeminiFailoverExhausted(c, fs.LastFailoverErr)
 					return
 				}
@@ -894,6 +895,9 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if result != nil {
 			// 结果里的字符串可能是请求体的子串：复制后，排队的计费任务不再钉住请求体。
 			result.DetachRequestStrings()
+			if result.Usage.OutputTokens > 0 {
+				zerooutputdiag.Discard(c.Request.Context())
+			}
 			payloadHash := precomputedRequestPayloadHash
 			if payloadHash == "" && len(body) > 0 {
 				payloadHash = service.HashUsageRequestPayload(body)
@@ -1097,8 +1101,11 @@ func writeUpstreamResponse(c *gin.Context, res *service.UpstreamHTTPResult) {
 		return
 	}
 	for k, vv := range res.Headers {
-		// Avoid overriding content-length and hop-by-hop headers.
-		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Connection") {
+		// Avoid overriding content-length, hop-by-hop, and private upstream auth challenge headers.
+		if strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Transfer-Encoding") ||
+			strings.EqualFold(k, "Connection") ||
+			strings.EqualFold(k, "Www-Authenticate") {
 			continue
 		}
 		if strings.EqualFold(k, "X-Request-Id") {
@@ -1118,7 +1125,17 @@ func writeUpstreamResponse(c *gin.Context, res *service.UpstreamHTTPResult) {
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	c.Data(res.StatusCode, contentType, res.Body)
+	body := res.Body
+	if res.StatusCode >= 400 {
+		defer service.GuardUpstreamFinancialError(c, res.StatusCode, body)()
+		body = service.SanitizeClientUpstreamErrorBodyForContext(c, res.StatusCode, body)
+		mediaType := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+		if mediaType != "application/json" && mediaType != "application/problem+json" && mediaType != "text/plain" {
+			contentType = "application/json"
+		}
+		c.Writer.Header().Set("Content-Type", contentType)
+	}
+	c.Data(res.StatusCode, contentType, body)
 }
 
 func shouldFallbackGeminiModels(res *service.UpstreamHTTPResult) bool {
@@ -1128,7 +1145,11 @@ func shouldFallbackGeminiModels(res *service.UpstreamHTTPResult) bool {
 	if res.StatusCode != http.StatusUnauthorized && res.StatusCode != http.StatusForbidden {
 		return false
 	}
-	if strings.Contains(strings.ToLower(res.Headers.Get("Www-Authenticate")), "insufficient_scope") {
+	wwwAuth := res.WWWAuthenticate
+	if wwwAuth == "" {
+		wwwAuth = res.Headers.Get("Www-Authenticate")
+	}
+	if strings.Contains(strings.ToLower(wwwAuth), "insufficient_scope") {
 		return true
 	}
 	if strings.Contains(strings.ToLower(string(res.Body)), "insufficient authentication scopes") {

@@ -81,7 +81,19 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 				abortWithGoogleError(c, 503, "API key authentication is temporarily unavailable")
 				return
 			}
+			if abortIfAPIKeyLookupClientGone(c, err) {
+				return
+			}
 			abortWithGoogleError(c, 500, "Failed to validate API key")
+			return
+		}
+
+		// 与主网关 api_key_auth.go 保持一致：活跃分站域名仅允许本分站普通用户的 API Key，
+		// 拒绝主站用户、管理员及其他分站 Key，置于 Ops 回退归因与停用/过期/IP 等检查前，
+		// 防止跨站枚举与跨租户诊断归因，统一返回中性 Google 401 UNAUTHENTICATED 且不触发匿名暴力破解封禁。
+		if !isSubsiteAPIKeyHostAllowed(c.Request.Context(), apiKey.User) {
+			MarkIngressRejected(c, IngressRejectInvalidAPIKey)
+			abortWithGoogleError(c, http.StatusUnauthorized, "Invalid API key")
 			return
 		}
 

@@ -5,14 +5,89 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 )
+
+// SettingCacheVersionProvider is an optional extension implemented by SettingRepository
+// to expose a monotonically increasing mutation version for downstream snapshot caches.
+type SettingCacheVersionProvider interface {
+	CacheVersion() uint64
+}
+
+type cachedLoginAgreement struct {
+	rawDocs   string
+	updatedAt string
+	docs      []LoginAgreementDocument
+	revision  string
+}
+
+var lastLoginAgreementCache atomic.Pointer[cachedLoginAgreement]
+
+func parseLoginAgreementDocumentsAndRevision(rawDocs, updatedAt string) ([]LoginAgreementDocument, string) {
+	trimmedUpdatedAt := strings.TrimSpace(updatedAt)
+	if cached := lastLoginAgreementCache.Load(); cached != nil &&
+		cached.rawDocs == rawDocs &&
+		cached.updatedAt == trimmedUpdatedAt {
+		return append([]LoginAgreementDocument(nil), cached.docs...), cached.revision
+	}
+	docs := parseLoginAgreementDocuments(rawDocs)
+	revision := buildLoginAgreementRevisionNormalized(trimmedUpdatedAt, docs)
+	lastLoginAgreementCache.Store(&cachedLoginAgreement{
+		rawDocs:   rawDocs,
+		updatedAt: trimmedUpdatedAt,
+		docs:      docs,
+		revision:  revision,
+	})
+	return append([]LoginAgreementDocument(nil), docs...), revision
+}
+
+// PublicSettingsCacheToken returns a composite cache token for the current request
+// context: (repoVersion, subsiteSecToken, cacheable).
+//   - cacheable is true only when settingRepo implements SettingCacheVersionProvider,
+//     ensuring unit-test stubs mutated in place are never shadowed by stale snapshots.
+//   - On active subsite tenants, subsiteSecToken incorporates SubsiteSecurityService's
+//     local generation (and distributed versionStore version when configured) so subsite
+//     OAuth/Captcha/SMTP changes invalidate immediately.
+func (s *SettingService) PublicSettingsCacheToken(ctx context.Context) (repoVersion uint64, subsiteSecToken string, cacheable bool) {
+	if s == nil || s.settingRepo == nil {
+		return 0, "", false
+	}
+	vp, ok := s.settingRepo.(SettingCacheVersionProvider)
+	if !ok || vp == nil {
+		return 0, "", false
+	}
+	repoVersion = vp.CacheVersion() + s.SettingsInjectionVersion()
+
+	if tenant, hasTenant := SubsiteTenantFromContext(ctx); hasTenant && tenant != nil && tenant.IsActive() {
+		if secSvc, ok := s.subsiteSecurityReader.(*SubsiteSecurityService); ok && secSvc != nil {
+			localGen := strconv.FormatUint(secSvc.currentLocalGen(), 10)
+			if secSvc.versionStore != nil {
+				distVer, hasDist := secSvc.versionStore.GetVersion(ctx, tenant.ID)
+				if !hasDist || distVer == "" {
+					// Fail closed when Redis versionStore is unavailable so cross-instance
+					// subsite security mutations cannot be masked by stale local snapshots.
+					return repoVersion, "", false
+				}
+				subsiteSecToken = localGen + ":" + distVer
+			} else {
+				subsiteSecToken = localGen
+			}
+		} else if s.subsiteSecurityReader != nil {
+			// Unversioned custom SubsiteSecurityReader (e.g., unit test stub):
+			// avoid caching across unknown external security mutations.
+			return repoVersion, "", false
+		}
+	}
+	return repoVersion, subsiteSecToken, true
+}
 
 // buildSubsiteAPIBaseURL constructs a subsite's public API base URL using the
 // subsite's own domain while preserving the main site's configured path suffix
@@ -169,17 +244,16 @@ func marshalLoginAgreementDocuments(docs []LoginAgreementDocument) (string, erro
 	return string(b), nil
 }
 
-func buildLoginAgreementRevision(updatedAt string, docs []LoginAgreementDocument) string {
-	normalized := normalizeLoginAgreementDocuments(docs)
+func buildLoginAgreementRevisionNormalized(trimmedUpdatedAt string, normalized []LoginAgreementDocument) string {
 	payload, err := json.Marshal(struct {
 		UpdatedAt string                   `json:"updated_at"`
 		Documents []LoginAgreementDocument `json:"documents"`
 	}{
-		UpdatedAt: strings.TrimSpace(updatedAt),
+		UpdatedAt: trimmedUpdatedAt,
 		Documents: normalized,
 	})
 	if err != nil {
-		payload = []byte(strings.TrimSpace(updatedAt))
+		payload = []byte(trimmedUpdatedAt)
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])[:16]
@@ -207,23 +281,46 @@ func cryptoConfigEnabled(raw string) bool {
 
 // GetFrontendURL 获取前端基础URL（数据库优先，fallback 到配置文件）
 func (s *SettingService) GetFrontendURL(ctx context.Context) string {
+	val, _ := s.GetFrontendURLWithError(ctx)
+	return val
+}
+
+// GetFrontendURLWithError resolves frontend_url (DB preferred, config fallback)
+// and returns any transient DB error (non-ErrSettingNotFound) alongside the
+// config fallback so callers such as SEO response caching can avoid serving
+// public max-age headers for degraded reads.
+func (s *SettingService) GetFrontendURLWithError(ctx context.Context) (string, error) {
 	if s == nil {
-		return ""
+		return "", nil
 	}
+	var readErr error
 	if s.settingRepo != nil {
 		val, err := s.settingRepo.GetValue(ctx, SettingKeyFrontendURL)
-		if err == nil && strings.TrimSpace(val) != "" {
-			return strings.TrimSpace(val)
+		if err == nil {
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				return trimmed, nil
+			}
+		} else if !errors.Is(err, ErrSettingNotFound) {
+			readErr = err
 		}
 	}
 	if s.cfg != nil {
-		return s.cfg.Server.FrontendURL
+		return s.cfg.Server.FrontendURL, readErr
 	}
-	return ""
+	return "", readErr
 }
 
 // GetPublicSettings 获取公开设置（无需登录）
 func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings, error) {
+	pub, _, err := s.GetPublicSettingsWithMeta(ctx)
+	return pub, err
+}
+
+// GetPublicSettingsWithMeta 获取公开设置并返回是否因辅助依赖故障触发降级。
+// degraded 为 true 时（例如分站安全配置瞬时查库失败触发 fail-closed），调用方不得
+// 写入本地快照缓存，也不应下发 public max-age 缓存头。
+func (s *SettingService) GetPublicSettingsWithMeta(ctx context.Context) (*PublicSettings, bool, error) {
+	degraded := false
 	keys := []string{
 		SettingKeyRegistrationEnabled,
 		SettingKeyEmailVerifyEnabled,
@@ -253,6 +350,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeySiteName,
 		SettingKeySiteLogo,
 		SettingKeySiteSubtitle,
+		SettingKeyFrontendURL,
 		SettingKeyAPIBaseURL,
 		SettingKeyContactInfo,
 		SettingKeyDocURL,
@@ -313,6 +411,12 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SettingKeyUsageUserRankingEnabled,
 		SettingKeyTeamsEnabled,
 		SettingKeySubsiteEnabled,
+		SettingKeyAIToolsEnabled,
+		SettingKeyPersonalAPIKeyEnabled,
+		SettingKeyAPIKeyCreateVerificationEnabled,
+		SettingKeyBarkNotifyEnabled,
+		SettingKeyFeishuNotifyEnabled,
+		SettingKeyWeComNotifyEnabled,
 		SettingKeyCryptoConfig,
 		SettingKeySubsiteSelfApplyEnabled,
 	}
@@ -320,7 +424,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 
 	settings, err := s.settingRepo.GetMultiple(ctx, keys)
 	if err != nil {
-		return nil, fmt.Errorf("get public settings: %w", err)
+		return nil, false, fmt.Errorf("get public settings: %w", err)
 	}
 
 	linuxDoEnabled := false
@@ -362,10 +466,23 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		settings[SettingKeyTableDefaultPageSize],
 		settings[SettingKeyTablePageSizeOptions],
 	)
-	loginAgreementDocuments := parseLoginAgreementDocuments(settings[SettingKeyLoginAgreementDocuments])
-	loginAgreementUpdatedAt := strings.TrimSpace(settings[SettingKeyLoginAgreementUpdatedAt])
-	if loginAgreementUpdatedAt == "" {
-		loginAgreementUpdatedAt = defaultLoginAgreementDate
+	tenant, hasTenant := SubsiteTenantFromContext(ctx)
+	activeSubsite := hasTenant && tenant != nil && tenant.IsActive()
+
+	var (
+		loginAgreementDocuments []LoginAgreementDocument
+		loginAgreementUpdatedAt string
+		loginAgreementRevision  string
+	)
+	if !activeSubsite {
+		loginAgreementUpdatedAt = strings.TrimSpace(settings[SettingKeyLoginAgreementUpdatedAt])
+		if loginAgreementUpdatedAt == "" {
+			loginAgreementUpdatedAt = defaultLoginAgreementDate
+		}
+		loginAgreementDocuments, loginAgreementRevision = parseLoginAgreementDocumentsAndRevision(
+			settings[SettingKeyLoginAgreementDocuments],
+			loginAgreementUpdatedAt,
+		)
 	}
 
 	var balanceLowNotifyThreshold float64
@@ -388,7 +505,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		LoginAgreementEnabled:               settings[SettingKeyLoginAgreementEnabled] == "true" && len(loginAgreementDocuments) > 0,
 		LoginAgreementMode:                  normalizeLoginAgreementMode(settings[SettingKeyLoginAgreementMode]),
 		LoginAgreementUpdatedAt:             loginAgreementUpdatedAt,
-		LoginAgreementRevision:              buildLoginAgreementRevision(loginAgreementUpdatedAt, loginAgreementDocuments),
+		LoginAgreementRevision:              loginAgreementRevision,
 		LoginAgreementDocuments:             loginAgreementDocuments,
 		TurnstileEnabled:                    settings[SettingKeyTurnstileEnabled] == "true",
 		TurnstileSiteKey:                    settings[SettingKeyTurnstileSiteKey],
@@ -459,7 +576,13 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		AllowUserViewErrorRequests: settings[SettingKeyAllowUserViewErrorRequests] == "true",
 		UsageUserRankingEnabled:    settings[SettingKeyUsageUserRankingEnabled] == "true",
 
-		TeamsEnabled: !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
+		TeamsEnabled:                    !isFalseSettingValue(settings[SettingKeyTeamsEnabled]),
+		AIToolsEnabled:                  !isFalseSettingValue(settings[SettingKeyAIToolsEnabled]),
+		PersonalAPIKeyEnabled:           !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled]),
+		APIKeyCreateVerificationEnabled: !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]),
+		BarkNotifyEnabled:               !isFalseSettingValue(settings[SettingKeyBarkNotifyEnabled]),
+		FeishuNotifyEnabled:             !isFalseSettingValue(settings[SettingKeyFeishuNotifyEnabled]),
+		WeComNotifyEnabled:              !isFalseSettingValue(settings[SettingKeyWeComNotifyEnabled]),
 
 		SubsiteEnabled:          !isFalseSettingValue(settings[SettingKeySubsiteEnabled]),
 		SubsiteSelfApplyEnabled: !isFalseSettingValue(settings[SettingKeySubsiteSelfApplyEnabled]),
@@ -467,7 +590,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		SiteTheme: parseSiteThemeSettings(settings),
 	}
 
-	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
+	if activeSubsite {
 		// Project neutral white-label tenant fields and keep all subsite_* /
 		// oauth_custom_providers / version fields stripped from subsite payloads.
 		pub.TenantIsolated = true
@@ -509,7 +632,16 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 			pub.SiteName = defaultSiteName
 		}
 		pub.SiteSubtitle = strings.TrimSpace(tenant.SiteSubtitle)
-		pub.SiteLogo = strings.TrimSpace(tenant.LogoURL)
+		var cfgFrontendURL string
+		if s.cfg != nil {
+			cfgFrontendURL = s.cfg.Server.FrontendURL
+		}
+		pub.SiteLogo = SanitizeSubsiteLogoURL(
+			tenant.LogoURL,
+			settings[SettingKeyFrontendURL],
+			cfgFrontendURL,
+			settings[SettingKeyAPIBaseURL],
+		)
 		pub.ContactInfo = strings.TrimSpace(tenant.ContactURL)
 		pub.APIBaseURL = buildSubsiteAPIBaseURL(tenant.Domain, settings[SettingKeyAPIBaseURL])
 
@@ -554,6 +686,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		if s.subsiteSecurityReader != nil {
 			sec, secErr := s.subsiteSecurityReader.GetPublicSecurity(ctx, tenant.ID)
 			if secErr != nil || sec == nil {
+				degraded = true
 				if secErr != nil {
 					slog.Warn("failed to load subsite public security settings", "subsite_id", tenant.ID, "error", secErr)
 					pub.PasswordResetEnabled = false
@@ -693,7 +826,7 @@ func (s *SettingService) GetPublicSettings(ctx context.Context) (*PublicSettings
 		}
 	}
 
-	return pub, nil
+	return pub, degraded, nil
 }
 
 // channelMonitorIntervalMin / channelMonitorIntervalMax bound the default interval
@@ -965,17 +1098,23 @@ type PublicSettingsInjectionPayload struct {
 	// monitors; fail-closed (absent/false = hidden). Admin UI always shows it.
 	// ChannelMonitorHideUserRanking hides the user ranking tab and /users payload
 	// from non-admin channel-monitor v2 viewers; default false (visible).
-	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
-	ChannelMonitorShowQuota       bool `json:"channel_monitor_show_quota"`
-	AvailableChannelsEnabled      bool `json:"available_channels_enabled"`
-	ModelPlazaEnabled             bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth         bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled       bool `json:"plugin_management_enabled"`
-	AffiliateEnabled              bool `json:"affiliate_enabled"`
-	RiskControlEnabled            bool `json:"risk_control_enabled"`
-	AllowUserViewErrorRequests    bool `json:"allow_user_view_error_requests"`
-	UsageUserRankingEnabled       bool `json:"usage_user_ranking_enabled"`
-	TeamsEnabled                  bool `json:"teams_enabled"`
+	ChannelMonitorHideUserRanking   bool `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorShowQuota         bool `json:"channel_monitor_show_quota"`
+	AvailableChannelsEnabled        bool `json:"available_channels_enabled"`
+	ModelPlazaEnabled               bool `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth           bool `json:"model_plaza_require_auth"`
+	PluginManagementEnabled         bool `json:"plugin_management_enabled"`
+	AffiliateEnabled                bool `json:"affiliate_enabled"`
+	RiskControlEnabled              bool `json:"risk_control_enabled"`
+	AllowUserViewErrorRequests      bool `json:"allow_user_view_error_requests"`
+	UsageUserRankingEnabled         bool `json:"usage_user_ranking_enabled"`
+	TeamsEnabled                    bool `json:"teams_enabled"`
+	AIToolsEnabled                  bool `json:"ai_tools_enabled"`
+	PersonalAPIKeyEnabled           bool `json:"personal_api_key_enabled"`
+	APIKeyCreateVerificationEnabled bool `json:"api_key_create_verification_enabled"`
+	BarkNotifyEnabled               bool `json:"bark_notify_enabled"`
+	FeishuNotifyEnabled             bool `json:"feishu_notify_enabled"`
+	WeComNotifyEnabled              bool `json:"wecom_notify_enabled"`
 
 	// Site theme: allowlisted names only; the frontend maps them to built-in palettes.
 	ThemePrimary     string  `json:"theme_primary"`
@@ -1096,6 +1235,12 @@ func (s *SettingService) GetPublicSettingsForInjection(ctx context.Context) (any
 		AllowUserViewErrorRequests:           settings.AllowUserViewErrorRequests,
 		UsageUserRankingEnabled:              settings.UsageUserRankingEnabled,
 		TeamsEnabled:                         settings.TeamsEnabled,
+		AIToolsEnabled:                       settings.AIToolsEnabled,
+		PersonalAPIKeyEnabled:                settings.PersonalAPIKeyEnabled,
+		APIKeyCreateVerificationEnabled:      settings.APIKeyCreateVerificationEnabled,
+		BarkNotifyEnabled:                    settings.BarkNotifyEnabled,
+		FeishuNotifyEnabled:                  settings.FeishuNotifyEnabled,
+		WeComNotifyEnabled:                   settings.WeComNotifyEnabled,
 
 		ThemePrimary:     settings.SiteTheme.Primary,
 		ThemeNeutral:     settings.SiteTheme.Neutral,
@@ -1220,6 +1365,80 @@ func extractOriginFromURL(rawURL string) string {
 		return ""
 	}
 	return u.Scheme + "://" + u.Host
+}
+
+// MainSiteURLs returns configured main-site URLs (DB frontend_url, config FrontendURL,
+// and DB api_base_url) so downstream white-label sanitizers can strip main-site references.
+func (s *SettingService) MainSiteURLs(ctx context.Context) []string {
+	if s == nil {
+		return nil
+	}
+	urls := make([]string, 0, 3)
+	if s.settingRepo != nil {
+		if vals, err := s.settingRepo.GetMultiple(ctx, []string{SettingKeyFrontendURL, SettingKeyAPIBaseURL}); err == nil {
+			if v := strings.TrimSpace(vals[SettingKeyFrontendURL]); v != "" {
+				urls = append(urls, v)
+			}
+			if v := strings.TrimSpace(vals[SettingKeyAPIBaseURL]); v != "" {
+				urls = append(urls, v)
+			}
+		}
+	}
+	if s.cfg != nil {
+		if v := strings.TrimSpace(s.cfg.Server.FrontendURL); v != "" {
+			urls = append(urls, v)
+		}
+	}
+	return urls
+}
+
+// SanitizeSubsiteLogoURL trims logoURL and strips it to "" when it is an http(s) URL
+// pointing to any configured main-site host (or subdomain thereof), preventing legacy
+// or misconfigured subsite logo URLs from leaking main-site origins in HTML/API output.
+func SanitizeSubsiteLogoURL(logoURL string, mainSiteURLs ...string) string {
+	trimmed := strings.TrimSpace(logoURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return trimmed
+	}
+	logoHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	if logoHost == "" {
+		return trimmed
+	}
+	for _, rawMain := range mainSiteURLs {
+		mainHost := extractNormalizedHostname(rawMain)
+		if mainHost == "" {
+			continue
+		}
+		if logoHost == mainHost || (strings.Contains(mainHost, ".") && strings.HasSuffix(logoHost, "."+mainHost)) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+func extractNormalizedHostname(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "://") {
+		if u, err := url.Parse(trimmed); err == nil {
+			return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		}
+		return ""
+	}
+	if u, err := url.Parse("https://" + trimmed); err == nil {
+		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	}
+	return ""
 }
 
 // parseCustomMenuItemURLs extracts URLs from a raw JSON array of custom menu items.
