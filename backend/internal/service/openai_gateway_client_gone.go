@@ -11,11 +11,9 @@ import (
 
 // A client that leaves after its request was dispatched upstream leaves no usage
 // report behind, because the response was never read (the upstream is canceled the
-// moment the client goes). Billing policy (owner decision 2026-11-06, see
-// incomplete_request_usage.go): the input that was sent is billed from the
-// request-body estimate, 95% of it priced as cache read; no output is invented. A
-// request the upstream rejected with an error status, or one that never left the
-// gateway (errOpenAIRequestNotSent), is not billed.
+// moment the client goes). Carry the request-body estimate to settlement, which
+// decides whether the request is billable. Rejected or unsent requests never
+// use this result.
 //
 // It returns nil when the request body cannot be estimated, so nothing is recorded.
 func newClientGoneOpenAIForwardResult(

@@ -1794,6 +1794,8 @@ func addOpenAIUsage(dst *OpenAIUsage, usage OpenAIUsage) {
 	dst.CacheReadInputTokens += usage.CacheReadInputTokens
 	dst.ImageOutputTokens += usage.ImageOutputTokens
 	dst.CacheReadEstimated = dst.CacheReadEstimated || usage.CacheReadEstimated
+	dst.estimatedInputTokens += usage.estimatedInputTokens
+	dst.estimatedCacheReadTokens += usage.estimatedCacheReadTokens
 }
 
 func buildGrokResponsesRequest(ctx context.Context, c *gin.Context, account *Account, body []byte, token, cacheIdentity string, cfg *config.Config, settings ...*SettingService) (*http.Request, error) {

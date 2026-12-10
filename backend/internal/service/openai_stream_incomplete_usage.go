@@ -89,24 +89,28 @@ func fillIncompleteStreamUsageWithCap(usage *OpenAIUsage, outputEstimate int, re
 			}
 		}
 		if inputTokens > 0 {
-			split := splitOpenAIIncompleteInput(inputTokens)
-			usage.InputTokens = split.Total
-			usage.CacheReadInputTokens = split.CacheRead
-			usage.CacheReadEstimated = true
-			filledInput = split.Total
+			filledInput = usage.setIncompleteInputEstimate(inputTokens)
 		}
 	}
 	return filledOutput, rawOutput, effectiveCap, filledInput
+}
+
+func (usage *OpenAIUsage) setIncompleteInputEstimate(inputTokens int) int {
+	split := splitOpenAIIncompleteInput(inputTokens)
+	usage.InputTokens = split.Total
+	usage.CacheReadInputTokens = split.CacheRead
+	usage.CacheReadEstimated = true
+	usage.estimatedInputTokens = split.Total
+	usage.estimatedCacheReadTokens = split.CacheRead
+	return split.Total
 }
 
 // applyIncompleteOpenAIStreamUsageWithCap fills the stream result's usage from
 // the estimates when the stream ended without a terminal frame, bounding output by
 // outputCap (falling back to request/default output caps).
 //
-// Input is billed once the upstream accepted the request, even when no output was
-// produced: an abnormal end does not refund the prompt (new-api bills the merged
-// prompt at the plain input price), so treating it as free would leave the operator
-// absorbing the cost. Output is billed only for what was really produced.
+// Input can be estimated once the upstream accepted the request. Settlement
+// waives that estimate for a Responses disconnect without output or reported usage.
 // Replayable failover errors are skipped, except the ones marked
 // StreamEndedWithoutTerminal: there the upstream accepted the request and then
 // closed the stream without a terminal frame, so it may already have billed it, and
@@ -121,12 +125,9 @@ func applyIncompleteOpenAIStreamUsageWithCap(account *Account, result *openaiStr
 	if isFailover && !streamEndedWithoutTerminal {
 		return
 	}
-	// Every other call here ended without a usage report after the upstream accepted
-	// the request. The input that was sent is billed from the request shape even when
-	// no output was produced: an abnormal upstream end does not refund the prompt
-	// (new-api bills the merged prompt at the plain input price), so treating it as
-	// free would leave the operator absorbing the cost (issue #456). Output is billed
-	// only for what was really produced, bounded by request/model output ceilings.
+	// Fill the missing sides after the upstream accepted the request. The input
+	// estimate retains its provenance for settlement, and output comes from
+	// observed content bounded by the request and model output limits.
 	outputTokens, rawOutput, effectiveCap, inputTokens := fillIncompleteStreamUsageWithCap(result.usage, result.incompleteOutputTokens, requestBody, precomputedInputTokens, hasPrecomputed, outputCap, result.hasFinalOutput)
 	if outputTokens == 0 && inputTokens == 0 {
 		return

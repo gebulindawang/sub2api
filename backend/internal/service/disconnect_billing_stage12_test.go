@@ -537,10 +537,7 @@ func (u *stage12RedirectUpstream) DoWithTLS(req *http.Request, proxyURL string, 
 	return u.Do(req, proxyURL, id, conc)
 }
 
-// TestGeminiFamily_ClientLeavesBeforeHeadersBillsInputAndSkipsCountTokens verifies
-// Stage 1C + Stage 2 across Gemini Forward, ForwardNative, ForwardAsChatCompletions,
-// and forwardGeminiNativeViaOpenAICompat.
-func TestGeminiFamily_ClientLeavesBeforeHeadersBillsInputAndSkipsCountTokens(t *testing.T) {
+func TestGeminiFamily_ClientLeavesBeforeHeadersBillingByEntrypoint(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	claudeBody := []byte(`{"model":"gemini-2.5-flash","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("abcd", 100) + `"}]}`)
 	ccBody := []byte(`{"model":"gemini-2.5-flash","stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("abcd", 100) + `"}]}`)
@@ -574,12 +571,19 @@ func TestGeminiFamily_ClientLeavesBeforeHeadersBillsInputAndSkipsCountTokens(t *
 			},
 		},
 		{
-			name:     "gemini_forward_native_generate",
-			wantBill: true,
-			url:      "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-			reqBody:  []byte(geminiGoneRequest),
+			name:    "gemini_forward_native_generate",
+			url:     "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+			reqBody: []byte(geminiGoneRequest),
 			run: func(svc *GeminiMessagesCompatService, ctx context.Context, c *gin.Context) (*ForwardResult, error) {
 				return svc.ForwardNative(ctx, c, geminiGoneAPIKeyAccount(), "gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiGoneRequest))
+			},
+		},
+		{
+			name:    "gemini_forward_native_buffered",
+			url:     "/v1beta/models/gemini-2.5-flash:generateContent",
+			reqBody: []byte(geminiGoneRequest),
+			run: func(svc *GeminiMessagesCompatService, ctx context.Context, c *gin.Context) (*ForwardResult, error) {
+				return svc.ForwardNative(ctx, c, geminiGoneAPIKeyAccount(), "gemini-2.5-flash", "generateContent", false, []byte(geminiGoneRequest))
 			},
 		},
 		{
@@ -601,12 +605,11 @@ func TestGeminiFamily_ClientLeavesBeforeHeadersBillsInputAndSkipsCountTokens(t *
 			},
 		},
 		{
-			name:     "gemini_native_via_openai_compat",
-			wantBill: true,
-			url:      "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
-			reqBody:  []byte(geminiGoneRequest),
+			name:    "gemini_native_via_openai_compat",
+			url:     "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+			reqBody: []byte(geminiGoneRequest),
 			run: func(svc *GeminiMessagesCompatService, ctx context.Context, c *gin.Context) (*ForwardResult, error) {
-				return svc.forwardGeminiNativeViaOpenAICompat(ctx, c, openAICompatGeminiAccount(), "gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiGoneRequest))
+				return svc.ForwardNative(ctx, c, openAICompatGeminiAccount(), "gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiGoneRequest))
 			},
 		},
 	}
@@ -660,7 +663,7 @@ func TestGeminiFamily_ClientLeavesBeforeHeadersBillsInputAndSkipsCountTokens(t *
 					require.Zero(t, got.res.Usage.CacheReadInputTokens, "default 0%% cache read share")
 					require.Zero(t, got.res.Usage.OutputTokens)
 				} else {
-					require.Nil(t, got.res, "countTokens must never be billed")
+					require.Nil(t, got.res, "a native request canceled before headers must not produce a billing result")
 				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("Gemini forward did not return after client disconnect")

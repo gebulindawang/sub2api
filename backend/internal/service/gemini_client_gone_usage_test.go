@@ -295,20 +295,45 @@ func TestGeminiForwardNative_ClientGoneEstimatesMissingUsage(t *testing.T) {
 	require.True(t, out95.result.Usage.CacheReadEstimated)
 }
 
-// The upstream accepted the request and the client left before any output: the request
-// body was dispatched, so the estimated input is billed even though nothing was produced.
-func TestGeminiForwardNative_ClientGoneBeforeOutputBillsEstimatedInput(t *testing.T) {
+func TestGeminiForwardNative_ClientGoneBeforeOutputAndUsageIsUnbilled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	account := geminiGoneAPIKeyAccount()
-	out := driveGeminiGone(t, account, nil, true, "streamGenerateContent", 0, false)
-	require.NoErrorf(t, out.err, "result=%v", out.result)
-	require.NotNil(t, out.result)
-	require.True(t, out.result.ClientDisconnect)
-	require.Equal(t, 100, out.result.Usage.InputTokens)
-	require.Zero(t, out.result.Usage.CacheReadInputTokens)
-	require.Zero(t, out.result.Usage.OutputTokens)
-	require.True(t, out.result.Usage.CacheReadEstimated)
-	requireGeminiGoneBilled(t, out.result, account, 100, 0)
+	for _, tc := range []struct {
+		name   string
+		frames []string
+	}{
+		{name: "headers only"},
+		{name: "keepalive", frames: []string{geminiNativeSSEKeepaliveFrame}},
+		{name: "metadata only", frames: []string{`data: {"candidates":[{"content":{"role":"model"}}]}` + "\n\n"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := driveGeminiGone(t, geminiGoneAPIKeyAccount(), tc.frames, true, "streamGenerateContent", len(tc.frames), false)
+			require.Nil(t, out.result)
+			require.ErrorIs(t, out.err, context.Canceled)
+		})
+	}
+}
+
+func TestGeminiForwardNative_ClientGoneWithConfirmedInputOrMediaKeepsBilling(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name      string
+		data      string
+		wantInput int
+	}{
+		{"reported input only", `{"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":0}}`, 120},
+		{"file output without usage", `{"candidates":[{"content":{"parts":[{"fileData":{"mimeType":"audio/wav","fileUri":"https://example.invalid/output.wav"}}]}}]}`, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := geminiGoneAPIKeyAccount()
+			out := driveGeminiGone(t, account, []string{"data: " + tc.data + "\n\n"}, true, "streamGenerateContent", 1, false)
+			require.NoError(t, out.err)
+			require.NotNil(t, out.result)
+			require.True(t, out.result.ClientDisconnect)
+			require.Equal(t, tc.wantInput, out.result.Usage.InputTokens)
+			require.Zero(t, out.result.Usage.OutputTokens)
+			requireGeminiGoneBilled(t, out.result, account, tc.wantInput, 0)
+		})
+	}
 }
 
 // An in-band error envelope with nothing else is an upstream failure the client simply
@@ -337,10 +362,7 @@ func TestGeminiForwardNative_ClientWriteFailureClosesUpstream(t *testing.T) {
 	}
 }
 
-// Non-stream: the client leaves while the upstream body is being read. There is no drain
-// window; the accepted request is billed from the request body estimate. The Code Assist
-// account takes the aggregated path, where the upstream is read as a stream internally.
-func TestGeminiForwardNative_NonStreamClientGoneBillsEstimatedInput(t *testing.T) {
+func TestGeminiForwardNative_NonStreamClientGoneWithoutUsageIsUnbilled(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	cases := []struct {
 		name    string
@@ -353,15 +375,27 @@ func TestGeminiForwardNative_NonStreamClientGoneBillsEstimatedInput(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			account := tc.account()
 			out := driveGeminiGone(t, account, nil, false, "generateContent", 0, false)
-			require.NoErrorf(t, out.err, "result=%v", out.result)
-			require.NotNil(t, out.result)
-			require.True(t, out.result.ClientDisconnect)
-			require.False(t, out.result.Stream)
-			require.Equal(t, 100, out.result.Usage.InputTokens)
-			require.Zero(t, out.result.Usage.CacheReadInputTokens)
-			require.True(t, out.result.Usage.CacheReadEstimated)
-			require.Zero(t, out.result.Usage.OutputTokens)
-			requireGeminiGoneBilled(t, out.result, account, 100, 0)
+			require.Nil(t, out.result)
+			require.ErrorIs(t, out.err, context.Canceled)
+		})
+	}
+}
+
+func TestGeminiForwardNative_CompatClientGoneWithoutUsageIsUnbilled(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, protocol := range []string{APIProtocolChatCompletions, APIProtocolResponses} {
+		t.Run(protocol, func(t *testing.T) {
+			account := geminiBridgeAccount(protocol)
+			t.Run("stream", func(t *testing.T) {
+				out := driveGeminiGone(t, account, nil, true, "streamGenerateContent", 0, false)
+				require.Nil(t, out.result)
+				require.ErrorIs(t, out.err, context.Canceled)
+			})
+			t.Run("buffered", func(t *testing.T) {
+				out := driveGeminiGone(t, account, nil, false, "generateContent", 0, false)
+				require.Nil(t, out.result)
+				require.ErrorIs(t, out.err, context.Canceled)
+			})
 		})
 	}
 }

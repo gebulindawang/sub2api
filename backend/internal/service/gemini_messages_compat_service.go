@@ -1561,8 +1561,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
-		upstreamReq, idHeader, err := buildReq(attemptCtx)
+		upstreamReq, idHeader, err := buildReq(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
@@ -1583,16 +1582,9 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		releaseUpstreamRequestPayload(upstreamReq, resp)
 		if err != nil {
 			if geminiClientGoneCtx(ctx, c) {
-				clientErr := ctx.Err()
-				if clientErr == nil && c != nil && c.Request != nil {
-					clientErr = c.Request.Context().Err()
-				}
-				if action != "countTokens" && geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-					return geminiClientGoneForwardResult(
-						"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, startTime,
-					), clientErr
-				}
-				return nil, clientErr
+				// There is no response usage to settle when the native request
+				// is canceled while waiting for upstream headers.
+				return nil, geminiClientErr(ctx, c, err)
 			}
 			safeErr := sanitizeUpstreamErrorMessage(err.Error())
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
@@ -1870,9 +1862,8 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var firstTokenMs *int
 	var responseErr error
 	nonBillableUpstreamError := false
-	// clientGone: the client left after the upstream accepted the request. The upstream
-	// body is closed by the deferred close above, with no drain window, and the request
-	// is billed from what was observed plus the estimates (gemini_family_incomplete_usage.go).
+	// Close the upstream body when the client leaves. Only observed upstream
+	// usage or output can justify estimating the missing counters.
 	clientGone := false
 	balanceAborted := false
 	goneOutputTokens := 0
@@ -1881,10 +1872,16 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	var requestedMaxOutputTokens int
 	hasFinalOutput := false
 	var groundingQueries geminiGroundingQueries
-	var observeGrounding func([]byte)
-	if action != "countTokens" && account.Platform == PlatformGemini &&
-		configuredGeminiGroundingPrice(getAPIKeyFromContext(c)) != nil {
-		observeGrounding = groundingQueries.observe
+	priceGrounding := action != "countTokens" && account.Platform == PlatformGemini &&
+		configuredGeminiGroundingPrice(getAPIKeyFromContext(c)) != nil
+	var hasMediaOutput bool
+	observeChunk := func(raw []byte) {
+		if priceGrounding {
+			groundingQueries.observe(raw)
+		}
+		if !hasMediaOutput {
+			hasMediaOutput = geminiChunkHasMediaOutput(raw)
+		}
 	}
 
 	if stream {
@@ -1899,7 +1896,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			buildReq = nil
 		})
 		TriggerRequestBodyRelease(ctx, c, account)
-		streamRes, err := s.handleNativeStreamingResponse(c, resp, startTime, isOAuth, account, requestID, observeGrounding)
+		streamRes, err := s.handleNativeStreamingResponse(c, resp, startTime, isOAuth, account, requestID, observeChunk)
 		popRelease()
 		if err != nil {
 			if streamRes == nil || (!streamRes.balanceAborted && !isBalanceHoldTopUpError(err)) {
@@ -1921,9 +1918,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			var best geminiResponseSignal
 			collectCtx, _ := balancePreauthorizationGuardForRequest(ctx, c)
 			collected, usageObj, stats, err := collectGeminiSSEObservedWithContext(collectCtx, resp.Body, isOAuth, func(rawBytes []byte) {
-				if observeGrounding != nil {
-					observeGrounding(rawBytes)
-				}
+				observeChunk(rawBytes)
 				if sig, ok := detectGeminiResponseSignal(rawBytes); ok && sig.Kind > best.Kind {
 					best = sig
 				}
@@ -1982,7 +1977,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 			}
 		} else {
 			c.Set(geminiNativeNonBillableErrorKey, false)
-			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID, observeGrounding)
+			usageResp, err := s.handleNativeNonStreamingResponse(c, resp, isOAuth, account, requestID, observeChunk)
 			nonBillableUpstreamError = c.GetBool(geminiNativeNonBillableErrorKey)
 			if err != nil {
 				if errors.Is(err, ErrUpstreamResponseBodyTooLarge) || !geminiClientGoneCtx(ctx, c) {
@@ -1998,17 +1993,6 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		}
 	}
 
-	if usage == nil {
-		usage = &ClaudeUsage{}
-	}
-	if (clientGone || balanceAborted) && action != "countTokens" {
-		event := "gemini_usage.client_gone_estimated"
-		if balanceAborted {
-			event = "gemini_usage.balance_abort_estimated"
-		}
-		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
-	}
-
 	imageCount := resolveGeminiImageCount(c, originalModel, mappedModel)
 	if clientGone || balanceAborted {
 		// The model-name floor of one image only holds for a request that ran to the
@@ -2021,6 +2005,22 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 	queryCount := len(groundingQueries)
 	if queryCount > 0 && (imageCount > 0 || modelConflict || !geminiPerQueryGrounding(firstNonEmptyString(responseModel, mappedModel))) {
 		queryCount = 0
+	}
+
+	// Headers and keepalive frames alone do not justify estimated input billing.
+	if clientGone && !balanceAborted && !nonBillableUpstreamError && !usage.hasObservedTokens() &&
+		goneOutputTokens == 0 && !hasMediaOutput && imageCount == 0 && queryCount == 0 {
+		return nil, geminiClientErr(ctx, c, errGeminiClientGone)
+	}
+	if usage == nil {
+		usage = &ClaudeUsage{}
+	}
+	if (clientGone || balanceAborted) && action != "countTokens" {
+		event := "gemini_usage.client_gone_estimated"
+		if balanceAborted {
+			event = "gemini_usage.balance_abort_estimated"
+		}
+		applyIncompleteGeminiUsageWithCap(event, account, mappedModel, usage, goneOutputTokens, body, estimatedInputTokens, hasEstimatedInputTokens, requestedMaxOutputTokens, hasFinalOutput, originalModel)
 	}
 
 	return &ForwardResult{

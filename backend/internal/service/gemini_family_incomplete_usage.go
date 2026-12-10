@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -170,6 +172,23 @@ func anthropicSSELineHasFinalOutput(line string) bool {
 func geminiUsageReported(usage *ClaudeUsage) bool {
 	return usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 ||
 		usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0 || usage.ImageOutputTokens > 0)
+}
+
+// geminiChunkHasMediaOutput detects media parts that the text meter cannot count.
+func geminiChunkHasMediaOutput(raw []byte) bool {
+	if !bytes.Contains(raw, []byte(`"inlineData"`)) && !bytes.Contains(raw, []byte(`"inline_data"`)) &&
+		!bytes.Contains(raw, []byte(`"fileData"`)) && !bytes.Contains(raw, []byte(`"file_data"`)) {
+		return false
+	}
+	for _, candidate := range gjson.GetBytes(raw, "candidates").Array() {
+		for _, part := range candidate.Get("content.parts").Array() {
+			if firstExistingGJSON(part, "inlineData.data", "inline_data.data",
+				"fileData.fileUri", "fileData.file_uri", "file_data.fileUri", "file_data.file_uri").String() != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // fillIncompleteGeminiUsageWithCap applies the estimates field by field and returns what it

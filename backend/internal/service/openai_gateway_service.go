@@ -247,6 +247,10 @@ type OpenAIUsage struct {
 	// when no usage frame arrived (see incomplete_request_usage.go). It never comes
 	// from the upstream, so it is not part of the wire format.
 	CacheReadEstimated bool `json:"-"`
+	// Track locally estimated counts separately so combined results still retain
+	// the distinction between estimated and upstream-reported input.
+	estimatedInputTokens     int
+	estimatedCacheReadTokens int
 }
 
 // OpenAIForwardResult represents the result of forwarding

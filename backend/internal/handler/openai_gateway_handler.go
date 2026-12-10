@@ -1083,6 +1083,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if res == nil {
 				return
 			}
+			// A retained attempt may have ended before the client disconnected.
+			if err != nil && c.Request.Context().Err() != nil {
+				res.ClientDisconnect = true
+			}
 			stampOpenAIRequestedReasoningEffort(res, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
@@ -1160,22 +1164,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			h.gatewayService.InvalidateUpstreamAffinity(c.Request.Context(), apiKey.GroupID, sessionHash, account, err)
-			if result != nil && result.ClientDisconnect {
+			if failoverClientGone(c) || (result != nil && result.ClientDisconnect) {
 				reqLog.Info("openai.client_disconnected",
 					zap.Int64("account_id", account.ID),
 					zap.Error(err),
 				)
-				retainedUsage.settle(openAISettleUsage(result, submitResponsesUsage))
-				// A client that left before anything was written is classified 499, and
-				// a compact heartbeat is stopped, exactly as for a result-less disconnect.
-				failoverClientGone(c)
-				return
-			}
-			if failoverClientGone(c) {
-				reqLog.Info("openai.client_disconnected",
-					zap.Int64("account_id", account.ID),
-					zap.Error(err),
-				)
+				if result != nil {
+					result.ClientDisconnect = true
+					// An empty final attempt must not hide usage from an earlier attempt.
+					if retainedUsage.pending != nil && result.IsEmptyResponsesDisconnect(GetInboundEndpoint(c)) {
+						result = nil
+					}
+				}
 				retainedUsage.settle(openAISettleUsage(result, submitResponsesUsage))
 				return
 			}

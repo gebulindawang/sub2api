@@ -8,9 +8,28 @@ func openAIForwardResultHasObservedBillingUnits(result *OpenAIForwardResult) boo
 	if result == nil {
 		return false
 	}
-	return openAIUsageHasTokens(&result.Usage) || result.ImageCount > 0 ||
+	return openAIUsageHasTokens(&result.Usage) || result.hasNonTokenBillingUnits()
+}
+
+func (result *OpenAIForwardResult) hasNonTokenBillingUnits() bool {
+	return result.ImageCount > 0 ||
 		result.SearchCount > 0 || result.FetchCount > 0 || result.WebSearchCalls > 0 ||
 		result.VideoCount > 0 || result.AudioUsage != nil || result.OCRPages > 0
+}
+
+// IsEmptyResponsesDisconnect reports whether settlement has only a request-body
+// estimate (or no units at all) after the downstream Responses client left.
+func (result *OpenAIForwardResult) IsEmptyResponsesDisconnect(inboundEndpoint string) bool {
+	if result == nil || !result.ClientDisconnect || result.ForcedBillingCost > 0 {
+		return false
+	}
+	if inboundEndpoint != "/v1/responses" && inboundEndpoint != "/v1/responses/compact" {
+		return false
+	}
+	usage := result.Usage
+	usage.InputTokens -= usage.estimatedInputTokens
+	usage.CacheReadInputTokens -= usage.estimatedCacheReadTokens
+	return !openAIUsageHasTokens(&usage) && usage.ImageCacheReadTokens <= 0 && !result.hasNonTokenBillingUnits()
 }
 
 // markOpenAIStreamEndedWithoutTerminal marks a replayable failover raised because

@@ -126,7 +126,7 @@ func (h *incompleteStreamHarness) await(timeout time.Duration) incompleteStreamO
 
 // billIncompleteStreamResult plays the handler's usage submission: a nil result
 // is a no-op (submitResponsesUsage), anything else goes through RecordUsage.
-func billIncompleteStreamResult(t *testing.T, result *OpenAIForwardResult) (*openAIRecordUsageLogRepoStub, *openAIRecordUsageBillingRepoStub) {
+func billIncompleteStreamResult(t *testing.T, result *OpenAIForwardResult, endpoint string) (*openAIRecordUsageLogRepoStub, *openAIRecordUsageBillingRepoStub) {
 	t.Helper()
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
@@ -137,10 +137,11 @@ func billIncompleteStreamResult(t *testing.T, result *OpenAIForwardResult) (*ope
 		usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil,
 	)
 	require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
-		Result:  result,
-		APIKey:  &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
-		User:    &User{ID: 2000},
-		Account: &Account{ID: 3000, Type: AccountTypeAPIKey},
+		Result:          result,
+		APIKey:          &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
+		User:            &User{ID: 2000},
+		Account:         &Account{ID: 3000, Type: AccountTypeAPIKey},
+		InboundEndpoint: endpoint,
 	}))
 	return usageRepo, billingRepo
 }
@@ -162,7 +163,7 @@ func requireIncompleteStreamBilled(t *testing.T, out incompleteStreamOutcome, wa
 		"an estimate never invents a cache discount: the whole input bills at the plain price")
 	require.True(t, out.result.Usage.CacheReadEstimated)
 
-	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
 	require.Equal(t, 1, usageRepo.calls)
 	require.Equal(t, 1, billingRepo.calls)
 	require.NotNil(t, billingRepo.lastCmd)
@@ -178,7 +179,7 @@ func requireIncompleteStreamNotBilled(t *testing.T, out incompleteStreamOutcome)
 		t.Logf("usage=%+v", out.result.Usage)
 	}
 	require.Error(t, out.err)
-	_, billingRepo := billIncompleteStreamResult(t, out.result)
+	_, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
 	if billingRepo.lastCmd != nil {
 		require.Zero(t, billingRepo.lastCmd.BalanceCost, "an upstream error that delivered nothing must stay free")
 	}
@@ -267,9 +268,7 @@ func TestOpenAIForward_RealTerminalUsageIsNeverReplacedByEstimate(t *testing.T) 
 	require.Equal(t, 4, out.result.Usage.OutputTokens)
 }
 
-// The client leaves before any output was produced. The upstream had accepted the
-// request, so the input is billed (95% at the cache price); there is no output.
-func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testing.T) {
+func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsNotBilled(t *testing.T) {
 	h := startIncompleteStreamForward(t, 30)
 	h.write(incompleteStreamCreatedFrame)
 	h.cancel()
@@ -277,17 +276,34 @@ func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testin
 	out := h.await(3 * time.Second)
 
 	require.ErrorContains(t, out.err, "stream usage incomplete after disconnect")
-	require.NotNil(t, out.result, "the input of an accepted request must reach billing")
+	require.NotNil(t, out.result)
 	require.True(t, out.result.ClientDisconnect)
 	require.Zero(t, out.result.Usage.OutputTokens)
 	require.Greater(t, out.result.Usage.InputTokens, 0)
 	require.Zero(t, out.result.Usage.CacheReadInputTokens)
-	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
-	require.Equal(t, 1, usageRepo.calls)
-	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
+	require.Zero(t, usageRepo.calls)
+	require.Nil(t, billingRepo.lastCmd)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no output may be committed to a canceled client")
+}
+
+func TestOpenAIForward_ClientLeavesWithReportedInputAndNoOutputIsBilled(t *testing.T) {
+	h := startIncompleteStreamForward(t, 30)
+	h.write(incompleteStreamCreatedFrame,
+		`data: {"type":"response.in_progress","response":{"id":"resp_incomplete","usage":{"input_tokens":13,"output_tokens":0}}}`+"\n\n")
+	h.cancel()
+
+	out := h.await(3 * time.Second)
+	require.Error(t, out.err)
+	require.NotNil(t, out.result)
+	require.True(t, out.result.ClientDisconnect)
+	require.Equal(t, 13, out.result.Usage.InputTokens)
+	require.Zero(t, out.result.Usage.OutputTokens)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
+	require.Equal(t, 1, usageRepo.calls)
+	require.NotNil(t, billingRepo.lastCmd)
+	require.Positive(t, billingRepo.lastCmd.BalanceCost)
 }
 
 // With the client still attached, an upstream that is cut before producing anything
@@ -325,14 +341,14 @@ func TestOpenAIForward_EstimatedInputBillsAtPlainInputPriceByDefault(t *testing.
 	require.NotNil(t, out.result)
 	require.Zero(t, out.result.Usage.CacheReadInputTokens)
 
-	_, plain := billIncompleteStreamResult(t, out.result)
+	_, plain := billIncompleteStreamResult(t, out.result, "/v1/responses")
 	require.NotNil(t, plain.lastCmd)
 
 	withOpenAIIncompleteInputCacheReadPercent(t, 95)
 	discountedResult := *out.result
 	discountedResult.Usage.CacheReadInputTokens = openAIIncompleteCacheReadTokens(discountedResult.Usage.InputTokens)
 	discountedResult.Usage.CacheReadEstimated = true
-	_, discounted := billIncompleteStreamResult(t, &discountedResult)
+	_, discounted := billIncompleteStreamResult(t, &discountedResult, "/v1/responses")
 
 	require.NotNil(t, discounted.lastCmd)
 	require.Greater(t, discounted.lastCmd.BalanceCost, 0.0)

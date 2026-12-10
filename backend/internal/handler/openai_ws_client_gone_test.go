@@ -33,6 +33,7 @@ import (
 const (
 	wsGoneLongMarker  = "long-turn"
 	wsGoneQuickMarker = "quick-turn"
+	wsGoneEmptyMarker = "wait-before-output"
 	// 40 ASCII characters are estimated as exactly 10 tokens.
 	wsGoneDeltaText     = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
 	wsGoneDeltaTokens   = 10
@@ -79,16 +80,17 @@ type wsGoneUpstream struct {
 	mu     sync.Mutex
 	bodies [][]byte
 
-	ids        atomic.Int32
-	sentDeltas atomic.Int32
-	hungUp     chan struct{}
-	hungUpAt   atomic.Int64
-	hungUpOnce sync.Once
+	ids              atomic.Int32
+	sentDeltas       atomic.Int32
+	waitingForOutput chan struct{}
+	hungUp           chan struct{}
+	hungUpAt         atomic.Int64
+	hungUpOnce       sync.Once
 }
 
 func newWSGoneUpstream(t *testing.T) *wsGoneUpstream {
 	t.Helper()
-	u := &wsGoneUpstream{hungUp: make(chan struct{})}
+	u := &wsGoneUpstream{hungUp: make(chan struct{}), waitingForOutput: make(chan struct{})}
 	u.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
 			u.serveWS(w, r)
@@ -175,6 +177,12 @@ func (u *wsGoneUpstream) playWSTurn(conn *coderws.Conn, frame []byte, gone <-cha
 	if !send(wsGoneCreatedEvent(id)) {
 		return false
 	}
+	if bytes.Contains(frame, []byte(wsGoneEmptyMarker)) {
+		close(u.waitingForOutput)
+		<-gone
+		u.markHungUp()
+		return false
+	}
 	if !bytes.Contains(frame, []byte(wsGoneLongMarker)) {
 		return send(wsGoneDeltaEvent()) && send(wsGoneCompletedEvent(id, 10, 5))
 	}
@@ -211,6 +219,12 @@ func (u *wsGoneUpstream) serveSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	id := u.nextID()
 	send("response.created", wsGoneCreatedEvent(id))
+	if bytes.Contains(body, []byte(wsGoneEmptyMarker)) {
+		close(u.waitingForOutput)
+		<-r.Context().Done()
+		u.markHungUp()
+		return
+	}
 	if !bytes.Contains(body, []byte(wsGoneLongMarker)) {
 		send("response.output_text.delta", wsGoneDeltaEvent())
 		send("response.completed", wsGoneCompletedEvent(id, 10, 5))
@@ -230,6 +244,29 @@ func (u *wsGoneUpstream) serveSSE(w http.ResponseWriter, r *http.Request) {
 		u.sentDeltas.Add(1)
 	}
 	send("response.completed", wsGoneCompletedEvent(id, wsGoneRealInput, wsGoneRealOutput))
+}
+
+func TestOpenAIResponsesWebSocket_EmptyDisconnectSkipsBilling(t *testing.T) {
+	for _, mode := range wsGoneModes {
+		t.Run(string(mode), func(t *testing.T) {
+			h := newWSGoneHarness(t, mode)
+			conn := h.dial(t)
+			wsGoneCreate(t, conn, wsGoneEmptyMarker)
+			select {
+			case <-h.upstream.waitingForOutput:
+			case <-time.After(3 * time.Second):
+				t.Fatal("upstream did not receive the turn")
+			}
+			closedAt := time.Now()
+			require.NoError(t, conn.CloseNow())
+
+			h.awaitHangUp(t, closedAt)
+			h.awaitHandler(t, closedAt)
+			require.Equal(t, 1, h.upstream.requestCount())
+			require.Empty(t, h.usage.snapshot())
+			require.Empty(t, h.billing.snapshot())
+		})
+	}
 }
 
 type wsGoneUsageRepo struct {

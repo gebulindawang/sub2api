@@ -180,9 +180,7 @@ func TestOpenAIPassthroughStream_ClientLeavesAfterDeliveredOutputIsBilledAtOnce(
 	require.True(t, out.result.Usage.CacheReadEstimated)
 }
 
-// The client leaves before any output was produced. The upstream had accepted the
-// request, so the input is billed (95% at the cache price); there is no output.
-func TestOpenAIPassthroughStream_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testing.T) {
+func TestOpenAIPassthroughStream_ClientLeavesBeforeAnyOutputIsNotBilled(t *testing.T) {
 	h := startPassthroughDisconnectForward(t, passthroughDisconnectStreamBody, true)
 	h.write(incompleteStreamCreatedFrame)
 	h.cancel()
@@ -190,16 +188,15 @@ func TestOpenAIPassthroughStream_ClientLeavesBeforeAnyOutputIsBilledForInputOnly
 	out := h.await(3 * time.Second)
 
 	require.ErrorContains(t, out.err, "stream usage incomplete after disconnect")
-	require.NotNil(t, out.result, "the input of an accepted request must reach billing")
+	require.NotNil(t, out.result)
 	require.True(t, out.result.ClientDisconnect)
 	require.Zero(t, out.result.Usage.OutputTokens)
 	require.Greater(t, out.result.Usage.InputTokens, 0)
 	require.Equal(t, openAIIncompleteCacheReadTokens(out.result.Usage.InputTokens), out.result.Usage.CacheReadInputTokens)
 	require.True(t, out.result.Usage.CacheReadEstimated)
-	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
-	require.Equal(t, 1, usageRepo.calls)
-	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
+	require.Zero(t, usageRepo.calls)
+	require.Nil(t, billingRepo.lastCmd)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no output may be committed to a canceled client")
 	h.requireUpstreamClosed()
@@ -352,11 +349,7 @@ func (u *passthroughBlockingUpstream) unblock() {
 }
 
 // The client leaves while the upstream is still working on the response headers.
-// The old code detached the upstream request from the client, so the call kept
-// running; now it is canceled at once. The request had been dispatched, so its
-// input is billed from the estimate (95% as cache read); no output is invented. A
-// departed client must not trigger a failover.
-func TestOpenAIPassthrough_ClientLeavesBeforeResponseHeadersCancelsUpstreamAndBillsInput(t *testing.T) {
+func TestOpenAIPassthrough_ClientLeavesBeforeResponseHeadersCancelsUpstreamWithoutBilling(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		body string
@@ -392,16 +385,15 @@ func TestOpenAIPassthrough_ClientLeavesBeforeResponseHeadersCancelsUpstreamAndBi
 				var failoverErr *UpstreamFailoverError
 				require.False(t, errors.As(out.err, &failoverErr), "a departed client must not fail over")
 				require.EqualValues(t, 1, upstream.calls.Load())
-				require.NotNil(t, out.result, "the input of a dispatched request must reach billing")
+				require.NotNil(t, out.result)
 				require.True(t, out.result.ClientDisconnect)
 				require.Zero(t, out.result.Usage.OutputTokens)
 				require.Greater(t, out.result.Usage.InputTokens, 0)
 				require.Equal(t, openAIIncompleteCacheReadTokens(out.result.Usage.InputTokens), out.result.Usage.CacheReadInputTokens)
 				require.True(t, out.result.Usage.CacheReadEstimated)
-				usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
-				require.Equal(t, 1, usageRepo.calls)
-				require.NotNil(t, billingRepo.lastCmd)
-				require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+				usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
+				require.Zero(t, usageRepo.calls)
+				require.Nil(t, billingRepo.lastCmd)
 			case <-time.After(3 * time.Second):
 				t.Fatal("the upstream request outlived the departed client")
 			}
@@ -409,10 +401,7 @@ func TestOpenAIPassthrough_ClientLeavesBeforeResponseHeadersCancelsUpstreamAndBi
 	}
 }
 
-// The client leaves while a non-stream response body is still arriving. The
-// upstream is closed at once; the request was accepted, so its input is billed
-// from the estimate. The old code read the whole body regardless of the client.
-func TestOpenAIPassthroughBuffered_ClientLeavesWhileBodyArrivesBillsInputOnly(t *testing.T) {
+func TestOpenAIPassthroughBuffered_ClientLeavesWhileBodyArrivesWithoutBilling(t *testing.T) {
 	h := startPassthroughDisconnectForward(t, passthroughDisconnectBufferedBody, false)
 	h.write(`{"id":"resp_buffered","object":"response","status":"completed","output":[`)
 	canceledAt := time.Now()
@@ -424,16 +413,15 @@ func TestOpenAIPassthroughBuffered_ClientLeavesWhileBodyArrivesBillsInputOnly(t 
 	require.Error(t, out.err)
 	require.Len(t, h.upstream.requests, 1)
 	h.requireUpstreamClosed()
-	require.NotNil(t, out.result, "the input of an accepted request must reach billing")
+	require.NotNil(t, out.result)
 	require.True(t, out.result.ClientDisconnect)
 	require.Zero(t, out.result.Usage.OutputTokens)
 	require.Greater(t, out.result.Usage.InputTokens, 0)
 	require.Equal(t, openAIIncompleteCacheReadTokens(out.result.Usage.InputTokens), out.result.Usage.CacheReadInputTokens)
 	require.True(t, out.result.Usage.CacheReadEstimated)
-	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
-	require.Equal(t, 1, usageRepo.calls)
-	require.NotNil(t, billingRepo.lastCmd)
-	require.Greater(t, billingRepo.lastCmd.BalanceCost, 0.0)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, "/v1/responses")
+	require.Zero(t, usageRepo.calls)
+	require.Nil(t, billingRepo.lastCmd)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no response may be committed to a canceled client")
 }

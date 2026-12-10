@@ -92,8 +92,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	}
 	SetActualOpenAIUpstreamEndpoint(c, endpoint)
 	fullURL := buildOpenAIEndpointURL(baseURL, endpoint)
-	attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
-	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, fullURL, bytes.NewReader(chatBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fullURL, bytes.NewReader(chatBody))
 	if err != nil {
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
 	}
@@ -112,16 +111,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	releaseUpstreamRequestPayload(req, resp)
 	if err != nil {
 		if geminiClientGoneCtx(ctx, c) {
-			clientErr := ctx.Err()
-			if clientErr == nil && c != nil && c.Request != nil {
-				clientErr = c.Request.Context().Err()
-			}
-			if geminiClientCancelDispatched(ctx, c, err, attemptTrace) {
-				return geminiClientGoneForwardResult(
-					"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, stream, start,
-				), clientErr
-			}
-			return nil, clientErr
+			return nil, geminiClientErr(ctx, c, err)
 		}
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Failed to contact Gemini upstream")
 	}
@@ -173,6 +163,10 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 		result.RequestID = resp.Header.Get("x-request-id")
 		result.UpstreamHeaders = resp.Header
 		result.Duration = time.Since(start)
+		if result.ClientDisconnect && !isBalanceHoldTopUpError(err) && !result.NonBillableUpstreamError &&
+			!result.Usage.hasObservedTokens() && outputTokens == 0 && result.SearchCount == 0 {
+			return nil, geminiClientErr(ctx, c, errGeminiClientGone)
+		}
 		if result.ClientDisconnect || isBalanceHoldTopUpError(err) {
 			event := "gemini_usage.client_gone_estimated"
 			if !result.ClientDisconnect {
@@ -187,13 +181,7 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
 	if err != nil {
 		if geminiClientGoneCtx(ctx, c) {
-			clientErr := ctx.Err()
-			if clientErr == nil && c != nil && c.Request != nil {
-				clientErr = c.Request.Context().Err()
-			}
-			return geminiClientGoneForwardResult(
-				"gemini_usage.client_gone_estimated", account, body, originalModel, mappedModel, false, start,
-			), clientErr
+			return nil, geminiClientErr(ctx, c, err)
 		}
 		return nil, s.writeGoogleError(c, http.StatusBadGateway, "Invalid Gemini upstream response")
 	}

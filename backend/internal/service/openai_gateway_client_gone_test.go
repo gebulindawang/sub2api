@@ -31,10 +31,7 @@ func requireClientGoneNotFailover(t *testing.T, err error) {
 	require.False(t, errors.As(err, &failover), "a client that left must never trigger failover")
 }
 
-// The client leaves after the request was dispatched and before any response: the
-// upstream is canceled at once and the input is billed from the estimate (95% as
-// cache read), sync or stream. No output is invented.
-func TestOpenAIForward_ClientLeavesAfterDispatchIsBilledForInput(t *testing.T) {
+func TestOpenAIForward_ClientLeavesAfterDispatchIsNotBilled(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		name := "sync"
 		if stream {
@@ -62,7 +59,7 @@ func TestOpenAIForward_ClientLeavesAfterDispatchIsBilledForInput(t *testing.T) {
 			require.Less(t, time.Since(canceledAt), 800*time.Millisecond, "no drain window may apply")
 			requireClientGoneNotFailover(t, got.err)
 			require.Equal(t, int32(1), upstream.calls.Load())
-			require.NotNil(t, got.result, "a dispatched request must be billed for its input")
+			require.NotNil(t, got.result)
 			require.True(t, got.result.ClientDisconnect)
 			require.Equal(t, stream, got.result.Stream)
 			require.Greater(t, got.result.Usage.InputTokens, 0)
@@ -74,9 +71,9 @@ func TestOpenAIForward_ClientLeavesAfterDispatchIsBilledForInput(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("the upstream connection was not closed")
 			}
-			_, billing := billIncompleteStreamResult(t, got.result)
-			require.NotNil(t, billing.lastCmd)
-			require.Greater(t, billing.lastCmd.BalanceCost, 0.0)
+			usage, billing := billIncompleteStreamResult(t, got.result, "/v1/responses")
+			require.Zero(t, usage.calls)
+			require.Nil(t, billing.lastCmd)
 		})
 	}
 }
