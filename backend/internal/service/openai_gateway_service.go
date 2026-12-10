@@ -251,6 +251,10 @@ type OpenAIUsage struct {
 	// Anthropic passthrough/compat paths so type=6 (claude_refusal) always takes
 	// precedence over type=7 (upstream_zero_output).
 	Refusal bool `json:"-"`
+	// Track locally estimated counts separately so combined results retain the
+	// distinction between estimated and upstream-reported input.
+	estimatedInputTokens     int
+	estimatedCacheReadTokens int
 }
 
 // OpenAIForwardResult represents the result of forwarding

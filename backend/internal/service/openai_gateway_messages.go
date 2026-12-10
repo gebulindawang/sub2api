@@ -1146,12 +1146,8 @@ func applyCompatIncompleteUsage(c *gin.Context, usage *OpenAIUsage, in compatInc
 	if isFailover && !streamEndedWithoutTerminal {
 		return
 	}
-	// Every other call here ended without a usage report after the upstream accepted
-	// the request. The input that was sent is billed from the request shape even when
-	// no output was produced: an abnormal upstream end does not refund the prompt
-	// (new-api bills the merged prompt at the plain input price), so treating it as
-	// free would leave the operator absorbing the cost (issue #456). Output is billed
-	// only for what was really produced.
+	// Estimate missing input from the sent request and output from observed content.
+	// Settlement checks the estimate's provenance on a Responses disconnect.
 	stash := compatUpstreamStashFor(c, in.Account)
 	estimatedInput, stashedReqMaxOut, stashedAccountID := stash.estimatedInputTokens, stash.requestedMaxOutputTokens, stash.accountID
 	filledOutput, rawOutput, effectiveCap, filledInput := 0, 0, 0, 0
@@ -1175,11 +1171,7 @@ func applyCompatIncompleteUsage(c *gin.Context, usage *OpenAIUsage, in compatInc
 	if !zeroOutputNonClientCancel && usage.InputTokens == 0 && usage.CacheReadInputTokens == 0 &&
 		usage.CacheCreationInputTokens == 0 && usage.ImageInputTokens == 0 {
 		if estimatedInput > 0 {
-			split := splitOpenAIIncompleteInput(estimatedInput)
-			usage.InputTokens = split.Total
-			usage.CacheReadInputTokens = split.CacheRead
-			usage.CacheReadEstimated = true
-			filledInput = split.Total
+			filledInput = usage.setIncompleteInputEstimate(estimatedInput)
 		}
 	}
 	if filledOutput == 0 && filledInput == 0 {

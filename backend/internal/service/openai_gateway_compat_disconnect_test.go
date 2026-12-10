@@ -337,7 +337,12 @@ func requireCompatBilled(t *testing.T, h *incompleteStreamHarness, p compatDisco
 		require.True(t, usage.CacheReadEstimated)
 	}
 
-	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
+	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result, p.url)
+	if p.url == "/v1/responses" && want.disconnect && want.output == 0 && want.reportedInput == 0 {
+		require.Zero(t, usageRepo.calls)
+		require.Nil(t, billingRepo.lastCmd)
+		return
+	}
 	require.Equal(t, 1, usageRepo.calls)
 	require.NotNil(t, usageRepo.lastLog)
 	require.NotNil(t, billingRepo.lastCmd)

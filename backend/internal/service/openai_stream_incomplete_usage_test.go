@@ -126,21 +126,26 @@ func (h *incompleteStreamHarness) await(timeout time.Duration) incompleteStreamO
 
 // billIncompleteStreamResult plays the handler's usage submission: a nil result
 // is a no-op (submitResponsesUsage), anything else goes through RecordUsage.
-func billIncompleteStreamResult(t *testing.T, result *OpenAIForwardResult) (*openAIRecordUsageLogRepoStub, *openAIRecordUsageBillingRepoStub) {
+func billIncompleteStreamResult(t *testing.T, result *OpenAIForwardResult, endpoints ...string) (*openAIRecordUsageLogRepoStub, *openAIRecordUsageBillingRepoStub) {
 	t.Helper()
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	billingRepo := &openAIRecordUsageBillingRepoStub{result: &UsageBillingApplyResult{Applied: true}}
 	if result == nil {
 		return usageRepo, billingRepo
 	}
+	endpoint := "/v1/responses"
+	if len(endpoints) > 0 && endpoints[0] != "" {
+		endpoint = endpoints[0]
+	}
 	svc := newOpenAIRecordUsageServiceWithBillingRepoForTest(
 		usageRepo, billingRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil,
 	)
 	require.NoError(t, svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
-		Result:  result,
-		APIKey:  &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
-		User:    &User{ID: 2000},
-		Account: &Account{ID: 3000, Type: AccountTypeAPIKey},
+		Result:          result,
+		APIKey:          &APIKey{ID: 1000, Group: &Group{RateMultiplier: 1}},
+		User:            &User{ID: 2000},
+		Account:         &Account{ID: 3000, Type: AccountTypeAPIKey},
+		InboundEndpoint: endpoint,
 	}))
 	return usageRepo, billingRepo
 }

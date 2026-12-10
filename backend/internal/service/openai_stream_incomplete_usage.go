@@ -101,14 +101,20 @@ func fillIncompleteStreamUsageWithCapForProtocol(usage *OpenAIUsage, outputEstim
 			}
 		}
 		if inputTokens > 0 {
-			split := splitOpenAIIncompleteInput(inputTokens)
-			usage.InputTokens = split.Total
-			usage.CacheReadInputTokens = split.CacheRead
-			usage.CacheReadEstimated = true
-			filledInput = split.Total
+			filledInput = usage.setIncompleteInputEstimate(inputTokens)
 		}
 	}
 	return filledOutput, rawOutput, effectiveCap, filledInput
+}
+
+func (usage *OpenAIUsage) setIncompleteInputEstimate(inputTokens int) int {
+	split := splitOpenAIIncompleteInput(inputTokens)
+	usage.InputTokens = split.Total
+	usage.CacheReadInputTokens = split.CacheRead
+	usage.CacheReadEstimated = true
+	usage.estimatedInputTokens = split.Total
+	usage.estimatedCacheReadTokens = split.CacheRead
+	return split.Total
 }
 
 // applyIncompleteOpenAIStreamUsageWithCap fills the stream result's usage from

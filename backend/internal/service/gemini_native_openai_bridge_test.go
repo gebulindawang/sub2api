@@ -456,11 +456,13 @@ func TestGeminiBridgeCancellationStopsBeforeAnotherRead(t *testing.T) {
 			c.Writer = &geminiBridgeObservingWriter{ResponseWriter: c.Writer, beforeWrite: func([]byte) error { cancel(); return nil }}
 			result, err := svc.ForwardNative(ctx, c, geminiBridgeAccount(APIProtocolChatCompletions), "gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiBridgeRequest))
 			require.ErrorIs(t, err, context.Canceled)
-			require.True(t, result.ClientDisconnect)
 			require.Equal(t, 1, body.closed)
 			if beforeRead {
+				require.Nil(t, result)
 				require.Zero(t, body.reads)
 			} else {
+				require.NotNil(t, result)
+				require.True(t, result.ClientDisconnect)
 				require.Equal(t, 1, body.reads)
 				requireGeminiBridgeBilling(t, result, geminiBridgeAccount(APIProtocolChatCompletions), false)
 			}
@@ -520,7 +522,7 @@ func TestGeminiBridgeCancellationUnblocksRead(t *testing.T) {
 	c, _ := geminiBridgeContext()
 	result, err := svc.ForwardNative(ctx, c, geminiBridgeAccount(APIProtocolChatCompletions), "gemini-2.5-flash", "streamGenerateContent", true, []byte(geminiBridgeRequest))
 	require.ErrorIs(t, err, context.Canceled)
-	require.True(t, result.ClientDisconnect)
+	require.Nil(t, result)
 	require.True(t, fallback.Stop(), "cancellation must close the reader without the test timeout")
 }
 

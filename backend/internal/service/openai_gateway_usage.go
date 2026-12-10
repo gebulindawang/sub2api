@@ -257,6 +257,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403CounterAsync(ctx, input.Account.ID)
 	}
+	if result.IsEmptyResponsesDisconnect(input.InboundEndpoint) {
+		logger.L().Info("openai_usage.empty_responses_disconnect_waived",
+			zap.String("request_id", result.RequestID), zap.String("model", result.Model))
+		if guard, ok := BalancePreauthorizationGuardFromContext(ctx); ok {
+			return guard.Refund(ctx)
+		}
+		return nil
+	}
 
 	apiKey := input.APIKey
 	user := input.User
