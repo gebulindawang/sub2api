@@ -3,7 +3,9 @@ package migrations
 import (
 	"fmt"
 	"io/fs"
+	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -207,6 +209,20 @@ func containsActiveLockTimeout(sqlContent string) bool {
 	}
 
 	return lockTimeoutStmtRe.MatchString(b.String())
+}
+
+func TestEmbeddedMigrationsMatchVisibleSQLFiles(t *testing.T) {
+	want, err := fs.Glob(os.DirFS("."), "[^.]*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fs.Glob(FS, "*.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("embedded migrations differ from SQL source files: got %v, want %v", got, want)
+	}
 }
 
 func TestNewMigrationsGuard(t *testing.T) {

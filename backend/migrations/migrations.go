@@ -30,5 +30,7 @@ import "embed"
 //	    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 //	);
 //
-//go:embed *.sql
+// 只打包以数字开头的迁移，排除 macOS 外置盘生成的 ._*.sql 元数据。
+//
+//go:embed [0-9]*.sql
 var FS embed.FS
