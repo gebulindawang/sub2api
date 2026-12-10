@@ -2951,6 +2951,7 @@ describe('SubsiteAdminView', () => {
     // Users tab & Manage User modal open SubsiteClawbackDialog
     await clickTab(wrapper, 'subsiteAdmin.tabs.users')
     await wrapper.get('[data-testid="clawback-user-910001"]').trigger('click')
+    await vi.dynamicImportSettled()
     await flushPromises()
     expect(apiMock.getUserClawbackPreview).toHaveBeenCalledWith(910001)
     expect(wrapper.find('[data-testid="subsite-clawback-dialog"]').exists()).toBe(true)
