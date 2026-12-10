@@ -55,7 +55,7 @@ type GatewayClientWebSocket interface {
 
 // WrapGatewayIPNoticeWebSocket leaves ordinary connections completely intact.
 // The handshake consumed the first turn's quota before the HTTP upgrade.
-func WrapGatewayIPNoticeWebSocket(c *gin.Context, conn *coderws.Conn) GatewayClientWebSocket {
+func WrapGatewayIPNoticeWebSocket(c *gin.Context, conn GatewayClientWebSocket) GatewayClientWebSocket {
 	value, ok := c.Get(gatewayIPNoticeSessionKey)
 	session, typed := value.(*GatewayIPNoticeSession)
 	if !ok || !typed || session == nil {

@@ -3,17 +3,115 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ipnotice"
 	"github.com/Wei-Shaw/sub2api/internal/requestcapture"
 	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
 )
 
 type openAIWSClientReadResult struct {
 	messageType coderws.MessageType
 	payload     []byte
 	err         error
+}
+
+// A socket has one physical reader across turns and account retries. Policy,
+// request capture and normalization still run when the logical reader takes a frame.
+type openAIWSClientSession struct {
+	*coderws.Conn
+	startOnce    sync.Once
+	started      chan struct{}
+	done         chan struct{}
+	frames       chan openAIWSClientReadResult
+	disconnected context.Context
+	disconnect   context.CancelCauseFunc
+}
+
+// OpenAIWSClientSession shares the reader across failovers on the same socket.
+// The socket owner closes it after sending any application-level close frame.
+func OpenAIWSClientSession(c *gin.Context, raw *coderws.Conn) GatewayClientWebSocket {
+	const key = "openai_ws_client_session"
+	if value, ok := c.Get(key); ok {
+		if session, ok := value.(*openAIWSClientSession); ok && session.Conn == raw {
+			return session
+		}
+	}
+	disconnected, disconnect := context.WithCancelCause(context.Background())
+	session := &openAIWSClientSession{
+		Conn: raw, started: make(chan struct{}), done: make(chan struct{}),
+		frames:       make(chan openAIWSClientReadResult, 4),
+		disconnected: disconnected, disconnect: disconnect,
+	}
+	c.Set(key, session)
+	return session
+}
+
+// Activate only between readers, when a bridge or pooled attempt takes ownership.
+// First-message handling and pure passthrough keep their synchronous transport reads.
+func (s *openAIWSClientSession) monitorDisconnect() {
+	s.startOnce.Do(func() {
+		close(s.started)
+		go s.readFrames()
+	})
+}
+
+func (s *openAIWSClientSession) readFrames() {
+	defer close(s.done)
+	for {
+		kind, payload, err := s.Conn.Read(context.Background())
+		if err != nil {
+			s.disconnect(err)
+			return
+		}
+		select {
+		case s.frames <- openAIWSClientReadResult{messageType: kind, payload: payload}:
+		default:
+			const reason = "too many pending websocket messages"
+			s.disconnect(NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, reason, nil))
+			_ = s.Conn.Close(coderws.StatusPolicyViolation, reason)
+			return
+		}
+	}
+}
+
+func openAIWSMonitoredSession(conn GatewayClientWebSocket) *openAIWSClientSession {
+	if decorated, ok := conn.(*gatewayIPNoticeWebSocket); ok {
+		conn = decorated.GatewayClientWebSocket
+	}
+	session, _ := conn.(*openAIWSClientSession)
+	return session
+}
+
+func (s *openAIWSClientSession) Read(ctx context.Context) (coderws.MessageType, []byte, error) {
+	select {
+	case <-s.started:
+	default:
+		return s.Conn.Read(ctx)
+	}
+	select {
+	case frame := <-s.frames:
+		if err := context.Cause(s.disconnected); err != nil {
+			return 0, nil, err
+		}
+		return frame.messageType, frame.payload, nil
+	case <-s.disconnected.Done():
+		return 0, nil, context.Cause(s.disconnected)
+	case <-ctx.Done():
+		return 0, nil, context.Cause(ctx)
+	}
+}
+
+func (s *openAIWSClientSession) CloseNow() error {
+	err := s.Conn.CloseNow()
+	select {
+	case <-s.started:
+		<-s.done
+	default:
+	}
+	return err
 }
 
 // ReadOpenAIWSClientMessage keeps one reader alive while control events send

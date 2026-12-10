@@ -875,7 +875,8 @@ func (s *GeminiMessagesCompatService) Forward(ctx context.Context, c *gin.Contex
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		upstreamReq, idHeader, err := buildReq(ctx)
+		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
+		upstreamReq, idHeader, err := buildReq(attemptCtx)
 		if err != nil {
 			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
@@ -1579,8 +1580,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		attemptCtx, attemptTrace := trackGeminiAttempt(ctx)
-		upstreamReq, idHeader, err := buildReq(attemptCtx)
+		upstreamReq, idHeader, err := buildReq(ctx)
 		if err != nil {
 			if isClientContextErrorMatch(ctx, c, err) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err

@@ -1893,10 +1893,10 @@ func TestP0_2_OpenAIResponsesWS_Turn2CrossGroupFailoverDoesNotTouchTurn1Guard(t 
 		defer upstreamA.Close()
 
 		upstreamB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			groupBTurns.Add(1)
+			turn := groupBTurns.Add(1) + 1
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_groupB_turn2\",\"model\":\"gpt-5.1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n")
+			_, _ = fmt.Fprintf(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_groupB_turn%d\",\"model\":\"gpt-5.1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n", turn)
 		}))
 		defer upstreamB.Close()
 
@@ -2048,7 +2048,6 @@ func TestP0_2_OpenAIResponsesWS_Turn2CrossGroupFailoverDoesNotTouchTurn1Guard(t 
 		rcancel2()
 		require.NoError(t, err, "Turn 2 cross-group failover must succeed without ErrBalancePreauthorizationOwnershipTransferred")
 		require.Contains(t, string(msg2), "resp_groupB_turn2")
-		_ = client.Close(coderws.StatusNormalClosure, "done")
 
 		wantTotalFin := wantFinAfterT1 + 1
 		require.Eventually(t, func() bool {
@@ -2075,6 +2074,22 @@ func TestP0_2_OpenAIResponsesWS_Turn2CrossGroupFailoverDoesNotTouchTurn1Guard(t 
 				require.NotContains(t, id, ":turn:1:", "must not leak or allocate a phantom Turn-1 hold")
 			}
 		}
+
+		// A later frame on the same socket must reach the new account exactly once.
+		thirdCtx, cancelThird := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelThird()
+		require.NoError(t, client.Write(thirdCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"turn three","max_output_tokens":100}`)))
+		_, third, err := client.Read(thirdCtx)
+		require.NoError(t, err)
+		require.Contains(t, string(third), "resp_groupB_turn3")
+		_ = client.Close(coderws.StatusNormalClosure, "done")
+		require.Eventually(t, func() bool {
+			return len(usageLogs.snapshot()) == 3 && len(ledger.finalizedSnapshot()) == wantTotalFin+1
+		}, 2*time.Second, 10*time.Millisecond)
+		require.Equal(t, int32(2), groupBTurns.Load())
+		require.Zero(t, ledger.activeHoldCount())
+		require.InDelta(t, 5.0-wantCashSpent-wantTurn2Cost, ledger.balance(userID), 1e-8)
+
 	}
 
 	t.Run("balance_turn1_to_balance_group_b", func(t *testing.T) {

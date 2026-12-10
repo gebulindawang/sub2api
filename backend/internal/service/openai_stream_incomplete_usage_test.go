@@ -272,9 +272,9 @@ func TestOpenAIForward_RealTerminalUsageIsNeverReplacedByEstimate(t *testing.T) 
 	require.Equal(t, 4, out.result.Usage.OutputTokens)
 }
 
-// The client leaves before any output was produced. The upstream had accepted the
-// request, so the input is billed (95% at the cache price); there is no output.
-func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testing.T) {
+// The client leaves before any output was produced. The estimated input is
+// retained for diagnostics, but the user hold is refunded and no charge is made.
+func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsNotBilled(t *testing.T) {
 	h := startIncompleteStreamForward(t, 30)
 	h.write(incompleteStreamCreatedFrame)
 	h.cancel()
@@ -288,14 +288,8 @@ func TestOpenAIForward_ClientLeavesBeforeAnyOutputIsBilledForInputOnly(t *testin
 	require.Greater(t, out.result.Usage.InputTokens, 0)
 	require.Zero(t, out.result.Usage.CacheReadInputTokens)
 	usageRepo, billingRepo := billIncompleteStreamResult(t, out.result)
-	require.Equal(t, 1, usageRepo.calls)
-	require.NotNil(t, usageRepo.lastLog)
-	require.Zero(t, usageRepo.lastLog.TotalCost)
-	require.Zero(t, usageRepo.lastLog.ActualCost)
-	require.NotNil(t, usageRepo.lastLog.AccountStatsCost)
-	require.Greater(t, *usageRepo.lastLog.AccountStatsCost, 0.0)
-	require.NotNil(t, billingRepo.lastCmd)
-	require.Zero(t, billingRepo.lastCmd.BalanceCost)
+	require.Zero(t, usageRepo.calls)
+	require.Nil(t, billingRepo.lastCmd)
 	body, _ := h.recorder.snapshot()
 	require.Empty(t, body, "no output may be committed to a canceled client")
 }

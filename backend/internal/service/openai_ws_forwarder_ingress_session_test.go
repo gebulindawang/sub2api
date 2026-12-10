@@ -4463,6 +4463,21 @@ func (c *openAIWSWriteFailAfterFirstTurnConn) Close() error {
 // A client that leaves while its turn is running: the upstream is closed on the spot
 // (the terminal event it still holds is never read) and the turn is reported with an
 // estimate of its usage, not the usage that terminal event would have carried.
+// The upstream sends only response.created and then waits until its read is canceled.
+type wsSilentAfterCreated struct {
+	*openAIWSCaptureConn
+	sentCreated bool
+}
+
+func (c *wsSilentAfterCreated) ReadMessage(ctx context.Context) ([]byte, error) {
+	if c.sentCreated {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	c.sentCreated = true
+	return c.openAIWSCaptureConn.ReadMessage(ctx)
+}
+
 func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnectClosesUpstreamAndEstimates(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
@@ -4481,18 +4496,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
-	// 多个上游事件：前几个为非 terminal 事件，最后一个为 terminal。
-	// 第一个事件延迟 250ms 让客户端 RST 有时间传播，使 writeClientMessage 可靠失败；
-	// 失败发生在 terminal 之前，网关随即关闭上游，不再读取 terminal。
 	captureConn := &openAIWSCaptureConn{
-		readDelays: []time.Duration{250 * time.Millisecond, 0, 0},
 		events: [][]byte{
 			[]byte(`{"type":"response.created","response":{"id":"resp_ingress_disconnect","model":"gpt-5.1"}}`),
 			[]byte(`{"type":"response.output_item.added","response":{"id":"resp_ingress_disconnect"}}`),
 			[]byte(`{"type":"response.completed","response":{"id":"resp_ingress_disconnect","model":"gpt-5.1","usage":{"input_tokens":2,"output_tokens":1}}}`),
 		},
 	}
-	captureDialer := &openAIWSCaptureDialer{conn: captureConn}
+	captureDialer := &openAIWSSingleConnDialer{conn: &wsSilentAfterCreated{openAIWSCaptureConn: captureConn}}
 	pool := newOpenAIWSConnPool(cfg)
 	pool.setClientDialerForTest(captureDialer)
 
@@ -4577,7 +4588,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ClientDisconnect
 	err = clientConn.Write(writeCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"custom-original-model","stream":false,"service_tier":"flex","input":"Please write a long story about a fox who learns to code."}`))
 	cancelWrite()
 	require.NoError(t, err)
-	// 立即关闭客户端，模拟客户端在 relay 期间断连。
+	// The response ID is now known, but no output or terminal usage has arrived.
+	readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+	_, created, err := clientConn.Read(readCtx)
+	cancelRead()
+	require.NoError(t, err)
+	require.Contains(t, string(created), "response.created")
 	require.NoError(t, clientConn.CloseNow(), "模拟 ingress 客户端提前断连")
 
 	select {

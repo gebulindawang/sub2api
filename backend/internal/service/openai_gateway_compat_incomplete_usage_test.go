@@ -45,25 +45,25 @@ func TestApplyCompatIncompleteUsage(t *testing.T) {
 			name:  "client gone, nothing produced: input only, no invented cache discount",
 			stash: account,
 			in:    compatIncompleteUsage{ClientGone: true},
-			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true},
+			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, estimatedInputTokens: wantSplit.Total, estimatedCacheReadTokens: wantSplit.CacheRead},
 		},
 		{
 			name:  "client gone with output: both sides filled",
 			stash: account,
 			in:    compatIncompleteUsage{ClientGone: true, OutputEstimate: 27},
-			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, OutputTokens: 27},
+			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, estimatedInputTokens: wantSplit.Total, estimatedCacheReadTokens: wantSplit.CacheRead, OutputTokens: 27},
 		},
 		{
 			name:  "client attached and nothing produced bills the accepted input",
 			stash: account,
 			in:    compatIncompleteUsage{OutputEstimate: 0},
-			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true},
+			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, estimatedInputTokens: wantSplit.Total, estimatedCacheReadTokens: wantSplit.CacheRead},
 		},
 		{
 			name:  "client attached but output produced is billed",
 			stash: account,
 			in:    compatIncompleteUsage{OutputEstimate: 9},
-			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, OutputTokens: 9},
+			want:  OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, estimatedInputTokens: wantSplit.Total, estimatedCacheReadTokens: wantSplit.CacheRead, OutputTokens: 9},
 		},
 		{
 			name:  "a replayable failover error is never estimated",
@@ -83,7 +83,7 @@ func TestApplyCompatIncompleteUsage(t *testing.T) {
 			in: compatIncompleteUsage{
 				Cause: &UpstreamFailoverError{StatusCode: http.StatusOK, StreamEndedWithoutTerminal: true},
 			},
-			want: OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true},
+			want: OpenAIUsage{InputTokens: wantSplit.Total, CacheReadInputTokens: wantSplit.CacheRead, CacheReadEstimated: true, estimatedInputTokens: wantSplit.Total, estimatedCacheReadTokens: wantSplit.CacheRead},
 		},
 		{
 			name: "no stashed request body: nothing is invented for the input",

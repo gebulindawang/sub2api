@@ -27,8 +27,7 @@ import (
 
 // A client that leaves while the upstream is still generating ends the upstream
 // request at once. What the upstream had produced so far is billed from an estimate
-// (output from the streamed content, input from the request, 95% of it as cache
-// read), and the account is not blamed for the client leaving. Every test drives the
+// (output from the streamed content, input from the request), and the account is not blamed for the client leaving. Every test drives the
 // real ResponsesWebSocket handler against an upstream the test controls.
 const (
 	wsGoneLongMarker  = "long-turn"
@@ -265,6 +264,27 @@ func TestOpenAIResponsesWebSocket_EmptyDisconnectSkipsBilling(t *testing.T) {
 			require.Equal(t, 1, h.upstream.requestCount())
 			require.Empty(t, h.usage.snapshot())
 			require.Empty(t, h.billing.snapshot())
+		})
+	}
+}
+
+func TestOpenAIResponsesWebSocketQueuedTurnsStayInOrder(t *testing.T) {
+	for _, mode := range []wsGoneMode{wsGoneCtxPool, wsGoneHTTPBridge} {
+		t.Run(string(mode), func(t *testing.T) {
+			h := newWSGoneHarness(t, mode)
+			conn := h.dial(t)
+			markers := []string{"queued-first", "queued-second", "queued-third"}
+			for _, marker := range markers {
+				wsGoneCreate(t, conn, marker)
+			}
+			for i, marker := range markers {
+				wsGoneReadUntilCompleted(t, conn)
+				require.Contains(t, string(h.upstream.request(i)), marker)
+			}
+			closedAt := time.Now()
+			_ = conn.Close(coderws.StatusNormalClosure, "done")
+			h.awaitHandler(t, closedAt)
+			require.Len(t, h.billing.snapshot(), len(markers))
 		})
 	}
 }

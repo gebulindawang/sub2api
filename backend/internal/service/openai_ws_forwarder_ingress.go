@@ -106,6 +106,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if account == nil {
 		return errors.New("account is nil")
 	}
+	// Legacy callers may pass the raw socket again after an account failover.
+	// Reuse the same reader for every attempt on this physical connection.
+	if raw, ok := clientConn.(*coderws.Conn); ok {
+		clientConn = OpenAIWSClientSession(c, raw)
+	}
 	// A handler may reuse the same gin context across account failover attempts.
 	// Never let an OAuth attempt's response aliases leak into the next account.
 	setCodexToolNameReverse(c, nil)
@@ -187,6 +192,23 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 	if !forceHTTPBridge && wsDecision.Transport != OpenAIUpstreamTransportResponsesWebsocketV2 {
 		return fmt.Errorf("websocket ingress requires ws_v2 transport, got=%s", wsDecision.Transport)
+	}
+	// Between turns the normal control reader owns lease and idle close frames.
+	// During an upstream call, downstream EOF must also interrupt a silent stream.
+	upstreamCtx := ctx
+	if session := openAIWSMonitoredSession(clientConn); session != nil {
+		session.monitorDisconnect()
+		var cancel context.CancelCauseFunc
+		upstreamCtx, cancel = context.WithCancelCause(ctx)
+		clientGone := func() { cancel(ErrOpenAIWSClientDisconnected) }
+		stop := context.AfterFunc(session.disconnected, clientGone)
+		if session.disconnected.Err() != nil {
+			clientGone()
+		}
+		defer func() {
+			stop()
+			cancel(nil)
+		}()
 	}
 	dedicatedMode := modeRouterV2Enabled && ingressMode == OpenAIWSIngressModeDedicated
 
@@ -702,7 +724,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				}
 			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
-				ctx,
+				upstreamCtx,
 				c,
 				account,
 				token,
@@ -921,9 +943,12 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文；
 		// 上游读写失败后的重试同样新建，避免再拿到同批陈旧的空闲连接。
 		req.ForceNewConn = dedicatedMode || forceNewConn
-		acquireCtx, acquireCancel := context.WithTimeout(ctx, acquireTimeout)
+		acquireCtx, acquireCancel := context.WithTimeout(upstreamCtx, acquireTimeout)
 		lease, acquireErr := pool.Acquire(acquireCtx, req)
 		acquireCancel()
+		if acquireErr != nil && errors.Is(context.Cause(upstreamCtx), ErrOpenAIWSClientDisconnected) {
+			return nil, ErrOpenAIWSClientDisconnected
+		}
 		var dialErr *openAIWSDialError
 		if acquireErr != nil && s.isAgentIdentityAccount(ctx, account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !agentTaskRecoveryTried {
 			agentTaskRecoveryTried = true
@@ -1033,7 +1058,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				upstreamPayload = listPayload
 			}
 		}
-		if err := lease.WriteJSONWithContextTimeout(ctx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
+		if err := lease.WriteJSONWithContextTimeout(upstreamCtx, json.RawMessage(upstreamPayload), s.openAIWSWriteTimeout()); err != nil {
+			if errors.Is(context.Cause(upstreamCtx), ErrOpenAIWSClientDisconnected) {
+				lease.MarkBroken()
+				return nil, ErrOpenAIWSClientDisconnected
+			}
 			return nil, wrapOpenAIWSIngressTurnError(
 				"write_upstream",
 				fmt.Errorf("write upstream websocket request: %w", err),
@@ -1147,7 +1176,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			return result, nil
 		}
 		for {
-			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
+			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(upstreamCtx, s.openAIWSReadTimeout())
 			if readErr != nil {
 				lease.MarkBroken()
 				if ctx != nil && errors.Is(context.Cause(ctx), ErrOpenAIWSIngressLeaseLost) {
@@ -1164,7 +1193,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					}
 					return abandonedResult, errOpenAIWSSessionPreempted
 				}
-				if (ctx != nil && ctx.Err() != nil) || (c != nil && c.Request != nil && c.Request.Context().Err() != nil) {
+				if (upstreamCtx != nil && upstreamCtx.Err() != nil) || (c != nil && c.Request != nil && c.Request.Context().Err() != nil) {
 					return abandonTurn(lastEventType)
 				}
 				return nil, wrapOpenAIWSIngressTurnError(
