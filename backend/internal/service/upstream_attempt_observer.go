@@ -115,6 +115,11 @@ func refineOKAttempt(platform string, statusCode int, body []byte) attemptOutcom
 
 // isAnthropicOrganizationDisabledBody 零分配检测响应体前缀是否包含 "organization has been disabled"（不区分大小写）。
 func isAnthropicOrganizationDisabledBody(body []byte) bool {
+	// Content-Encoding 未识别或无法解压时，窥视到的仍是原始 gzip 数据。
+	// DEFLATE 可以用未压缩块编码短响应，封禁短语可能原样出现在压缩字节中。
+	if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+		return false
+	}
 	return containsFoldASCII(body, anthropicOrgDisabledMarker)
 }
 
