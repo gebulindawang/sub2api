@@ -2219,9 +2219,8 @@
                   <UInput
                     v-if="ownerQuickSetup.pricingMode === 'percent'"
                     v-model="ownerQuickSetup.percentInput"
-                    type="number"
-                    min="0"
-                    step="any"
+                    type="text"
+                    inputmode="decimal"
                     size="sm"
                     class="w-full sm:w-28"
                     :placeholder="t('subsiteAdmin.pricing.quickSetup.percentPlaceholder')"
@@ -2235,9 +2234,8 @@
                   <UInput
                     v-else-if="ownerQuickSetup.pricingMode === 'fixed_delta'"
                     v-model="ownerQuickSetup.deltaInput"
-                    type="number"
-                    min="0"
-                    step="any"
+                    type="text"
+                    inputmode="decimal"
                     size="sm"
                     class="w-full sm:w-28"
                     :placeholder="t('subsiteAdmin.pricing.quickSetup.deltaPlaceholder')"
@@ -2320,7 +2318,36 @@
                         #{{ row.group_id }}
                       </button>
                     </div>
-                    <PlatformTypeBadge :platform="toGroupPlatform(row.platform)" />
+                    <div class="flex flex-wrap items-center gap-1.5 max-md:justify-end">
+                      <PlatformTypeBadge :platform="toGroupPlatform(row.platform)" />
+                      <UBadge
+                        v-if="row.group_allow_image_generation && (row.effective_allow_image_generation === false || row.allow_image_generation === false)"
+                        color="error"
+                        variant="subtle"
+                        size="xs"
+                        :data-testid="`pricing-group-image-disabled-badge-${row.group_id}`"
+                      >
+                        {{ t('subsiteAdmin.pricing.imageConfig.tableDisabledBadge') }}
+                      </UBadge>
+                      <UBadge
+                        v-else-if="row.group_allow_image_generation && row.image_rate_multiplier != null"
+                        color="primary"
+                        variant="subtle"
+                        size="xs"
+                        :data-testid="`pricing-group-image-rate-badge-${row.group_id}`"
+                      >
+                        {{ t('subsiteAdmin.pricing.imageConfig.tableCustomRateBadge', { rate: row.image_rate_multiplier }) }}
+                      </UBadge>
+                      <UBadge
+                        v-if="(row.disabled_models?.length ?? 0) > 0"
+                        color="warning"
+                        variant="subtle"
+                        size="xs"
+                        :data-testid="`pricing-group-disabled-models-badge-${row.group_id}`"
+                      >
+                        {{ t('subsiteAdmin.pricing.disabledModels.tableBadge', { count: row.disabled_models?.length ?? 0 }) }}
+                      </UBadge>
+                    </div>
                   </div>
                 </template>
 
@@ -2332,9 +2359,9 @@
                       :data-testid="`inline-group-name-editor-${row.group_id}`"
                     >
                       <UInput
-                        v-model.trim="inlineRenameValue"
+                        v-model="inlineRenameValue"
                         size="sm"
-                        maxlength="80"
+                        maxlength="100"
                         class="min-w-0 flex-1"
                         :placeholder="t('subsiteAdmin.pricing.displayNamePlaceholder')"
                         :disabled="savingInlineRename"
@@ -2517,8 +2544,32 @@
                 </template>
 
                 <template #cell-floor_rate="{ row }">
-                  <div class="text-right tabular-nums text-muted">
-                    <div>{{ formatSubsiteRate(row.floor_rate_multiplier) }}</div>
+                  <div class="flex flex-col items-end gap-0.5 text-right tabular-nums">
+                    <div class="flex items-center justify-end gap-1.5">
+                      <span
+                        v-if="hasOwnerWholesaleDiscount(row)"
+                        class="text-xs text-muted line-through"
+                        :data-testid="`group-base-floor-${row.group_id}`"
+                      >
+                        {{ formatSubsiteRate(row.base_floor_rate_multiplier!) }}
+                      </span>
+                      <span
+                        :class="hasOwnerWholesaleDiscount(row) ? 'font-semibold text-success' : 'text-muted'"
+                        :data-testid="`group-effective-floor-${row.group_id}`"
+                      >
+                        {{ formatSubsiteRate(row.floor_rate_multiplier) }}
+                      </span>
+                    </div>
+                    <UBadge
+                      v-if="hasOwnerWholesaleDiscount(row)"
+                      color="success"
+                      variant="subtle"
+                      size="xs"
+                      class="whitespace-nowrap"
+                      :data-testid="`group-owner-discount-badge-${row.group_id}`"
+                    >
+                      {{ t('subsiteAdmin.pricing.ownerDiscountBadge') }}
+                    </UBadge>
                   </div>
                 </template>
 
@@ -3364,7 +3415,7 @@
     >
       <form v-if="editingGroup" id="subsite-group-form" class="space-y-4" @submit.prevent="handleSaveGroup">
         <UAlert
-          v-if="groupForm.enabled && (!isGroupConfigured(editingGroup) || Number(groupForm.rate_multiplier) <= editingGroup.floor_rate_multiplier + 1e-9)"
+          v-if="groupForm.enabled && (!isGroupConfigured(editingGroup) || (parsedGroupRateMultiplier !== null && parsedGroupRateMultiplier <= editingGroup.floor_rate_multiplier + 1e-9))"
           color="warning"
           variant="subtle"
           icon="i-lucide-alert-triangle"
@@ -3384,9 +3435,9 @@
         >
           <div class="flex items-center gap-2">
             <UInput
-              v-model.trim="groupForm.display_name"
+              v-model="groupForm.display_name"
               class="min-w-0 flex-1"
-              maxlength="80"
+              maxlength="100"
               :placeholder="t('subsiteAdmin.pricing.displayNamePlaceholder')"
               required
               data-testid="edit-group-display-name-input"
@@ -3463,31 +3514,327 @@
           })"
           required
         >
+          <div
+            v-if="hasOwnerWholesaleDiscount(editingGroup)"
+            class="mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-success/30 bg-success/10 px-3 py-2 text-xs"
+            data-testid="edit-group-owner-discount-banner"
+          >
+            <UBadge color="success" variant="subtle" size="xs" class="shrink-0">
+              {{ t('subsiteAdmin.pricing.ownerDiscountBadge') }}
+            </UBadge>
+            <span class="tabular-nums text-muted line-through" data-testid="edit-group-base-floor">
+              {{ formatSubsiteRate(editingGroup.base_floor_rate_multiplier!) }}
+            </span>
+            <span class="font-semibold tabular-nums text-success" data-testid="edit-group-discount-floor">
+              {{ formatSubsiteRate(editingGroup.floor_rate_multiplier) }}
+            </span>
+            <p class="w-full text-[11px] text-muted">
+              {{
+                t('subsiteAdmin.pricing.ownerDiscountModalHint', {
+                  discountFloor: editingGroup.floor_rate_multiplier,
+                  baseFloor: editingGroup.base_floor_rate_multiplier,
+                })
+              }}
+            </p>
+          </div>
           <UInput
-            v-model.number="groupForm.rate_multiplier"
-            type="number"
-            :min="editingGroup.floor_rate_multiplier"
-            step="any"
+            v-model="groupForm.rate_multiplier_input"
+            type="text"
+            inputmode="decimal"
             class="w-full"
             data-testid="edit-group-rate-input"
           />
           <p v-if="groupRateError" class="mt-1.5 text-xs text-error" data-testid="edit-group-rate-error">
             {{ groupRateError }}
           </p>
-          <p v-else-if="groupForm.rate_multiplier < editingGroup.floor_rate_multiplier - 1e-9" class="mt-1.5 text-xs text-warning">
-            {{ t('subsiteAdmin.pricing.belowFloorWarning', { delta: (editingGroup.floor_rate_multiplier - groupForm.rate_multiplier).toFixed(4) }) }}
+          <p v-else-if="parsedGroupRateMultiplier !== null && parsedGroupRateMultiplier < editingGroup.floor_rate_multiplier - 1e-9" class="mt-1.5 text-xs text-warning">
+            {{ t('subsiteAdmin.pricing.belowFloorWarning', { delta: (editingGroup.floor_rate_multiplier - parsedGroupRateMultiplier).toFixed(4) }) }}
           </p>
-          <p v-else class="amount amount-positive mt-1.5 text-xs">
+          <p v-else-if="parsedGroupRateMultiplier !== null" class="amount amount-positive mt-1.5 text-xs">
             {{
               t('subsiteAdmin.pricing.spreadPreview', {
-                delta: (groupForm.rate_multiplier - editingGroup.floor_rate_multiplier).toFixed(4),
+                delta: (parsedGroupRateMultiplier - editingGroup.floor_rate_multiplier).toFixed(4),
                 pct: editingGroup.floor_rate_multiplier > 0
-                  ? (((groupForm.rate_multiplier - editingGroup.floor_rate_multiplier) / editingGroup.floor_rate_multiplier) * 100).toFixed(1)
+                  ? (((parsedGroupRateMultiplier - editingGroup.floor_rate_multiplier) / editingGroup.floor_rate_multiplier) * 100).toFixed(1)
                   : '0.0'
               })
             }}
           </p>
         </UFormField>
+
+        <div
+          v-if="showGroupImageConfigSection"
+          class="space-y-3 rounded-xl border border-default bg-elevated/40 p-3.5"
+          data-testid="edit-group-image-config"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="text-xs font-semibold text-highlighted">
+              {{ t('subsiteAdmin.pricing.imageConfig.title') }}
+            </span>
+            <UBadge
+              v-if="!editingGroup.group_allow_image_generation"
+              color="neutral"
+              variant="subtle"
+              size="xs"
+            >
+              {{ t('subsiteAdmin.pricing.imageConfig.mainDisabledBadge') }}
+            </UBadge>
+            <UBadge
+              v-else-if="!groupForm.allow_image_generation"
+              color="error"
+              variant="subtle"
+              size="xs"
+            >
+              {{ t('subsiteAdmin.pricing.imageConfig.subsiteDisabledBadge') }}
+            </UBadge>
+            <UBadge v-else color="success" variant="subtle" size="xs">
+              {{ t('subsiteAdmin.pricing.imageConfig.mainEnabledBadge') }}
+            </UBadge>
+          </div>
+
+          <UAlert
+            v-if="!editingGroup.group_allow_image_generation"
+            color="neutral"
+            variant="subtle"
+            icon="i-lucide-image-off"
+            :description="t('subsiteAdmin.pricing.imageConfig.mainDisabledNotice')"
+            data-testid="edit-group-image-main-disabled-notice"
+          />
+
+          <template v-else>
+            <div class="flex items-center justify-between gap-3 rounded-lg border border-default bg-default/70 px-3 py-2">
+              <div class="min-w-0">
+                <p class="text-xs font-medium text-default">
+                  {{ t('subsiteAdmin.pricing.imageConfig.allowLabel') }}
+                </p>
+                <p class="text-[11px] text-muted">
+                  {{ t('subsiteAdmin.pricing.imageConfig.allowHint') }}
+                </p>
+              </div>
+              <USwitch
+                v-model="groupForm.allow_image_generation"
+                data-testid="edit-group-allow-image-switch"
+              />
+            </div>
+
+            <UFormField
+              :label="t('subsiteAdmin.pricing.imageConfig.rateLabel')"
+              :description="
+                editingGroup.group_image_rate_independent
+                  ? t('subsiteAdmin.pricing.imageConfig.rateHintFollowMainIndependent', {
+                      floor: editingGroupImageFloor,
+                    })
+                  : t('subsiteAdmin.pricing.imageConfig.rateHintFollowGeneral', {
+                      rate: parsedGroupRateMultiplier ?? editingGroup.rate_multiplier,
+                      floor: editingGroupImageFloor,
+                    })
+              "
+            >
+              <div class="flex items-center gap-2">
+                <UInput
+                  v-model="groupForm.image_rate_multiplier_input"
+                  type="text"
+                  inputmode="decimal"
+                  class="min-w-0 flex-1"
+                  :placeholder="t('subsiteAdmin.pricing.imageConfig.ratePlaceholder', { floor: editingGroupImageFloor })"
+                  data-testid="edit-group-image-rate-input"
+                />
+                <UButton
+                  v-if="String(groupForm.image_rate_multiplier_input ?? '').trim() !== ''"
+                  type="button"
+                  size="sm"
+                  color="neutral"
+                  variant="subtle"
+                  :label="t('subsiteAdmin.pricing.imageConfig.resetRate')"
+                  data-testid="reset-group-image-rate-btn"
+                  @click="groupForm.image_rate_multiplier_input = ''"
+                />
+              </div>
+              <p v-if="groupImageRateError" class="mt-1.5 text-xs text-error" data-testid="edit-group-image-rate-error">
+                {{ groupImageRateError }}
+              </p>
+              <p
+                v-else-if="String(groupForm.image_rate_multiplier_input ?? '').trim() !== ''"
+                class="mt-1.5 text-xs"
+                :class="editingGroupImageSpreadDelta > 1e-9 ? 'amount amount-positive' : 'text-muted'"
+              >
+                {{
+                  editingGroupImageSpreadDelta > 1e-9
+                    ? t('subsiteAdmin.pricing.imageConfig.rateSpreadPreview', {
+                        delta: editingGroupImageSpreadDelta.toFixed(4),
+                        pct: editingGroupImageSpreadPct,
+                      })
+                    : t('subsiteAdmin.pricing.imageConfig.rateZeroSpreadPreview')
+                }}
+              </p>
+            </UFormField>
+
+            <div
+              v-if="editingGroupImagePricePreview.length > 0"
+              class="space-y-1.5 rounded-lg border border-default bg-default/70 px-3 py-2.5"
+              data-testid="edit-group-image-price-preview"
+            >
+              <p class="text-[11px] font-medium text-muted">
+                {{ t('subsiteAdmin.pricing.imageConfig.previewTitle') }}
+              </p>
+              <div class="grid grid-cols-3 gap-2">
+                <div
+                  v-for="row in editingGroupImagePricePreview"
+                  :key="row.tier"
+                  class="rounded-md bg-elevated/60 px-2 py-1.5 text-center"
+                >
+                  <p class="text-[11px] font-semibold text-highlighted">{{ row.tier }}</p>
+                  <p class="font-mono text-[11px] tabular-nums text-muted">
+                    {{ t('subsiteAdmin.pricing.imageConfig.previewBase') }} ${{ row.basePrice.toFixed(4) }}
+                  </p>
+                  <p class="font-mono text-xs font-medium tabular-nums text-primary" :data-testid="`edit-group-image-retail-${row.tier.toLowerCase()}`">
+                    ${{ row.retailPrice.toFixed(4) }}
+                  </p>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div
+          class="space-y-3 rounded-xl border border-default bg-elevated/40 p-3.5"
+          data-testid="edit-group-disabled-models"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-semibold text-highlighted">
+                {{ t('subsiteAdmin.pricing.disabledModels.title') }}
+              </span>
+              <UBadge
+                v-if="groupForm.disabled_models.length === 0"
+                color="neutral"
+                variant="subtle"
+                size="xs"
+              >
+                {{ t('subsiteAdmin.pricing.disabledModels.noneBadge') }}
+              </UBadge>
+              <UBadge
+                v-else
+                color="warning"
+                variant="subtle"
+                size="xs"
+                data-testid="edit-group-disabled-models-count-badge"
+              >
+                {{ t('subsiteAdmin.pricing.disabledModels.countBadge', { count: groupForm.disabled_models.length }) }}
+              </UBadge>
+            </div>
+            <UButton
+              v-if="groupForm.disabled_models.length > 0"
+              type="button"
+              size="xs"
+              color="neutral"
+              variant="subtle"
+              :label="t('subsiteAdmin.pricing.disabledModels.clearAll')"
+              data-testid="edit-group-disabled-models-clear-btn"
+              @click="clearGroupDisabledModels"
+            />
+          </div>
+
+          <p class="text-[11px] leading-relaxed text-muted">
+            {{ t('subsiteAdmin.pricing.disabledModels.description') }}
+          </p>
+
+          <div
+            v-if="groupForm.disabled_models.length > 0"
+            class="flex flex-wrap gap-1.5 rounded-lg border border-default bg-default/70 p-2.5"
+            data-testid="edit-group-disabled-models-chips"
+          >
+            <span
+              v-for="modelId in groupForm.disabled_models"
+              :key="modelId"
+              class="inline-flex items-center gap-1 rounded-md border border-warning/30 bg-warning/10 px-2 py-0.5 font-mono text-xs text-warning"
+              :data-testid="`disabled-model-chip-${modelId}`"
+            >
+              <span class="max-w-[220px] truncate">{{ modelId }}</span>
+              <button
+                type="button"
+                class="inline-flex h-4 w-4 items-center justify-center rounded hover:bg-warning/20"
+                :aria-label="t('subsiteAdmin.pricing.disabledModels.removeAria', { model: modelId })"
+                :data-testid="`remove-disabled-model-${modelId}`"
+                @click="removeGroupDisabledModel(modelId)"
+              >
+                ×
+              </button>
+            </span>
+          </div>
+          <p v-else class="text-[11px] text-muted" data-testid="edit-group-disabled-models-empty">
+            {{ t('subsiteAdmin.pricing.disabledModels.emptySelected') }}
+          </p>
+
+          <div class="space-y-2 rounded-lg border border-default bg-default/70 p-2.5" data-testid="edit-group-disabled-models-picker">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-[11px] font-medium text-default">
+                {{ t('subsiteAdmin.pricing.disabledModels.pickerLabel') }}
+              </span>
+              <UInput
+                v-if="groupModelCandidates.length > 6"
+                v-model="groupDisabledModelsSearch"
+                size="xs"
+                class="w-44 max-w-full"
+                :placeholder="t('subsiteAdmin.pricing.disabledModels.pickerSearchPlaceholder')"
+                data-testid="edit-group-disabled-models-search"
+              />
+            </div>
+
+            <p v-if="loadingGroupModelCandidates" class="text-[11px] text-muted" data-testid="edit-group-disabled-models-loading">
+              {{ t('subsiteAdmin.pricing.disabledModels.loadingCandidates') }}
+            </p>
+            <p v-else-if="groupModelCandidates.length === 0" class="text-[11px] text-muted">
+              {{ t('subsiteAdmin.pricing.disabledModels.noCandidates') }}
+            </p>
+            <p v-else-if="filteredGroupModelCandidates.length === 0" class="text-[11px] text-muted">
+              {{ t('subsiteAdmin.pricing.disabledModels.noMatches') }}
+            </p>
+            <div
+              v-else
+              class="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto pr-1"
+            >
+              <button
+                v-for="candidate in filteredGroupModelCandidates"
+                :key="candidate"
+                type="button"
+                class="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-xs transition-colors"
+                :class="
+                  isGroupModelDisabled(candidate)
+                    ? 'border-warning/40 bg-warning/15 text-warning line-through'
+                    : 'border-default bg-elevated/60 text-default hover:border-primary/40 hover:text-highlighted'
+                "
+                :data-testid="`toggle-disabled-model-candidate-${candidate}`"
+                @click="toggleGroupDisabledModel(candidate)"
+              >
+                <span>{{ candidate }}</span>
+              </button>
+            </div>
+          </div>
+
+          <UFormField :label="t('subsiteAdmin.pricing.disabledModels.customInputLabel')">
+            <div class="flex items-center gap-2">
+              <UInput
+                v-model="groupDisabledModelCustomInput"
+                size="sm"
+                class="min-w-0 flex-1 font-mono"
+                :placeholder="t('subsiteAdmin.pricing.disabledModels.customInputPlaceholder')"
+                data-testid="edit-group-disabled-models-custom-input"
+                @keydown.enter.prevent="addCustomGroupDisabledModels"
+              />
+              <UButton
+                type="button"
+                size="sm"
+                color="neutral"
+                variant="subtle"
+                :disabled="!groupDisabledModelCustomInput.trim()"
+                :label="t('subsiteAdmin.pricing.disabledModels.addButton')"
+                data-testid="edit-group-disabled-models-add-btn"
+                @click="addCustomGroupDisabledModels"
+              />
+            </div>
+          </UFormField>
+        </div>
       </form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -3497,7 +3844,7 @@
             form="subsite-group-form"
             color="primary"
             :loading="savingGroup"
-            :disabled="savingGroup || batchSavingGroups || Boolean(groupRateError) || !groupForm.display_name.trim()"
+            :disabled="savingGroup || batchSavingGroups || Boolean(groupRateError) || Boolean(groupImageRateError) || !groupForm.display_name.trim()"
             :label="t('common.save')"
             data-testid="edit-group-save-btn"
           />
@@ -3582,11 +3929,9 @@
               />
             </div>
             <UInput
-              v-model.number="newUserRateValue"
-              type="number"
-              :min="selectedUserRateGroup?.is_self_operated ? 0.0001 : selectedUserRateGroup?.floor_rate_multiplier"
-              :max="selectedUserRateGroup?.is_self_operated ? 999999 : undefined"
-              step="any"
+              v-model="newUserRateValue"
+              type="text"
+              inputmode="decimal"
               class="w-full sm:w-32"
               :placeholder="t('subsiteAdmin.users.exclusiveRatePlaceholder')"
               data-testid="user-exclusive-rate-input"
@@ -3597,19 +3942,27 @@
               color="primary"
               class="shrink-0"
               :loading="savingUserRate"
-              :disabled="!newUserRateGroupId"
+              :disabled="!newUserRateGroupId || Boolean(newUserRateError)"
               :label="t('subsiteAdmin.users.setExclusiveRate')"
               data-testid="user-exclusive-rate-submit"
               @click="handleSetUserGroupRate"
             />
           </div>
+          <p v-if="newUserRateError" class="text-xs text-error" data-testid="user-exclusive-rate-error">
+            {{ newUserRateError }}
+          </p>
           <p v-if="selectedUserRateGroup" class="text-xs tabular-nums text-muted" data-testid="user-exclusive-rate-hint">
             {{
               selectedUserRateGroup.is_self_operated
                 ? t('subsiteAdmin.users.exclusiveRateSelfOperatedHint')
-                : t('subsiteAdmin.users.exclusiveRateRangeHint', {
-                    floor: selectedUserRateGroup.floor_rate_multiplier
-                  })
+                : hasOwnerWholesaleDiscount(selectedUserRateGroup)
+                  ? t('subsiteAdmin.users.exclusiveRateWholesaleRangeHint', {
+                      floor: selectedUserRateGroup.floor_rate_multiplier,
+                      baseFloor: selectedUserRateGroup.base_floor_rate_multiplier,
+                    })
+                  : t('subsiteAdmin.users.exclusiveRateRangeHint', {
+                      floor: selectedUserRateGroup.floor_rate_multiplier
+                    })
             }}
           </p>
 
@@ -3652,10 +4005,8 @@
           <div class="flex flex-wrap items-center gap-2">
             <UInput
               v-model="managingUserAffiliateRateInput"
-              type="number"
-              min="0"
-              max="100"
-              step="0.01"
+              type="text"
+              inputmode="decimal"
               class="min-w-0 flex-1"
               :disabled="isSubsiteReadOnly || savingUserAffiliateRate"
               :placeholder="t('subsiteAdmin.users.inviteRebateRatePlaceholder')"
@@ -4147,6 +4498,7 @@ import {
   type SubsiteOverview,
   type SubsiteRedeemCode,
   type UpdateSubsiteGroupAutoSyncRuleRequest,
+  type UpdateSubsiteGroupRequest,
 } from '@/api/subsiteAdmin'
 import {
   cleanSubsiteDomainCandidate,
@@ -4177,6 +4529,10 @@ import {
   type SubsiteDnsProvider,
   type UiBadgeColor,
 } from '@/utils/subsiteFormat'
+import {
+  getDefaultImagePreviewPrice,
+  supportsImagePricingPlatform,
+} from '@/views/admin/groupsImagePricing'
 
 type MainTab = 'overview' | 'domains' | 'brand' | 'pricing' | 'selfOperated' | 'affiliate' | 'users' | 'usage' | 'tickets' | 'finance' | 'security'
 type FinanceSubtab = 'codesAndTransfer' | 'withdrawals' | 'bonusCodes' | 'ledger' | 'orders' | 'audit'
@@ -5353,9 +5709,131 @@ const groupForm = reactive({
   display_name: '',
   description: '',
   hide_description: false,
-  rate_multiplier: 1,
+  rate_multiplier_input: '1',
+  allow_image_generation: true,
+  image_rate_multiplier_input: '',
+  disabled_models: [] as string[],
   sort_order: 0,
 })
+const initialGroupAllowImageGeneration = ref(true)
+const initialGroupImageRateInput = ref('')
+const initialGroupDisabledModels = ref<string[]>([])
+const groupModelCandidates = ref<string[]>([])
+const loadingGroupModelCandidates = ref(false)
+const groupDisabledModelsSearch = ref('')
+const groupDisabledModelCustomInput = ref('')
+let groupModelCandidatesSeq = 0
+
+function normalizeDisabledModelsClient(list: string[] | undefined | null): string[] {
+  if (!Array.isArray(list) || list.length === 0) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of list) {
+    const trimmed = String(raw ?? '').trim()
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function sameDisabledModelsList(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i].toLowerCase() !== b[i].toLowerCase()) return false
+  }
+  return true
+}
+
+const filteredGroupModelCandidates = computed(() => {
+  const q = groupDisabledModelsSearch.value.trim().toLowerCase()
+  if (!q) return groupModelCandidates.value
+  return groupModelCandidates.value.filter((m) => m.toLowerCase().includes(q))
+})
+
+function isGroupModelDisabled(modelId: string): boolean {
+  const target = modelId.trim().toLowerCase()
+  return groupForm.disabled_models.some((m) => m.toLowerCase() === target)
+}
+
+function toggleGroupDisabledModel(modelId: string) {
+  const trimmed = modelId.trim()
+  if (!trimmed) return
+  const key = trimmed.toLowerCase()
+  const idx = groupForm.disabled_models.findIndex((m) => m.toLowerCase() === key)
+  if (idx >= 0) {
+    groupForm.disabled_models.splice(idx, 1)
+  } else {
+    groupForm.disabled_models.push(trimmed)
+  }
+}
+
+function removeGroupDisabledModel(modelId: string) {
+  const key = modelId.trim().toLowerCase()
+  groupForm.disabled_models = groupForm.disabled_models.filter((m) => m.toLowerCase() !== key)
+}
+
+function clearGroupDisabledModels() {
+  groupForm.disabled_models = []
+}
+
+function addCustomGroupDisabledModels() {
+  const raw = groupDisabledModelCustomInput.value
+  if (!raw.trim()) return
+  const parts = raw
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  for (const part of parts) {
+    if (!isGroupModelDisabled(part)) {
+      groupForm.disabled_models.push(part)
+    }
+  }
+  groupDisabledModelCustomInput.value = ''
+}
+
+async function loadGroupModelCandidates(groupId: number) {
+  const reqSeq = ++groupModelCandidatesSeq
+  groupModelCandidates.value = []
+  if (typeof subsiteAdminAPI.listGroupModels !== 'function') {
+    loadingGroupModelCandidates.value = false
+    return
+  }
+  loadingGroupModelCandidates.value = true
+  try {
+    const res = await subsiteAdminAPI.listGroupModels(groupId)
+    if (reqSeq !== groupModelCandidatesSeq) return
+    groupModelCandidates.value = normalizeDisabledModelsClient(res?.models)
+  } catch {
+    if (reqSeq !== groupModelCandidatesSeq) return
+    groupModelCandidates.value = []
+  } finally {
+    if (reqSeq === groupModelCandidatesSeq) {
+      loadingGroupModelCandidates.value = false
+    }
+  }
+}
+
+function hasOwnerWholesaleDiscount(
+  group:
+    | Pick<SubsiteGroupConfig, 'floor_rate_multiplier' | 'base_floor_rate_multiplier' | 'owner_discount_rate_multiplier'>
+    | null
+    | undefined,
+): boolean {
+  if (!group) return false
+  const discount = group.owner_discount_rate_multiplier
+  const baseFloor = group.base_floor_rate_multiplier
+  return (
+    typeof discount === 'number' &&
+    Number.isFinite(discount) &&
+    discount > 0 &&
+    typeof baseFloor === 'number' &&
+    Number.isFinite(baseFloor) &&
+    discount < baseFloor - 1e-9
+  )
+}
 
 function isGroupConfigured(group: SubsiteGroupConfig): boolean {
   if (typeof group.configured === 'boolean') return group.configured
@@ -5614,16 +6092,117 @@ async function handleSaveInlineGroupName(group: SubsiteGroupConfig) {
   }
 }
 
+const parsedGroupRateMultiplier = computed<number | null>(() => {
+  const raw = String(groupForm.rate_multiplier_input ?? '').trim()
+  if (raw === '') return null
+  const val = Number(raw)
+  return Number.isFinite(val) ? val : null
+})
+
 const groupRateError = computed(() => {
   const g = editingGroup.value
   if (!g) return ''
-  const val = Number(groupForm.rate_multiplier)
-  if (!Number.isFinite(val) || val <= 0 || val < g.floor_rate_multiplier) {
+  const val = parsedGroupRateMultiplier.value
+  if (val === null || val <= 0 || val < g.floor_rate_multiplier || val > 999999) {
     return t('subsiteAdmin.pricing.rateOutOfBounds', {
       floor: g.floor_rate_multiplier,
     })
   }
   return ''
+})
+
+const showGroupImageConfigSection = computed(() => {
+  const g = editingGroup.value
+  if (!g) return false
+  return Boolean(g.group_allow_image_generation) || supportsImagePricingPlatform(g.platform)
+})
+
+const editingGroupImageFloor = computed(() => {
+  const g = editingGroup.value
+  if (!g) return 0
+  if (typeof g.image_floor_rate_multiplier === 'number' && Number.isFinite(g.image_floor_rate_multiplier)) {
+    return g.image_floor_rate_multiplier
+  }
+  if (g.group_image_rate_independent) {
+    return typeof g.group_image_rate_multiplier === 'number' && Number.isFinite(g.group_image_rate_multiplier)
+      ? g.group_image_rate_multiplier
+      : 1
+  }
+  return g.floor_rate_multiplier
+})
+
+const groupImageRateError = computed(() => {
+  const g = editingGroup.value
+  if (!g || !g.group_allow_image_generation) return ''
+  const raw = String(groupForm.image_rate_multiplier_input ?? '').trim()
+  if (raw === '' || raw === initialGroupImageRateInput.value) return ''
+  const val = Number(raw)
+  const floor = editingGroupImageFloor.value
+  if (!Number.isFinite(val) || val <= 0 || val < floor - 1e-9 || val > 999999) {
+    return t('subsiteAdmin.pricing.imageConfig.rateOutOfBounds', {
+      floor,
+    })
+  }
+  return ''
+})
+
+const effectivePreviewImageMultiplier = computed(() => {
+  const g = editingGroup.value
+  if (!g) return 1
+  const raw = String(groupForm.image_rate_multiplier_input ?? '').trim()
+  if (raw !== '') {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.max(parsed, editingGroupImageFloor.value)
+    }
+  }
+  if (g.group_image_rate_independent) {
+    return typeof g.group_image_rate_multiplier === 'number' && Number.isFinite(g.group_image_rate_multiplier)
+      ? g.group_image_rate_multiplier
+      : 1
+  }
+  const formRate = parsedGroupRateMultiplier.value
+  return formRate !== null && formRate > 0 ? formRate : g.rate_multiplier
+})
+
+const editingGroupImageSpreadDelta = computed(() => {
+  if (editingGroupImageFloor.value <= 0) return 0
+  const raw = String(groupForm.image_rate_multiplier_input ?? '').trim()
+  if (raw === '') return 0
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0
+  return Math.max(0, parsed - editingGroupImageFloor.value)
+})
+
+const editingGroupImageSpreadPct = computed(() => {
+  const floor = editingGroupImageFloor.value
+  if (floor <= 0) return '0.0'
+  return ((editingGroupImageSpreadDelta.value / floor) * 100).toFixed(1)
+})
+
+const editingGroupImagePricePreview = computed(() => {
+  const g = editingGroup.value
+  if (!g || !g.group_allow_image_generation) return []
+  const mult = effectivePreviewImageMultiplier.value
+  const tiers: Array<{ tier: string; key: 'image_price_1k' | 'image_price_2k' | 'image_price_4k'; raw?: number | null }> = [
+    { tier: '1K', key: 'image_price_1k', raw: g.group_image_price_1k },
+    { tier: '2K', key: 'image_price_2k', raw: g.group_image_price_2k },
+    { tier: '4K', key: 'image_price_4k', raw: g.group_image_price_4k },
+  ]
+  const out: Array<{ tier: string; basePrice: number; retailPrice: number }> = []
+  for (const item of tiers) {
+    const base =
+      typeof item.raw === 'number' && Number.isFinite(item.raw) && item.raw >= 0
+        ? item.raw
+        : getDefaultImagePreviewPrice(g.platform, item.key)
+    if (base == null || !Number.isFinite(base)) continue
+    out.push({
+      tier: item.tier,
+      basePrice: base,
+      retailPrice: base * mult,
+    })
+  }
+  return out
 })
 
 const assignableGroups = ref<SubsiteAssignableGroup[]>([])
@@ -5640,6 +6219,8 @@ const effectiveAssignableGroups = computed<SubsiteAssignableGroup[]>(() => {
     display_name: g.display_name,
     platform: g.platform,
     floor_rate_multiplier: g.floor_rate_multiplier,
+    base_floor_rate_multiplier: g.base_floor_rate_multiplier,
+    owner_discount_rate_multiplier: g.owner_discount_rate_multiplier,
     rate_multiplier: g.rate_multiplier,
     enabled: g.enabled,
     is_self_operated: false,
@@ -5836,7 +6417,25 @@ function openGroupEditModal(group: SubsiteGroupConfig, options?: { presetEnabled
   groupForm.display_name = group.display_name || group.group_name
   groupForm.description = group.description || ''
   groupForm.hide_description = Boolean(group.hide_description)
-  groupForm.rate_multiplier = group.rate_multiplier
+  groupForm.rate_multiplier_input = String(group.rate_multiplier)
+  const initAllowImage =
+    Boolean(group.group_allow_image_generation) &&
+    group.allow_image_generation !== false &&
+    group.effective_allow_image_generation !== false
+  const initImageRateInput =
+    group.image_rate_multiplier != null && Number.isFinite(group.image_rate_multiplier)
+      ? String(group.image_rate_multiplier)
+      : ''
+  groupForm.allow_image_generation = initAllowImage
+  groupForm.image_rate_multiplier_input = initImageRateInput
+  initialGroupAllowImageGeneration.value = initAllowImage
+  initialGroupImageRateInput.value = initImageRateInput
+  const initDisabledModels = normalizeDisabledModelsClient(group.disabled_models)
+  groupForm.disabled_models = [...initDisabledModels]
+  initialGroupDisabledModels.value = [...initDisabledModels]
+  groupDisabledModelsSearch.value = ''
+  groupDisabledModelCustomInput.value = ''
+  void loadGroupModelCandidates(group.group_id)
   groupForm.sort_order = group.sort_order ?? 0
 }
 
@@ -6048,22 +6647,38 @@ async function confirmQuickApplyGroups() {
 
 async function handleSaveGroup() {
   const g = editingGroup.value
-  if (!g || groupRateError.value || batchSavingGroups.value) return
+  if (!g || groupRateError.value || groupImageRateError.value || batchSavingGroups.value) return
   const displayName = groupForm.display_name.trim()
   if (!displayName) {
     appStore.showError(t('subsiteAdmin.pricing.displayNameRequired'))
     return
   }
+  const parsedRate = parsedGroupRateMultiplier.value
+  if (parsedRate === null) return
+  const payload: UpdateSubsiteGroupRequest = {
+    enabled: groupForm.enabled,
+    display_name: displayName,
+    description: groupForm.description.trim(),
+    hide_description: groupForm.hide_description,
+    rate_multiplier: parsedRate,
+    sort_order: groupForm.sort_order,
+  }
+  if (g.group_allow_image_generation) {
+    if (groupForm.allow_image_generation !== initialGroupAllowImageGeneration.value) {
+      payload.allow_image_generation = groupForm.allow_image_generation
+    }
+    const rawImageRate = String(groupForm.image_rate_multiplier_input ?? '').trim()
+    if (rawImageRate !== initialGroupImageRateInput.value) {
+      payload.image_rate_multiplier = rawImageRate === '' ? null : Number(rawImageRate)
+    }
+  }
+  const normalizedDisabledModels = normalizeDisabledModelsClient(groupForm.disabled_models)
+  if (!sameDisabledModelsList(normalizedDisabledModels, initialGroupDisabledModels.value)) {
+    payload.disabled_models = normalizedDisabledModels
+  }
   savingGroup.value = true
   try {
-    await subsiteAdminAPI.updateGroup(g.group_id, {
-      enabled: groupForm.enabled,
-      display_name: displayName,
-      description: groupForm.description.trim(),
-      hide_description: groupForm.hide_description,
-      rate_multiplier: Number(groupForm.rate_multiplier),
-      sort_order: groupForm.sort_order,
-    })
+    await subsiteAdminAPI.updateGroup(g.group_id, payload)
     editingGroup.value = null
     appStore.showSuccess(t('subsiteAdmin.pricing.saveSuccess'))
     await loadGroups()
@@ -6106,7 +6721,7 @@ const updatingUserStatus = ref(false)
 const confirmDisableUserOpen = ref(false)
 const savingAllowedGroups = ref(false)
 const newUserRateGroupId = ref<number | null>(null)
-const newUserRateValue = ref<number>(1)
+const newUserRateValue = ref<string>('1')
 let newUserRateManuallyEdited = false
 let newUserRateGroupSwitched = false
 const savingUserRate = ref(false)
@@ -6143,6 +6758,31 @@ const selectedUserRateGroup = computed(() =>
     : null,
 )
 
+const parsedNewUserRate = computed<number | null>(() => {
+  const raw = String(newUserRateValue.value ?? '').trim()
+  if (raw === '') return null
+  const val = Number(raw)
+  return Number.isFinite(val) ? val : null
+})
+
+const newUserRateError = computed<string>(() => {
+  const group = selectedUserRateGroup.value
+  if (!group) return ''
+  const val = parsedNewUserRate.value
+  if (group.is_self_operated) {
+    if (val === null || val <= 0 || val > 999999) {
+      return t('subsiteAdmin.users.exclusiveRateSelfOperatedInvalid')
+    }
+    return ''
+  }
+  if (val === null || val <= 0 || val < group.floor_rate_multiplier || val > 999999) {
+    return t('subsiteAdmin.pricing.rateOutOfBounds', {
+      floor: group.floor_rate_multiplier,
+    })
+  }
+  return ''
+})
+
 function defaultUserRateForGroup(
   groupId: number,
   userRates?: Record<number, number> | null,
@@ -6157,7 +6797,7 @@ function defaultUserRateForGroup(
 
 watch(newUserRateGroupId, (gid) => {
   if (gid == null) return
-  newUserRateValue.value = defaultUserRateForGroup(gid, managingUser.value?.group_rates)
+  newUserRateValue.value = String(defaultUserRateForGroup(gid, managingUser.value?.group_rates))
 })
 
 async function loadUsers() {
@@ -6257,8 +6897,8 @@ async function openManageUserModal(user: SubsiteDownstreamUser) {
   newUserRateGroupId.value = initialRateGroupId
   newUserRateValue.value =
     initialRateGroupId != null
-      ? defaultUserRateForGroup(initialRateGroupId, user.group_rates)
-      : 1
+      ? String(defaultUserRateForGroup(initialRateGroupId, user.group_rates))
+      : '1'
 
   try {
     const [detail, keys, affiliateRatesResult] = await Promise.all([
@@ -6292,21 +6932,21 @@ async function openManageUserModal(user: SubsiteDownstreamUser) {
         if (effectiveAssignableGroups.value.length > 0) {
           const firstGroup = effectiveAssignableGroups.value[0]
           newUserRateGroupId.value = firstGroup.group_id
-          newUserRateValue.value = defaultUserRateForGroup(firstGroup.group_id, detail.group_rates)
+          newUserRateValue.value = String(defaultUserRateForGroup(firstGroup.group_id, detail.group_rates))
         }
       } else {
         const refreshedGroup = effectiveAssignableGroups.value.find(
           (g) => g.group_id === newUserRateGroupId.value,
         )
         if (refreshedGroup) {
-          newUserRateValue.value = defaultUserRateForGroup(refreshedGroup.group_id, detail.group_rates)
+          newUserRateValue.value = String(defaultUserRateForGroup(refreshedGroup.group_id, detail.group_rates))
         } else if (effectiveAssignableGroups.value.length > 0) {
           const firstGroup = effectiveAssignableGroups.value[0]
           newUserRateGroupId.value = firstGroup.group_id
-          newUserRateValue.value = defaultUserRateForGroup(firstGroup.group_id, detail.group_rates)
+          newUserRateValue.value = String(defaultUserRateForGroup(firstGroup.group_id, detail.group_rates))
         } else {
           newUserRateGroupId.value = null
-          newUserRateValue.value = 1
+          newUserRateValue.value = '1'
         }
       }
     }
@@ -6572,18 +7212,19 @@ async function handleSetUserGroupRate() {
   if (!managingUser.value || !newUserRateGroupId.value) return
   const targetUserId = managingUser.value.id
   const targetGroupId = newUserRateGroupId.value
-  const targetRateValue = Number(newUserRateValue.value)
+  const parsedRate = parsedNewUserRate.value
   const group = effectiveAssignableGroups.value.find((g) => g.group_id === targetGroupId)
   if (group) {
     if (group.is_self_operated) {
-      if (!Number.isFinite(targetRateValue) || targetRateValue <= 0 || targetRateValue > 999999) {
+      if (parsedRate === null || parsedRate <= 0 || parsedRate > 999999) {
         appStore.showError(t('subsiteAdmin.users.exclusiveRateSelfOperatedInvalid'))
         return
       }
     } else if (
-      !Number.isFinite(targetRateValue) ||
-      targetRateValue <= 0 ||
-      targetRateValue < group.floor_rate_multiplier
+      parsedRate === null ||
+      parsedRate <= 0 ||
+      parsedRate < group.floor_rate_multiplier ||
+      parsedRate > 999999
     ) {
       appStore.showError(
         t('subsiteAdmin.pricing.rateOutOfBounds', {
@@ -6592,7 +7233,10 @@ async function handleSetUserGroupRate() {
       )
       return
     }
+  } else if (parsedRate === null || parsedRate <= 0 || parsedRate > 999999) {
+    return
   }
+  const targetRateValue = parsedRate
   savingUserRate.value = true
   try {
     await subsiteAdminAPI.setUserGroupRate(

@@ -483,17 +483,38 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
   const subsiteGroups: SubsiteGroupConfig[] = distributableGroups
     .filter((g) => g.subsite_distributable)
     .map((g, idx) => {
+      const isImagePlatform = ['openai', 'gemini', 'antigravity', 'grok', 'composite'].includes(g.platform)
+      const baseFloor = g.effective_floor_rate
+      const ownerDiscount = idx === 0 ? Number((baseFloor * 0.9).toFixed(4)) : null
+      const effectiveFloor = ownerDiscount ?? baseFloor
+      const baseImageFields = {
+        group_allow_image_generation: isImagePlatform,
+        group_allow_batch_image_generation: g.platform === 'gemini',
+        group_image_rate_independent: false,
+        group_image_rate_multiplier: 1,
+        image_floor_rate_multiplier: effectiveFloor,
+        group_image_price_1k: isImagePlatform ? 0.134 : null,
+        group_image_price_2k: isImagePlatform ? 0.201 : null,
+        group_image_price_4k: isImagePlatform ? 0.268 : null,
+        allow_image_generation: null as boolean | null,
+        effective_allow_image_generation: isImagePlatform,
+        image_rate_multiplier: null as number | null,
+      }
       const platformDesc = `平台默认 ${g.group_name} 通道说明`
       if (idx === 3) {
         // Newly opened platform distributable group: unconfigured and hidden by default.
         return {
+          ...baseImageFields,
           group_id: g.group_id,
           group_name: g.group_name,
           group_description: platformDesc,
           platform: g.platform,
-          floor_rate_multiplier: g.effective_floor_rate,
+          floor_rate_multiplier: effectiveFloor,
+          base_floor_rate_multiplier: baseFloor,
+          owner_discount_rate_multiplier: ownerDiscount,
           max_rate_multiplier: 0,
-          rate_multiplier: g.effective_floor_rate,
+          rate_multiplier: effectiveFloor,
+          effective_image_rate_multiplier: effectiveFloor,
           enabled: false,
           configured: false,
           display_name: g.group_name,
@@ -504,14 +525,19 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
       }
       if (idx === 2) {
         // Configured earlier with markup, manually hidden by owner.
+        const rate = Number((effectiveFloor * 1.2).toFixed(4))
         return {
+          ...baseImageFields,
           group_id: g.group_id,
           group_name: g.group_name,
           group_description: platformDesc,
           platform: g.platform,
-          floor_rate_multiplier: g.effective_floor_rate,
+          floor_rate_multiplier: effectiveFloor,
+          base_floor_rate_multiplier: baseFloor,
+          owner_discount_rate_multiplier: ownerDiscount,
           max_rate_multiplier: 0,
-          rate_multiplier: Number((g.effective_floor_rate * 1.2).toFixed(4)),
+          rate_multiplier: rate,
+          effective_image_rate_multiplier: rate,
           enabled: false,
           configured: true,
           display_name: g.group_name.replace('演示', '分站通道'),
@@ -521,18 +547,23 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           updated_at: at(-2 * DAY),
         }
       }
+      const rate = idx === 0 ? baseFloor : Number((effectiveFloor * 1.25).toFixed(4))
       return {
+        ...baseImageFields,
         group_id: g.group_id,
         group_name: g.group_name,
         group_description: platformDesc,
         platform: g.platform,
-        floor_rate_multiplier: g.effective_floor_rate,
+        floor_rate_multiplier: effectiveFloor,
+        base_floor_rate_multiplier: baseFloor,
+        owner_discount_rate_multiplier: ownerDiscount,
         max_rate_multiplier: 0,
-        rate_multiplier: Number((g.effective_floor_rate * 1.25).toFixed(4)),
+        rate_multiplier: rate,
+        effective_image_rate_multiplier: rate,
         enabled: true,
         configured: true,
         display_name: g.group_name.replace('演示', '分站通道'),
-        description: idx === 0 ? '本地演示分站分组定价' : '',
+        description: idx === 0 ? '本地演示分站分组定价（站长专属进货价）' : '',
         hide_description: false,
         sort_order: idx + 1,
         updated_at: at(-DAY),
@@ -1287,15 +1318,40 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
     },
   ]
 
-  const redeemCodes: SubsiteRedeemCode[] = [
+  const redeemCodes: Array<SubsiteRedeemCode & { full_code?: string; used_by_username?: string | null }> = [
     {
       id: 901,
-      code: 'SUB-DEMO-CODE-901',
+      code: 'SUB-DEMO****',
+      full_code: 'SUB-DEMO-CODE-901',
       value: 10,
       status: 'unused',
       notes: '演示活动码',
       expires_at: at(20 * DAY),
       created_at: at(-2 * DAY),
+    },
+    {
+      id: 902,
+      code: 'SUB-USED****',
+      full_code: 'SUB-USED-CODE-902',
+      value: 25,
+      status: 'used',
+      used_by_user_id: 910001,
+      used_by_username: '分站下级一',
+      used_by_email: 'sub-user-1@example.test',
+      used_at: at(-6 * 3600_000),
+      notes: '老客户专属充值码',
+      expires_at: at(15 * DAY),
+      created_at: at(-4 * DAY),
+    },
+    {
+      id: 903,
+      code: 'SUB-EXP9****',
+      full_code: 'SUB-EXP9-CODE-903',
+      value: 5,
+      status: 'expired',
+      notes: '过期测试码',
+      expires_at: at(-DAY),
+      created_at: at(-31 * DAY),
     },
   ]
 
@@ -3105,6 +3161,17 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             target.hide_description = false
           }
           target.rate_multiplier = rate
+          if (row.disabled_models !== undefined) {
+            target.disabled_models = Array.isArray(row.disabled_models)
+              ? Array.from(
+                  new Set(
+                    row.disabled_models
+                      .map((m) => String(m || '').trim())
+                      .filter(Boolean),
+                  ),
+                )
+              : []
+          }
           if (row.sort_order !== undefined && Number.isFinite(Number(row.sort_order))) {
             target.sort_order = Number(row.sort_order)
           }
@@ -3112,6 +3179,20 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
         }
         recordAudit(s.id, 'subsite.group.batch_update', 'group', 'batch', { updated_count: validated.length })
         return { items: clone(subsiteGroups), updated_count: validated.length, max_markup_ratio: s.max_markup_ratio }
+      }
+      const getGroupModels = path.match(/^\/api\/v1\/subsite-admin\/groups\/(\d+)\/models$/)
+      if (method === 'GET' && getGroupModels) {
+        const target = subsiteGroups.find((g) => g.group_id === Number(getGroupModels[1]))
+        if (!target) throw new PreviewError(404, '分组不存在')
+        const byPlatform: Record<string, string[]> = {
+          anthropic: ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-haiku-4-5'],
+          openai: ['gpt-5.4', 'gpt-5.4-mini', 'gpt-4o', 'gpt-4o-mini'],
+          gemini: ['gemini-2.5-pro', 'gemini-2.5-flash', 'gemini-2.5-flash-image'],
+          antigravity: ['claude-sonnet-4-6', 'gemini-2.5-pro', 'gemini-2.5-flash'],
+          grok: ['grok-4', 'grok-4-fast', 'grok-imagine-image'],
+          deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+        }
+        return { models: clone(byPlatform[target.platform] ?? ['gpt-4o', 'claude-sonnet-4-6']) }
       }
       const putGroup = path.match(/^\/api\/v1\/subsite-admin\/groups\/(\d+)$/)
       if (method === 'PUT' && putGroup) {
@@ -3121,7 +3202,10 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           (body.display_name !== undefined || body.description !== undefined || body.hide_description !== undefined) &&
           body.rate_multiplier === undefined &&
           body.enabled === undefined &&
-          body.sort_order === undefined
+          body.sort_order === undefined &&
+          body.allow_image_generation === undefined &&
+          body.image_rate_multiplier === undefined &&
+          body.disabled_models === undefined
         if (isDisplayOnly) {
           if (body.display_name !== undefined) {
             target.display_name = String(body.display_name || target.group_name).trim() || target.group_name
@@ -3160,6 +3244,43 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           target.hide_description = false
         }
         target.rate_multiplier = rate
+        if (body.allow_image_generation !== undefined) {
+          if (body.allow_image_generation === true && !target.group_allow_image_generation) {
+            throw new PreviewError(400, '主站分组未开启图片生成')
+          }
+          target.allow_image_generation = body.allow_image_generation as boolean | null
+        }
+        if (body.image_rate_multiplier !== undefined) {
+          if (body.image_rate_multiplier === null) {
+            target.image_rate_multiplier = null
+          } else {
+            const imgRate = Number(body.image_rate_multiplier)
+            const imgFloor = target.image_floor_rate_multiplier ?? target.floor_rate_multiplier
+            if (!Number.isFinite(imgRate) || imgRate <= 0 || imgRate < imgFloor - 1e-9) {
+              throw new PreviewError(422, '生图倍率不能低于生图底价')
+            }
+            target.image_rate_multiplier = imgRate
+          }
+        }
+        target.effective_allow_image_generation =
+          Boolean(target.group_allow_image_generation) && target.allow_image_generation !== false
+        target.effective_image_rate_multiplier =
+          target.image_rate_multiplier != null
+            ? target.image_rate_multiplier
+            : target.group_image_rate_independent
+              ? (target.group_image_rate_multiplier ?? 1)
+              : target.rate_multiplier
+        if (body.disabled_models !== undefined) {
+          target.disabled_models = Array.isArray(body.disabled_models)
+            ? Array.from(
+                new Set(
+                  body.disabled_models
+                    .map((m) => String(m || '').trim())
+                    .filter(Boolean),
+                ),
+              )
+            : []
+        }
         target.updated_at = new Date().toISOString()
         recordAudit(s.id, 'subsite.group.update', 'group', String(target.group_id), { rate_multiplier: rate })
         return clone(target)
@@ -3721,8 +3842,92 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           owner_balance: ownerUser.balance,
         }
       }
+      if (method === 'POST' && path === '/api/v1/subsite-admin/redeem-codes/lookup') {
+        const rawCode = typeof body.code === 'string' ? body.code.trim() : ''
+        if (!rawCode || rawCode.length > 128) {
+          throw new PreviewError(400, '请输入有效的兑换码', 'INVALID_REDEEM_CODE')
+        }
+        const maskPrefix = (val: string) => {
+          const prefix = val.trim().slice(0, 8)
+          return prefix ? `${prefix}****` : '****'
+        }
+        const matchedBalance = redeemCodes.find((c) => (c.full_code || c.code) === rawCode)
+        if (matchedBalance) {
+          const effectiveStatus =
+            matchedBalance.status === 'unused' &&
+            matchedBalance.expires_at &&
+            new Date(matchedBalance.expires_at).getTime() <= Date.now()
+              ? 'expired'
+              : matchedBalance.status
+          const userMatch = matchedBalance.used_by_user_id
+            ? downstreamUsers.find((u) => u.id === matchedBalance.used_by_user_id)
+            : undefined
+          return {
+            found: true,
+            redeem_code: {
+              id: matchedBalance.id,
+              code: matchedBalance.code.includes('*')
+                ? matchedBalance.code
+                : maskPrefix(matchedBalance.full_code || matchedBalance.code),
+              type: 'balance',
+              value: matchedBalance.value,
+              status: effectiveStatus,
+              ...(matchedBalance.used_by_user_id
+                ? {
+                    used_by: matchedBalance.used_by_user_id,
+                    used_by_username: matchedBalance.used_by_username ?? userMatch?.username ?? undefined,
+                    used_by_email: matchedBalance.used_by_email ?? userMatch?.email ?? undefined,
+                    used_at: matchedBalance.used_at ?? undefined,
+                  }
+                : {}),
+              ...(matchedBalance.expires_at ? { expires_at: matchedBalance.expires_at } : {}),
+              ...(matchedBalance.notes ? { notes: matchedBalance.notes } : {}),
+              created_at: matchedBalance.created_at,
+            },
+          }
+        }
+        const matchedBonus = bonusRedeemCodes.find((c) => c.full_code === rawCode)
+        if (matchedBonus) {
+          const effectiveStatus =
+            matchedBonus.status === 'unused' &&
+            matchedBonus.expires_at &&
+            new Date(matchedBonus.expires_at).getTime() <= Date.now()
+              ? 'expired'
+              : matchedBonus.status
+          const userMatch = matchedBonus.used_by
+            ? downstreamUsers.find((u) => u.id === matchedBonus.used_by)
+            : undefined
+          return {
+            found: true,
+            redeem_code: {
+              id: matchedBonus.id,
+              code: maskPrefix(matchedBonus.code_prefix || matchedBonus.full_code),
+              type: 'subsite_bonus',
+              value: matchedBonus.value,
+              status: effectiveStatus,
+              ...(matchedBonus.used_by
+                ? {
+                    used_by: matchedBonus.used_by,
+                    used_by_username: userMatch?.username ?? undefined,
+                    used_by_email: matchedBonus.used_by_email ?? userMatch?.email ?? undefined,
+                    used_at: matchedBonus.used_at ?? undefined,
+                  }
+                : {}),
+              ...(matchedBonus.expires_at ? { expires_at: matchedBonus.expires_at } : {}),
+              ...(matchedBonus.notes ? { notes: matchedBonus.notes } : {}),
+              created_at: matchedBonus.created_at,
+            },
+          }
+        }
+        return { found: false, redeem_code: null }
+      }
       if (path === '/api/v1/subsite-admin/redeem-codes') {
-        if (method === 'GET') return paginate(clone(redeemCodes), query)
+        if (method === 'GET') {
+          return paginate(
+            redeemCodes.map(({ full_code: _hidden, used_by_username: _u, ...pub }) => clone(pub)),
+            query,
+          )
+        }
         if (method === 'POST') {
           const value = Number(body.value)
           const count = Number(body.count)
@@ -3746,7 +3951,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
               created_at: new Date().toISOString(),
             }
           })
-          redeemCodes.unshift(...created)
+          redeemCodes.unshift(
+            ...created.map((c) => ({
+              ...c,
+              full_code: c.code,
+              code: `${c.code.slice(0, 8)}****`,
+            })),
+          )
           recordAudit(s.id, 'subsite.redeem.create', 'redeem_batch', String(created[0]?.id ?? 0), { count, totalCost })
           return {
             codes: clone(created),
@@ -5606,6 +5817,13 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
             daily_limit_usd: typeof body.daily_limit_usd === 'number' ? body.daily_limit_usd : null,
             weekly_limit_usd: typeof body.weekly_limit_usd === 'number' ? body.weekly_limit_usd : null,
             monthly_limit_usd: typeof body.monthly_limit_usd === 'number' ? body.monthly_limit_usd : null,
+            allow_image_generation: typeof body.allow_image_generation === 'boolean' ? body.allow_image_generation : platform === 'grok',
+            allow_batch_image_generation:
+              platform === 'gemini' &&
+              Boolean(body.allow_image_generation) &&
+              Boolean(body.allow_batch_image_generation),
+            image_rate_independent: Boolean(body.image_rate_independent),
+            image_rate_multiplier: typeof body.image_rate_multiplier === 'number' ? body.image_rate_multiplier : 1,
             image_price_1k: typeof body.image_price_1k === 'number' ? body.image_price_1k : null,
             image_price_2k: typeof body.image_price_2k === 'number' ? body.image_price_2k : null,
             image_price_4k: typeof body.image_price_4k === 'number' ? body.image_price_4k : null,
@@ -5786,6 +6004,11 @@ export function createSubsiteMock(now: Date, ownerUser: User, groups: Group[]) {
           if (body.daily_limit_usd !== undefined) grp.daily_limit_usd = body.daily_limit_usd as number | null
           if (body.weekly_limit_usd !== undefined) grp.weekly_limit_usd = body.weekly_limit_usd as number | null
           if (body.monthly_limit_usd !== undefined) grp.monthly_limit_usd = body.monthly_limit_usd as number | null
+          if (typeof body.allow_image_generation === 'boolean') grp.allow_image_generation = body.allow_image_generation
+          if (typeof body.allow_batch_image_generation === 'boolean') grp.allow_batch_image_generation = body.allow_batch_image_generation
+          if (!grp.allow_image_generation || grp.platform !== 'gemini') grp.allow_batch_image_generation = false
+          if (typeof body.image_rate_independent === 'boolean') grp.image_rate_independent = body.image_rate_independent
+          if (typeof body.image_rate_multiplier === 'number' && body.image_rate_multiplier >= 0) grp.image_rate_multiplier = body.image_rate_multiplier
           if (body.image_price_1k !== undefined) grp.image_price_1k = body.image_price_1k as number | null
           if (body.image_price_2k !== undefined) grp.image_price_2k = body.image_price_2k as number | null
           if (body.image_price_4k !== undefined) grp.image_price_4k = body.image_price_4k as number | null

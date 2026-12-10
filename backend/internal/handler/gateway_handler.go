@@ -339,6 +339,16 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.anthropicSecurityAuditError(c, decision)
 		return
 	}
+	if service.IsChatCompletionsImageGenerationRequest(reqModel, channelMapping.MappedModel, nil) {
+		if len(apiKey.CandidateGroupIDs()) <= 1 && !service.GroupAllowsImageGeneration(apiKey.Group) {
+			h.errorResponse(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage())
+			return
+		}
+		imgCtx := service.WithOpenAIImageGenerationIntent(c.Request.Context())
+		permissions := service.APIKeyQueueRequestPermissionsFromContext(imgCtx)
+		permissions.Capabilities |= service.APIKeyQueueCapabilityImageGeneration
+		c.Request = c.Request.WithContext(service.WithAPIKeyQueueRequestPermissions(imgCtx, permissions))
+	}
 
 	// Track if we've started streaming (for error handling)
 	streamStarted := false
@@ -537,6 +547,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				apiKey = routedKey
 			}
+			if err == nil && service.IsChatCompletionsImageGenerationRequest(reqModel, channelMapping.MappedModel, nil) &&
+				!service.GroupAllowsImageGeneration(apiKey.Group) {
+				releaseRejectedKeyRouteSelection(selection)
+				h.handleStreamingAwareError(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage(), streamStarted)
+				return
+			}
 			if err == nil && (selection == nil || selection.Account == nil) {
 				err = service.ErrNoAvailableAccounts
 			}
@@ -705,6 +721,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
+			service.ClearOpsUpstreamStatusCode(c)
 			if account.IsGeminiOpenAIProtocol() {
 				if h.openAIGatewayService == nil {
 					h.handleStreamingAwareError(c, http.StatusBadGateway, "upstream_error", "OpenAI gateway is not configured", streamStarted)
@@ -945,6 +962,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					return
 				}
 				currentAPIKey = routedKey
+			}
+			if err == nil && service.IsChatCompletionsImageGenerationRequest(reqModel, channelMapping.MappedModel, nil) &&
+				!service.GroupAllowsImageGeneration(currentAPIKey.Group) {
+				releaseRejectedKeyRouteSelection(selection)
+				h.handleStreamingAwareError(c, http.StatusForbidden, "permission_error", service.ImageGenerationPermissionMessage(), streamStarted)
+				return
 			}
 			if err == nil && (selection == nil || selection.Account == nil) {
 				err = service.ErrNoAvailableAccounts
@@ -1211,6 +1234,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
+			service.ClearOpsUpstreamStatusCode(c)
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
@@ -1547,7 +1571,7 @@ func (h *GatewayHandler) Models(c *gin.Context) {
 		h.pinnedOpenAIModels(c, apiKey.Group)
 		return
 	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+	if apiKey != nil && apiKey.Group != nil && (apiKey.Group.ModelAllowlistEnabled() || apiKey.HasAnySubsiteModelRestrictions()) {
 		h.writeAllowlistedModelsList(c, responsePlatform, availableModels)
 		return
 	}
@@ -1597,7 +1621,8 @@ func (h *GatewayHandler) groupForModelsList(ctx context.Context, apiKey *service
 		return apiKey.Group
 	}
 	if h != nil && h.gatewayService != nil {
-		return h.gatewayService.GroupPolicyForRequest(ctx, groupID)
+		group := h.gatewayService.GroupPolicyForRequest(ctx, groupID)
+		return h.gatewayService.ApplySubsiteRuntimeGroupConstraintsForGroup(ctx, apiKey, group)
 	}
 	return nil
 }
@@ -1644,26 +1669,28 @@ func (h *GatewayHandler) modelsForGroupID(ctx context.Context, groupID *int64, g
 			if len(source) == 0 {
 				source = fallbackModels
 			}
-			return group.ModelAllowlist.FilterForListing(source)
+			return group.FilterModelsForListing(source)
 		}
-		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, models, fallbackModels))
+		return group.FilterModelsForListing(modelListingSource(platform, models, fallbackModels))
 	}
-	if len(models) > 0 {
-		return models
-	}
-	if platform == service.PlatformComposite {
-		return defaultModelIDsForPlatform(platform)
-	}
-	if platform == "" && groupID != nil {
+	var out []string
+	switch {
+	case len(models) > 0:
+		out = models
+	case platform == service.PlatformComposite:
+		out = defaultModelIDsForPlatform(platform)
+	case platform == "" && groupID != nil:
 		// Bound group with no hydrated policy: expose every mapped/default
 		// model the group's accounts can actually serve, without dumping the
 		// Claude catalog for a missing platform.
-		return h.compositeAvailableModels(ctx, groupID, false, true)
+		out = h.compositeAvailableModels(ctx, groupID, false, true)
+	case injectDefaults && platform != "":
+		out = defaultModelIDsForPlatform(platform)
 	}
-	if injectDefaults && platform != "" {
-		return defaultModelIDsForPlatform(platform)
+	if group != nil && group.HasSubsiteModelRestrictions() {
+		return group.FilterSubsiteDisabledModels(out)
 	}
-	return nil
+	return out
 }
 
 // CodexModels returns the effective group model list using the manifest shape
@@ -1728,23 +1755,23 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 			if len(source) == 0 {
 				source = fallbackModels
 			}
-			return group.ModelAllowlist.FilterForListing(source)
+			return group.FilterModelsForListing(source)
 		}
 		if len(availableModels) > 0 {
-			return availableModels
+			return group.FilterSubsiteDisabledModels(availableModels)
 		}
-		return fallbackModels
+		return group.FilterSubsiteDisabledModels(fallbackModels)
 	}
 
 	availableModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
 	if group.ModelAllowlistEnabled() {
-		return group.ModelAllowlist.FilterForListing(modelListingSource(platform, availableModels, fallbackModels))
+		return group.FilterModelsForListing(modelListingSource(platform, availableModels, fallbackModels))
 	}
 	if len(availableModels) > 0 {
-		return availableModels
+		return group.FilterSubsiteDisabledModels(availableModels)
 	}
-	return fallbackModels
+	return group.FilterSubsiteDisabledModels(fallbackModels)
 }
 
 // compositeAvailableModels lists the models the composite group can serve.
@@ -2018,10 +2045,10 @@ func mergeModelIDs(primary, secondary []string) []string {
 // 分组级模型白名单开启时按白名单过滤。
 func (h *GatewayHandler) AntigravityModels(c *gin.Context) {
 	models := antigravity.DefaultModels()
-	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+	if apiKey, ok := middleware2.GetAPIKeyFromContext(c); ok && apiKey != nil && apiKey.Group != nil && apiKey.Group.HasModelRestrictions() {
 		filtered := make([]antigravity.ClaudeModel, 0, len(models))
 		for _, model := range models {
-			if apiKey.Group.ModelAllowlist.Allows(model.ID) {
+			if apiKey.Group.AllowsModel(model.ID) {
 				filtered = append(filtered, model)
 			}
 		}

@@ -188,6 +188,8 @@ export interface SubsiteGroupConfig {
   group_description?: string
   platform: string
   floor_rate_multiplier: number
+  base_floor_rate_multiplier?: number
+  owner_discount_rate_multiplier?: number | null
   max_rate_multiplier: number
   rate_multiplier: number
   enabled: boolean
@@ -196,6 +198,19 @@ export interface SubsiteGroupConfig {
   description: string
   hide_description?: boolean
   sort_order: number
+  group_allow_image_generation?: boolean
+  group_allow_batch_image_generation?: boolean
+  group_image_rate_independent?: boolean
+  group_image_rate_multiplier?: number
+  image_floor_rate_multiplier?: number
+  group_image_price_1k?: number | null
+  group_image_price_2k?: number | null
+  group_image_price_4k?: number | null
+  allow_image_generation?: boolean | null
+  effective_allow_image_generation?: boolean
+  image_rate_multiplier?: number | null
+  effective_image_rate_multiplier?: number
+  disabled_models?: string[]
   updated_at?: string
 }
 
@@ -224,6 +239,8 @@ export interface SubsiteAssignableGroup {
   display_name: string
   platform: string
   floor_rate_multiplier: number
+  base_floor_rate_multiplier?: number
+  owner_discount_rate_multiplier?: number | null
   rate_multiplier: number
   enabled: boolean
   is_self_operated: boolean
@@ -235,6 +252,9 @@ export interface UpdateSubsiteGroupRequest {
   description: string
   hide_description?: boolean
   rate_multiplier: number
+  allow_image_generation?: boolean | null
+  image_rate_multiplier?: number | null
+  disabled_models?: string[]
   sort_order?: number
 }
 
@@ -527,6 +547,26 @@ export interface SubsiteRedeemCode {
   created_at: string
 }
 
+export interface SubsiteRedeemCodeLookupItem {
+  id: number
+  code: string
+  type: 'balance' | 'subsite_bonus' | 'concurrency' | 'subscription' | 'invitation' | string
+  value: number
+  status: 'unused' | 'used' | 'revoked' | 'expired' | string
+  used_by?: number | null
+  used_by_username?: string | null
+  used_by_email?: string | null
+  used_at?: string | null
+  expires_at?: string | null
+  notes?: string
+  created_at: string
+}
+
+export interface SubsiteRedeemCodeLookupResponse {
+  found: boolean
+  redeem_code: SubsiteRedeemCodeLookupItem | null
+}
+
 export interface CreateSubsiteRedeemCodesRequest {
   value: number
   count: number
@@ -715,6 +755,18 @@ export async function listAssignableGroups(): Promise<{ items: SubsiteAssignable
   }
   return {
     items: Array.isArray(data?.items) ? data.items : [],
+  }
+}
+
+export async function listGroupModels(groupId: number): Promise<{ models: string[] }> {
+  const { data } = await apiClient.get<{ models?: string[] } | string[]>(
+    `/subsite-admin/groups/${groupId}/models`,
+  )
+  if (Array.isArray(data)) {
+    return { models: data }
+  }
+  return {
+    models: Array.isArray(data?.models) ? data.models : [],
   }
 }
 
@@ -962,6 +1014,14 @@ export async function listRedeemCodes(
   const { data } = await apiClient.get<PaginatedResponse<SubsiteRedeemCode>>('/subsite-admin/redeem-codes', {
     params,
   })
+  return data
+}
+
+export async function lookupRedeemCode(code: string): Promise<SubsiteRedeemCodeLookupResponse> {
+  const { data } = await apiClient.post<SubsiteRedeemCodeLookupResponse>(
+    '/subsite-admin/redeem-codes/lookup',
+    { code: code.trim() },
+  )
   return data
 }
 
@@ -1469,6 +1529,10 @@ export interface SubsiteSelfOperatedGroup {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -1503,6 +1567,10 @@ export interface CreateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -1525,6 +1593,10 @@ export interface UpdateSubsiteSelfOperatedGroupRequest {
   daily_limit_usd?: number | null
   weekly_limit_usd?: number | null
   monthly_limit_usd?: number | null
+  allow_image_generation?: boolean
+  allow_batch_image_generation?: boolean
+  image_rate_independent?: boolean
+  image_rate_multiplier?: number
   image_price_1k?: number | null
   image_price_2k?: number | null
   image_price_4k?: number | null
@@ -2584,6 +2656,7 @@ export const subsiteAdminAPI = {
   getGroupAutoSyncRule,
   updateGroupAutoSyncRule,
   listAssignableGroups,
+  listGroupModels,
   updateGroup,
   batchUpdateGroups,
   listAnnouncements,
@@ -2612,6 +2685,7 @@ export const subsiteAdminAPI = {
   listCommissionLedger,
   transferCommissionToBalance,
   listRedeemCodes,
+  lookupRedeemCode,
   createRedeemCodes,
   revokeRedeemCode,
   batchRevokeRedeemCodes,

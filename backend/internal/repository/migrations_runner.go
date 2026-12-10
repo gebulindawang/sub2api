@@ -161,10 +161,9 @@ func (r renamedMigration) histories() []migrationHistory {
 }
 
 var renamedMigrations = map[string]renamedMigration{
-	// Upstream v2.4.47 uses 431 for usage_account_hourly_dimensions. Keep existing
-	// observer-role conversions in the journal under a non-colliding number; the
-	// content still adds a transaction lock timeout for databases applying it fresh.
-	"445_explicit_observer_role.sql": {
+	// Upstream uses 445 for subsite image config. Keep the observer-role migration
+	// at the next unique prefix while recognizing all previously shipped names.
+	"448_explicit_observer_role.sql": {
 		previousName: "431_explicit_observer_role.sql",
 		checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
 		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
@@ -176,6 +175,10 @@ var renamedMigrations = map[string]renamedMigration{
 			{
 				previousName: "408_explicit_observer_role.sql",
 				checksum:     "9426e84a96e2477e4932bfc55cf01580c345b62112ac1fd5ac984bf8eb5aeea4",
+			},
+			{
+				previousName: "445_explicit_observer_role.sql",
+				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
 			},
 		},
 	},

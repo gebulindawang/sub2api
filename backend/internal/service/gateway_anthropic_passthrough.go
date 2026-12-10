@@ -335,6 +335,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var usage *ClaudeUsage
 	var firstTokenMs *int
 	var clientDisconnect bool
+	var incompleteStream bool
 	var nonBillableUpstreamError bool
 	if input.RequestStream {
 		// 上游已经确认 200 + SSE，现在才允许向下游写心跳（之前保持静默，
@@ -369,6 +370,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		usage = streamResult.usage
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
+		incompleteStream = streamResult.incompleteStream
 		nonBillableUpstreamError = streamResult.nonBillableUpstreamError
 	} else {
 		nonStreamResult, err := s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.RequestModel)
@@ -403,6 +405,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		Duration:                      time.Since(input.StartTime),
 		FirstTokenMs:                  firstTokenMs,
 		ClientDisconnect:              clientDisconnect,
+		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
 		SearchCount:                   usage.WebSearchRequests,
 	}, nil
@@ -662,6 +665,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 		defer close(scanDone)
 		defer putSSEScannerBuf64K(scanBuf)
 		defer close(events)
+		// Must run before close(events): LIFO; a send on a closed channel would panic.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logSSEReaderPanic("service.gateway", "Anthropic passthrough", recovered)
+				_ = sendEvent(scanEvent{err: errGatewaySSEPanic})
+			}
+		}()
 		var ringWrite uint64
 		for scanner.Scan() {
 			atomic.StoreInt64(&lastReadAt, time.Now().UnixNano())
@@ -792,6 +802,9 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 				}
 				discardOrClosePartialEvent()
 				flushUnflushed()
+				if errors.Is(ev.err, errGatewaySSEPanic) {
+					return &streamingResult{usage: usage, firstTokenMs: firstTokenMs}, errGatewaySSEPanic
+				}
 				// 客户端已走（写失败或请求 context 结束）：上游是被我们自己关掉的，
 				// 读错误只是关闭的结果，不是上游故障。
 				if isClientStreamDisconnect(ctx, c, clientDisconnected, clientWatch.isGone()) {

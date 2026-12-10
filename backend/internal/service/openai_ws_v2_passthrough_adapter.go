@@ -1286,13 +1286,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			// 绕过路径。这里只看 session.update 事件中的 session.model
 			// 字段，response.create 自己的 model 仍然由其本帧字段决定。
 			if updated := openAIWSPassthroughPolicyModelFromSessionFrame(account, payload); updated != "" {
-				if apiKey := getAPIKeyFromContext(c); apiKey != nil && apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(updated) {
+				if apiKey := getAPIKeyFromContext(c); apiKey != nil && apiKey.Group != nil && apiKey.Group.HasModelRestrictions() && !apiKey.Group.AllowsModel(updated) {
 					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", updated), nil)
 				}
 				capturedSessionModelState.Store(updated)
 			}
 			if eventType == "session.update" {
-				if apiKey := getAPIKeyFromContext(c); apiKey != nil && len(apiKey.CandidateGroupIDs()) <= 1 && !GroupAllowsImageGenerationLatest(ctx, apiKey.Group) {
+				if apiKey := getAPIKeyFromContext(c); apiKey != nil && !GroupAllowsImageGenerationLatest(ctx, apiKey.Group) {
 					if sessionObj := gjson.GetBytes(payload, "session"); sessionObj.IsObject() &&
 						IsExplicitImageGenerationIntent(nil, "/v1/responses", strings.TrimSpace(sessionObj.Get("model").String()), []byte(sessionObj.Raw)) {
 						return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ImageGenerationPermissionMessage(), nil)
@@ -1316,6 +1316,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				payload = s.ReplaceModelInBody(payload, model)
 			}
 			if isResponseCreate {
+				if apiKey := getAPIKeyFromContext(c); apiKey != nil && !GroupAllowsImageGenerationLatest(ctx, apiKey.Group) {
+					if IsExplicitImageGenerationIntent(nil, "/v1/responses", model, payload) ||
+						IsExplicitImageGenerationIntent(nil, "/v1/responses", requestModelForThisFrame, payload) {
+						return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ImageGenerationPermissionMessage(), nil)
+					}
+				}
 				payload = s.prepareDeepSeekNativeReasoningReplay(c, account, payload)
 			}
 			out, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)
@@ -1462,6 +1468,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					Stream:                        true,
 					OpenAIWSMode:                  true,
 					UpstreamTerminalEvent:         normalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
+					IncompleteStream:              turn.Abandoned || strings.TrimSpace(turn.TerminalEventType) == "",
 					ResponseHeaders:               cloneHeader(handshakeHeaders),
 					Duration:                      turn.Duration,
 					FirstTokenMs:                  turn.FirstTokenMs,

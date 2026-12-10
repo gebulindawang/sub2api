@@ -78,7 +78,7 @@ func TestCheckMigrationsFSChecksumMismatchFailsClosed(t *testing.T) {
 }
 
 func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
-	const current = "445_explicit_observer_role.sql"
+	const current = "448_explicit_observer_role.sql"
 	const previousCurrent = "431_explicit_observer_role.sql"
 	const previous = "408_explicit_observer_role.sql"
 	const previousRenumbered = "418_explicit_observer_role.sql"

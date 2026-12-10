@@ -214,6 +214,8 @@ func (s *GeminiMessagesCompatService) forwardGeminiNativeViaOpenAICompat(
 	if status, explicitError := geminiBridgeFailureStatus(raw, "", gjson.ParseBytes(raw), false); status != 0 {
 		defer GuardUpstreamFinancialError(c, status, raw)()
 		result.NonBillableUpstreamError = explicitError && geminiBridgeNonBillableFailure(raw)
+		result.PolicyRefusalBilled = !geminiBridgeNonBillableFailure(raw)
+		result.IncompleteStream = !result.NonBillableUpstreamError
 		return result, s.writeGoogleError(c, status, sanitizeUpstreamErrorMessage(extractGeminiBridgeErrorMessage(raw)))
 	}
 	usageMetadata := geminiBridgeUsageMetadata(usage, geminiBridgeUsageObject(raw))
@@ -1612,6 +1614,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 		}
 		if status, explicitError := geminiBridgeFailureStatus(parsed.data, failureEventType, parsed.root, true); status != 0 {
 			policyFailure = policyFailure || !geminiBridgeNonBillableFailure(parsed.data)
+			result.PolicyRefusalBilled = policyFailure
 			result.NonBillableUpstreamError = !policyFailure && (result.NonBillableUpstreamError || explicitError)
 			streamStatus = status
 			financialFailure = financialFailure || IsUpstreamFinancialError(status, parsed.data)
@@ -1816,6 +1819,7 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 			streamErr = nil
 			financialFailure = false
 			policyFailure = false
+			result.PolicyRefusalBilled = false
 			result.NonBillableUpstreamError = false
 		}
 	}
@@ -1842,6 +1846,13 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 		}
 		go func() {
 			defer close(events)
+			// Must run before close(events): LIFO; a send on a closed channel would panic.
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					logSSEReaderPanic("service.gemini_messages_compat", "Gemini OpenAI compat", recovered)
+					_ = sendEvent(scanEvent{err: errGatewaySSEPanic})
+				}
+			}()
 			for scanner.Scan() {
 				if !sendEvent(scanEvent{line: scanner.Text()}) {
 					return
@@ -1890,6 +1901,17 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 	if streamErr == nil {
 		streamErr = scanErr
 	}
+	if errors.Is(streamErr, errGatewaySSEPanic) {
+		result.PolicyRefusalBilled = policyFailure
+		result.IncompleteStream = !result.NonBillableUpstreamError
+		if !result.ClientDisconnect {
+			payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+				"code": streamStatus, "status": googleapi.HTTPStatusToGoogleStatus(streamStatus), "message": streamMessage,
+			}, "usageMetadata": metadata})
+			_ = write(payload)
+		}
+		return result, meter.tokens(), hasFinalOutput, errGatewaySSEPanic
+	}
 	if ctx.Err() != nil {
 		result.ClientDisconnect = true
 		streamErr = ctx.Err()
@@ -1901,6 +1923,8 @@ func (s *GeminiMessagesCompatService) pipeOpenAIStreamAsGemini(
 		streamErr = errors.New("gemini upstream stream omitted usage")
 	}
 	if streamErr != nil {
+		result.PolicyRefusalBilled = policyFailure
+		result.IncompleteStream = !result.NonBillableUpstreamError
 		if financialFailure {
 			WriteUpstreamFinancialError(c, http.StatusPaymentRequired, nil)
 			return result, meter.tokens(), hasFinalOutput, streamErr

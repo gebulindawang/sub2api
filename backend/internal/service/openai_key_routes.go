@@ -220,6 +220,9 @@ func (s *OpenAIGatewayService) selectAlongKeyRoutes(
 			groupPlatform = []string{group.Platform}
 		}
 		routeCtx := ContextWithAPIKeyRoute(ctx, routed)
+		if fwd, ok := openAIForwardModelFromContext(routeCtx); ok {
+			routeCtx = WithOpenAIForwardModel(routeCtx, candidate.model, fwd.useCompactModelMapping)
+		}
 		selection, decision, err := selectOne(routeCtx, routed.GroupID, groupPlatform, candidate.model)
 		if err == nil {
 			plan.remember(ctx, candidate.sourceGroupID)
@@ -233,6 +236,12 @@ func (s *OpenAIGatewayService) selectAlongKeyRoutes(
 	}
 	if lastErr == nil {
 		lastErr = routes.err
+	}
+	if lastErr == nil && routes.allSkippedForModelRestriction() {
+		if summary := routes.skipSummary(); summary != "" {
+			return nil, lastDecision, apiKey, fmt.Errorf("%w: %w (%s)", ErrNoAvailableAccounts, ErrGroupModelNotAllowed, summary)
+		}
+		return nil, lastDecision, apiKey, fmt.Errorf("%w: %w", ErrNoAvailableAccounts, ErrGroupModelNotAllowed)
 	}
 	if lastErr == nil {
 		lastErr = ErrNoAvailableAccounts

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -39,6 +41,11 @@ const (
 	// SubsiteMaxModelPlazaDescriptionRunes bounds per-subsite Model Plaza Markdown notes
 	// (matching subsite announcement content limit).
 	SubsiteMaxModelPlazaDescriptionRunes = 10000
+
+	// SubsiteMaxDisabledModels bounds the number of disabled model IDs per subsite group.
+	SubsiteMaxDisabledModels = 500
+	// SubsiteMaxDisabledModelRunes bounds the rune length of each disabled model ID.
+	SubsiteMaxDisabledModelRunes = 200
 )
 
 // --- Domain Models (M1–M4) ---
@@ -122,17 +129,72 @@ type SubsiteDomain struct {
 }
 
 type SubsiteGroupConfig struct {
-	ID              int64     `json:"id"`
-	SubsiteID       int64     `json:"subsite_id"`
-	GroupID         int64     `json:"group_id"`
-	Enabled         bool      `json:"enabled"`
-	DisplayName     string    `json:"display_name"`
-	Description     string    `json:"description"`
-	HideDescription bool      `json:"hide_description"`
-	RateMultiplier  float64   `json:"rate_multiplier"`
-	SortOrder       int       `json:"sort_order"`
-	CreatedAt       time.Time `json:"created_at"`
-	UpdatedAt       time.Time `json:"updated_at"`
+	ID                      int64     `json:"id"`
+	SubsiteID               int64     `json:"subsite_id"`
+	GroupID                 int64     `json:"group_id"`
+	Enabled                 bool      `json:"enabled"`
+	DisplayName             string    `json:"display_name"`
+	Description             string    `json:"description"`
+	HideDescription         bool      `json:"hide_description"`
+	RateMultiplier          float64   `json:"rate_multiplier"`
+	AllowImageGeneration    *bool     `json:"allow_image_generation,omitempty"`
+	ImageRateMultiplier     *float64  `json:"image_rate_multiplier,omitempty"`
+	DisabledModels          []string  `json:"disabled_models,omitempty"`
+	AllowImageGenerationSet bool      `json:"-"`
+	ImageRateMultiplierSet  bool      `json:"-"`
+	DisabledModelsSet       bool      `json:"-"`
+	SortOrder               int       `json:"sort_order"`
+	CreatedAt               time.Time `json:"created_at"`
+	UpdatedAt               time.Time `json:"updated_at"`
+}
+
+// NormalizeSubsiteDisabledModels validates and normalizes a subsite group's
+// model blacklist: trims surrounding ASCII spaces, rejects control characters
+// and oversized payloads/entries, strips blanks, and deduplicates case-insensitively
+// while preserving first-seen casing and order.
+func NormalizeSubsiteDisabledModels(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > SubsiteMaxDisabledModels {
+		return nil, infraerrors.BadRequest(
+			"INVALID_DISABLED_MODELS",
+			fmt.Sprintf("disabled_models exceeds maximum %d entries", SubsiteMaxDisabledModels),
+		)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.Trim(item, " ")
+		for _, r := range trimmed {
+			if unicode.IsControl(r) {
+				return nil, infraerrors.BadRequest(
+					"INVALID_DISABLED_MODELS",
+					"disabled_models entries must not contain control characters",
+				)
+			}
+		}
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == "" {
+			continue
+		}
+		if utf8.RuneCountInString(trimmed) > SubsiteMaxDisabledModelRunes {
+			return nil, infraerrors.BadRequest(
+				"INVALID_DISABLED_MODELS",
+				fmt.Sprintf("disabled_models entry exceeds maximum %d characters", SubsiteMaxDisabledModelRunes),
+			)
+		}
+		key := strings.ToLower(trimmed)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // SubsiteGroupDisplayPatch selectively updates display metadata on a
@@ -300,18 +362,26 @@ type SubsiteUserSummary struct {
 }
 
 type SubsiteDistributableGroup struct {
-	ID                       int64    `json:"id"`
-	Name                     string   `json:"name"`
-	Description              string   `json:"description"`
-	Platform                 string   `json:"platform"`
-	Status                   string   `json:"status"`
-	SubscriptionType         string   `json:"subscription_type,omitempty"`
-	IsExclusive              bool     `json:"is_exclusive"`
-	RateMultiplier           float64  `json:"rate_multiplier"`
-	SubsiteDistributable     bool     `json:"subsite_distributable"`
-	SubsiteMinRateMultiplier *float64 `json:"subsite_min_rate_multiplier,omitempty"`
-	FloorRateMultiplier      float64  `json:"floor_rate_multiplier"`
-	ActiveSubsitesCount      int64    `json:"active_subsites_count"`
+	ID                        int64    `json:"id"`
+	Name                      string   `json:"name"`
+	Description               string   `json:"description"`
+	Platform                  string   `json:"platform"`
+	Status                    string   `json:"status"`
+	SubscriptionType          string   `json:"subscription_type,omitempty"`
+	IsExclusive               bool     `json:"is_exclusive"`
+	RateMultiplier            float64  `json:"rate_multiplier"`
+	SubsiteDistributable      bool     `json:"subsite_distributable"`
+	SubsiteMinRateMultiplier  *float64 `json:"subsite_min_rate_multiplier,omitempty"`
+	FloorRateMultiplier       float64  `json:"floor_rate_multiplier"`
+	AllowImageGeneration      bool     `json:"allow_image_generation"`
+	AllowBatchImageGeneration bool     `json:"allow_batch_image_generation"`
+	ImageRateIndependent      bool     `json:"image_rate_independent"`
+	ImageRateMultiplier       float64  `json:"image_rate_multiplier"`
+	ImagePrice1K              *float64 `json:"image_price_1k,omitempty"`
+	ImagePrice2K              *float64 `json:"image_price_2k,omitempty"`
+	ImagePrice4K              *float64 `json:"image_price_4k,omitempty"`
+	ImageConfigKnown          bool     `json:"-"`
+	ActiveSubsitesCount       int64    `json:"active_subsites_count"`
 }
 
 type SubsitePaymentOrderSummary struct {
@@ -356,19 +426,20 @@ type SubsitePaymentOrderSummary struct {
 }
 
 type SubsiteRedeemCodeSummary struct {
-	ID          int64      `json:"id"`
-	CodePrefix  string     `json:"code_prefix"`
-	Type        string     `json:"type"`
-	Value       float64    `json:"value"`
-	Status      string     `json:"status"`
-	UsedBy      *int64     `json:"used_by,omitempty"`
-	UsedByEmail string     `json:"used_by_email,omitempty"`
-	UsedAt      *time.Time `json:"used_at,omitempty"`
-	Notes       string     `json:"notes"`
-	SourceRef   string     `json:"-"`
-	SubsiteID   int64      `json:"subsite_id"`
-	CreatedAt   time.Time  `json:"created_at"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	ID             int64      `json:"id"`
+	CodePrefix     string     `json:"code_prefix"`
+	Type           string     `json:"type"`
+	Value          float64    `json:"value"`
+	Status         string     `json:"status"`
+	UsedBy         *int64     `json:"used_by,omitempty"`
+	UsedByUsername string     `json:"used_by_username,omitempty"`
+	UsedByEmail    string     `json:"used_by_email,omitempty"`
+	UsedAt         *time.Time `json:"used_at,omitempty"`
+	Notes          string     `json:"notes"`
+	SourceRef      string     `json:"-"`
+	SubsiteID      int64      `json:"subsite_id"`
+	CreatedAt      time.Time  `json:"created_at"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
 }
 
 type SubsiteTicketMessageItem struct {
@@ -548,6 +619,12 @@ type SubsiteBonusRedeemRepository interface {
 	RevokeUnusedSubsiteBonusRedeemCodeAtomic(ctx context.Context, subsiteID, codeID int64) (*SubsiteRedeemCodeSummary, error)
 }
 
+// SubsiteRedeemCodeLookupRepository optionally extends SubsiteRepository with
+// tenant-scoped exact redeem code lookup (hash-first + legacy plaintext fallback).
+type SubsiteRedeemCodeLookupRepository interface {
+	LookupSubsiteRedeemCodeByPlaintext(ctx context.Context, subsiteID int64, codeHash, plaintext string) (*SubsiteRedeemCodeSummary, error)
+}
+
 type SubsiteThawResult struct {
 	ThawedCount  int
 	ThawedAmount decimal.Decimal
@@ -664,6 +741,20 @@ type subsiteOwnerMembershipCleaner interface {
 // groups stay strictly restricted to authorized subsite owners.
 type subsiteOwnerAllowedGroupsReader interface {
 	GetUserAllowedGroupIDs(ctx context.Context, userID int64) ([]int64, error)
+}
+
+// subsiteOwnerGroupRatesReader is an optional SubsiteRepository extension
+// that reads a subsite owner's personal group rate multipliers from
+// user_group_rate_multipliers so personal discounts below the platform floor
+// act as the subsite's wholesale cost floor.
+type subsiteOwnerGroupRatesReader interface {
+	GetUserGroupRateMultipliers(ctx context.Context, userID int64) (map[int64]float64, error)
+}
+
+// subsiteUsersGroupRatesBatchReader is an optional SubsiteRepository extension
+// for batch-loading personal user_group_rate_multipliers for multiple subsite owners.
+type subsiteUsersGroupRatesBatchReader interface {
+	ListUsersGroupRateMultipliers(ctx context.Context, userIDs []int64) (map[int64]map[int64]float64, error)
 }
 
 // subsiteExclusiveRevokeRepository is an optional SubsiteRepository extension
