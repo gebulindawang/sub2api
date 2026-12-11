@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -1545,48 +1547,64 @@ func modelIDsForTest(models []gatewayModelItemForTest) []string {
 	return ids
 }
 
-// gemini 分组混合调度：组内 antigravity 账号的 gemini-* 映射也应出现在 /v1/models，
-// 与路由层（listSchedulableAccountsOnce 的 useMixedScheduling）同源；claude-* 不带入，
-// 非混合调度的异平台账号（anthropic）仍被过滤。
+func effectiveModelIDsForTest(accounts []service.Account) []string {
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	for i := range accounts {
+		for model := range accounts[i].GetModelMapping() {
+			if _, ok := seen[model]; ok {
+				continue
+			}
+			seen[model] = struct{}{}
+			models = append(models, model)
+		}
+	}
+	sort.Strings(models)
+	return models
+}
+
+// Gemini 分组采用 fork 的跨平台发现契约：/v1/models 列出组内所有可调度账号的
+// 生效映射键，不按账号平台或 mixed_scheduling 过滤。mixed_scheduling 只约束实际
+// 调度时 Antigravity 能否参与混合路由，不会隐藏该账号已配置的模型映射。
 func TestGatewayModels_GeminiGroupIncludesAntigravityGeminiMappings(t *testing.T) {
-	t.Skip("upstream semantics (gemini group lists only gemini-platform + mixed antigravity gemini-* models) conflict with the fork's deliberate list-by-actual-accounts design in GatewayHandler.modelsForGroupID (gemini-labeled groups carrying OpenAI-type accounts must expose their mapped models); pending an explicit product decision before changing model listing")
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(22)
+	accounts := []service.Account{
+		{
+			ID:       1,
+			Platform: service.PlatformAntigravity,
+			Extra:    map[string]any{"mixed_scheduling": true},
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"gemini-3.8-flash-high": "gemini-3.8-flash-high",
+					"gemini-synced-custom":  "gemini-3.8-flash-high",
+					"gemini-3.8-flash-low":  "gemini-3.8-flash-low",
+					"claude-sonnet-4-6":     "claude-sonnet-4-6",
+				},
+			},
+		},
+		{ID: 3, Platform: service.PlatformAntigravity,
+			Extra:       map[string]any{"mixed_scheduling": false},
+			Credentials: map[string]any{"model_mapping": map[string]any{"gemini-disabled-only": "gemini-3.8-flash-high"}}},
+		{ID: 4, Platform: service.PlatformAntigravity,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gemini-unset-only": "gemini-3.8-flash-high"}}},
+		{ID: 5, Platform: service.PlatformGemini,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gemini-native-only": "gemini-2.5-pro"}}},
+		{
+			ID:       2,
+			Platform: service.PlatformAnthropic,
+			Credentials: map[string]any{
+				"model_mapping": map[string]any{
+					"claude-opus-4-6": "claude-opus-4-6",
+				},
+			},
+		},
+	}
 	h := newGatewayModelsHandlerForTest(
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
-				groupID: {
-					{
-						ID:       1,
-						Platform: service.PlatformAntigravity,
-						Extra:    map[string]any{"mixed_scheduling": true},
-						Credentials: map[string]any{
-							"model_mapping": map[string]any{
-								"gemini-3.8-flash-high": "gemini-3.8-flash-high",
-								"gemini-synced-custom":  "gemini-3.8-flash-high",
-								"gemini-3.8-flash-low":  "gemini-3.8-flash-low",
-								"claude-sonnet-4-6":     "claude-sonnet-4-6",
-							},
-						},
-					},
-					{ID: 3, Platform: service.PlatformAntigravity,
-						Extra:       map[string]any{"mixed_scheduling": false},
-						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-disabled-only": "gemini-3.8-flash-high"}}},
-					{ID: 4, Platform: service.PlatformAntigravity,
-						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-unset-only": "gemini-3.8-flash-high"}}},
-					{ID: 5, Platform: service.PlatformGemini,
-						Credentials: map[string]any{"model_mapping": map[string]any{"gemini-native-only": "gemini-2.5-pro"}}},
-					{
-						ID:       2,
-						Platform: service.PlatformAnthropic,
-						Credentials: map[string]any{
-							"model_mapping": map[string]any{
-								"claude-opus-4-6": "claude-opus-4-6",
-							},
-						},
-					},
-				},
+				groupID: accounts,
 			},
 		},
 	)
@@ -1605,37 +1623,36 @@ func TestGatewayModels_GeminiGroupIncludesAntigravityGeminiMappings(t *testing.T
 	var got gatewayModelsResponseForTest
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	ids := modelIDsForTest(got.Data)
-	// 账号显式配置的 gemini-* 映射必须出现（resolveModelMapping 还会补一组 antigravity
-	// 默认透传别名，这里只断言显式条目与排除项，不锁定补齐后的完整集合）。
+	// 账号显式配置的 gemini-* 映射必须出现。
 	require.Contains(t, ids, "gemini-3.8-flash-high")
 	require.Contains(t, ids, "gemini-synced-custom")
 	require.Contains(t, ids, "gemini-3.8-flash-low")
 	require.Contains(t, ids, "gemini-native-only")
-	require.NotContains(t, ids, "gemini-disabled-only")
-	require.NotContains(t, ids, "gemini-unset-only")
-	// antigravity 账号的 claude-* 映射与 anthropic 账号的映射都不应出现在 gemini 分组。
-	require.NotContains(t, ids, "claude-sonnet-4-6")
-	require.NotContains(t, ids, "claude-opus-4-6")
-	for _, id := range ids {
-		require.True(t, strings.HasPrefix(id, "gemini-"), "unexpected non-gemini model on gemini group: %s", id)
-	}
+	// mixed_scheduling=false 或未设置只影响调度准入，不影响发现列表。
+	require.Contains(t, ids, "gemini-disabled-only")
+	require.Contains(t, ids, "gemini-unset-only")
+	// 跨平台映射同样属于组内可路由账号，不能按 Gemini 分组标签裁掉。
+	require.Contains(t, ids, "claude-sonnet-4-6")
+	require.Contains(t, ids, "claude-opus-4-6")
+	require.ElementsMatch(t, effectiveModelIDsForTest(accounts), ids)
 	// 没有回落到 geminicli 静态表。
 	require.NotContains(t, ids, "gemini-2.0-flash")
 }
 
-// antigravity 账号未配置 model_mapping 时使用 DefaultAntigravityModelMapping：
-// gemini 分组应列出其中的 gemini-* 条目，而不是回落到 geminicli 静态表；claude-* 仍不出现。
+// Antigravity 账号未配置 model_mapping 时使用 DefaultAntigravityModelMapping。
+// 跨平台发现列出该默认映射的全部键（含 Claude 与其他官方模型），既不裁成
+// gemini-*，也不回落到 geminicli 静态表。
 func TestGatewayModels_GeminiGroupUsesAntigravityDefaultMappingWhenUnset(t *testing.T) {
-	t.Skip("upstream semantics (gemini group lists only gemini-platform + mixed antigravity gemini-* models) conflict with the fork's deliberate list-by-actual-accounts design in GatewayHandler.modelsForGroupID (gemini-labeled groups carrying OpenAI-type accounts must expose their mapped models); pending an explicit product decision before changing model listing")
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(23)
+	accounts := []service.Account{
+		{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{}},
+	}
 	h := newGatewayModelsHandlerForTest(
 		&gatewayModelsAccountRepoStub{
 			byGroup: map[int64][]service.Account{
-				groupID: {
-					{ID: 1, Platform: service.PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}, Credentials: map[string]any{}},
-				},
+				groupID: accounts,
 			},
 		},
 	)
@@ -1655,9 +1672,14 @@ func TestGatewayModels_GeminiGroupUsesAntigravityDefaultMappingWhenUnset(t *test
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	ids := modelIDsForTest(got.Data)
 	require.Contains(t, ids, "gemini-3.8-flash-high")
-	for _, id := range ids {
-		require.True(t, strings.HasPrefix(id, "gemini-"), "unexpected non-gemini model on gemini group: %s", id)
+	require.Contains(t, ids, "claude-opus-4-6")
+	require.Contains(t, ids, "claude-sonnet-4-6")
+	defaultIDs := make([]string, 0, len(domain.DefaultAntigravityModelMapping))
+	for model := range domain.DefaultAntigravityModelMapping {
+		defaultIDs = append(defaultIDs, model)
 	}
+	sort.Strings(defaultIDs)
+	require.Equal(t, defaultIDs, ids)
 	// geminicli 静态表独有条目不应出现（说明没有回落到默认列表）。
 	require.NotContains(t, ids, "gemini-2.0-flash")
 }
