@@ -5,9 +5,10 @@ import type { AdminUser } from '@/types'
 import Select from '@/components/common/Select.vue'
 import UserEditModal from '../UserEditModal.vue'
 
-const { update, updateUserAttributeValues, showSuccess, showError } = vi.hoisted(() => ({
+const { update, updateUserAttributeValues, listUserTeams, showSuccess, showError } = vi.hoisted(() => ({
   update: vi.fn(),
   updateUserAttributeValues: vi.fn(),
+  listUserTeams: vi.fn(),
   showSuccess: vi.fn(),
   showError: vi.fn()
 }))
@@ -15,7 +16,8 @@ const { update, updateUserAttributeValues, showSuccess, showError } = vi.hoisted
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     users: { update },
-    userAttributes: { updateUserAttributeValues }
+    userAttributes: { updateUserAttributeValues },
+    teams: { listUserTeams }
   }
 }))
 
@@ -64,9 +66,11 @@ describe('UserEditModal concurrency', () => {
     auth.isDelegatedAdmin = false
     update.mockReset()
     updateUserAttributeValues.mockReset()
+    listUserTeams.mockReset()
     showSuccess.mockReset()
     showError.mockReset()
     update.mockResolvedValue({})
+    listUserTeams.mockResolvedValue([])
   })
 
   // Regression coverage for issue #5977: the gateway treats concurrency <= 0 as
@@ -119,5 +123,19 @@ describe('UserEditModal concurrency', () => {
 
     expect(showError).toHaveBeenCalledWith('admin.users.concurrencyNonNegative')
     expect(update).not.toHaveBeenCalled()
+  })
+
+  it('does not request teams or submit restricted profile fields for an administrator', async () => {
+    auth.user.id = 8
+    auth.isDelegatedAdmin = true
+    const wrapper = mountModal(1, 'admin')
+
+    await flushPromises()
+    expect(listUserTeams).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="user-edit-teams"]').exists()).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(update).toHaveBeenCalledWith(7, { username: 'user', notes: '' })
   })
 })

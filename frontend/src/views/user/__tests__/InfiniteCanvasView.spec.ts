@@ -421,7 +421,7 @@ describe('InfiniteCanvasView', () => {
       await flushPromises()
 
       expect(wrapper.find('[data-testid="canvas-not-installed"]').exists()).toBe(false)
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-canvas-ready')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-canvas-ready')
     })
 
     it('skips re-probing /canvas/ when submitting a confirmed create action', async () => {
@@ -435,7 +435,7 @@ describe('InfiniteCanvasView', () => {
       await wrapper.get('[data-testid="canvas-confirm-submit"]').trigger('click')
       await flushPromises()
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(new URL(wrapper.get('iframe').attributes('src')!).searchParams.get('apiKey')).toBe('sk-created')
+      expect(new URLSearchParams(new URL(wrapper.get('iframe').attributes('src')!).hash.slice(1)).get('apiKey')).toBe('sk-created')
     })
   })
 })

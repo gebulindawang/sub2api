@@ -202,10 +202,10 @@ async function loadUserTeams(userId: number) {
   }
 }
 
-watch([() => props.show, () => props.user?.id], ([show, userId]) => {
-  if (show && canEditProfile && typeof userId === 'number' && userId > 0) {
+watch([() => props.show, () => props.user?.id, canEditProfile], ([show, userId, canEdit]) => {
+  if (show && canEdit && typeof userId === 'number' && userId > 0) {
     void loadUserTeams(userId)
-  } else if (!show) {
+  } else {
     userTeamsReqSeq += 1
     userTeams.value = []
     userTeamsLoading.value = false
@@ -245,7 +245,7 @@ const handleUpdateUser = async () => {
   submitting.value = true
   try {
     const data: UpdateUserRequest = { username: form.username, notes: form.notes }
-    if (canEditProfile) {
+    if (canEditProfile.value) {
       Object.assign(data, { email: form.email, concurrency: form.concurrency, rpm_limit: form.rpm_limit })
       if (canEditRole.value && form.role !== props.user.role) data.role = form.role
       if (form.password.trim()) data.password = form.password.trim()

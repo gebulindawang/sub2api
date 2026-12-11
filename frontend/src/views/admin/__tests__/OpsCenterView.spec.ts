@@ -64,7 +64,7 @@ describe('operations overview', () => {
   })
   it('does not request primary-admin assets or show workspace links for an observer', async () => {
     const auth = useAuthStore()
-    auth.user = { id: 2, role: 'admin' } as NonNullable<typeof auth.user>
+    auth.user = { id: 2, role: 'observer' } as NonNullable<typeof auth.user>
     const wrapper = await render()
     expect(accountOps.getAccountOpsThresholdAccounts).not.toHaveBeenCalled()
     expect(accountOps.getAccountOpsSettings).not.toHaveBeenCalled()

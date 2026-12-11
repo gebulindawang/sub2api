@@ -217,9 +217,9 @@ describe('console navigation search', () => {
     await flushPromises()
 
     await search('/admin/subsites')
-    expect(wrapper.text()).toContain('nav.subsiteManagement')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('nav.subsiteManagement'))
     await search('/subsite-apply')
-    expect(wrapper.text()).toContain('nav.openSubsite')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('nav.openSubsite'))
 
     app.cachedPublicSettings = {
       payment_enabled: false,

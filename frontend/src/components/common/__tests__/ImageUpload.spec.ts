@@ -12,8 +12,6 @@ async function pick(wrapper: ReturnType<typeof mount>, file: File) {
   const input = wrapper.get('input[type="file"]').element as HTMLInputElement
   Object.defineProperty(input, 'files', { configurable: true, value: [file] })
   input.dispatchEvent(new Event('change'))
-  // FileReader is async in jsdom.
-  await new Promise((resolve) => setTimeout(resolve, 20))
   await flushPromises()
 }
 
@@ -22,6 +20,7 @@ describe('ImageUpload', () => {
     const wrapper = mount(ImageUpload, { props: { modelValue: '' } })
     expect(wrapper.get('input[type="file"]').attributes('accept')).toBe('image/*')
     await pick(wrapper, new File(['png'], 'logo.png', { type: 'image/png' }))
+    await vi.waitFor(() => expect(wrapper.emitted('update:modelValue')).toBeTruthy())
     const value = wrapper.emitted('update:modelValue')?.[0]?.[0] as string
     expect(value.startsWith('data:image/png;base64,')).toBe(true)
   })
@@ -37,7 +36,7 @@ describe('ImageUpload', () => {
     const wrapper = mount(ImageUpload, { props: { modelValue: '<svg></svg>', mode: 'svg', removeLabel: 'Remove' } })
     expect(wrapper.get('input[type="file"]').attributes('accept')).toBe('.svg')
     await pick(wrapper, new File(['  <svg viewBox="0 0 1 1"></svg>  '], 'icon.svg', { type: 'image/svg+xml' }))
-    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['<svg viewBox="0 0 1 1"></svg>'])
+    await vi.waitFor(() => expect(wrapper.emitted('update:modelValue')?.[0]).toEqual(['<svg viewBox="0 0 1 1"></svg>']))
 
     const remove = wrapper.findAll('button').find((button) => button.text() === 'Remove')!
     await remove.trigger('click')
