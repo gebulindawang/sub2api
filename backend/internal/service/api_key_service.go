@@ -327,6 +327,10 @@ type UpdateAPIKeyRequest struct {
 	RegenerateKey bool `json:"regenerate_key"`
 }
 
+// MaxAPIKeyExpiresInDays bounds expires_in_days (100 years) so time.Now().AddDate
+// cannot overflow PostgreSQL timestamptz (max year 294276) and cause 500 errors.
+const MaxAPIKeyExpiresInDays = 36500
+
 func validateAPIKeyLimit(v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return infraerrors.BadRequest("API_KEY_LIMIT_INVALID", "API key limits must be finite and non-negative")
@@ -343,8 +347,8 @@ func validateCreateAPIKeyRequest(req CreateAPIKeyRequest) error {
 			return err
 		}
 	}
-	if req.ExpiresInDays != nil && *req.ExpiresInDays <= 0 {
-		return infraerrors.BadRequest("API_KEY_EXPIRY_INVALID", "expires_in_days must be greater than zero")
+	if req.ExpiresInDays != nil && (*req.ExpiresInDays <= 0 || *req.ExpiresInDays > MaxAPIKeyExpiresInDays) {
+		return infraerrors.BadRequest("API_KEY_EXPIRY_INVALID", "expires_in_days must be between 1 and 36500")
 	}
 	return nil
 }
@@ -518,8 +522,9 @@ func (s *APIKeyService) SubsiteService() *SubsiteService {
 
 // IsGroupAllowedForSubsiteAPIKey enforces runtime subsite group authorization
 // on gateway paths using cached subsite snapshots (zero extra PG round trips when warm).
-// Self-operated groups (group.SubsiteID != nil) are strictly isolated to API keys whose
-// user (and team, if set) AND active SubsiteTenantFromContext match *group.SubsiteID.
+// IsGroupAllowedForSubsiteAPIKey checks subsite visibility & authorization for an API key's group.
+// Self-operated groups (group.SubsiteID != nil) use the shared IsSelfOperatedGroupHostAllowed gate
+// (strict active host match on subsite domains; matching active subsite user on main host).
 func (s *APIKeyService) IsGroupAllowedForSubsiteAPIKey(ctx context.Context, apiKey *APIKey, group *Group) bool {
 	if group != nil && group.SubsiteID != nil && *group.SubsiteID > 0 {
 		if apiKey == nil || apiKey.User == nil {
@@ -534,17 +539,17 @@ func (s *APIKeyService) IsGroupAllowedForSubsiteAPIKey(ctx context.Context, apiK
 			cloned.SubsiteID = cloneInt64Pointer(apiKey.Team.SubsiteID)
 			checkUser = &cloned
 		}
-		if checkUser.SubsiteID == nil || *checkUser.SubsiteID != *group.SubsiteID {
+		var subsiteSvc *SubsiteService
+		if s != nil {
+			subsiteSvc = s.subsiteService
+		}
+		return subsiteSvc.IsSelfOperatedGroupHostAllowed(ctx, checkUser.SubsiteID, *group.SubsiteID)
+	}
+	if group != nil && group.SubsiteOnly {
+		effectiveSubsiteID := apiKey.EffectiveSubsiteID()
+		if effectiveSubsiteID == nil || *effectiveSubsiteID <= 0 {
 			return false
 		}
-		tenant, ok := SubsiteTenantFromContext(ctx)
-		if !ok || tenant == nil || !tenant.IsActive() || tenant.ID != *group.SubsiteID {
-			return false
-		}
-		if s != nil && s.subsiteService != nil {
-			return s.subsiteService.IsGroupAllowedForSubsiteUser(ctx, checkUser, group)
-		}
-		return true
 	}
 	if s == nil || s.subsiteService == nil || apiKey == nil || apiKey.User == nil || group == nil {
 		return true
@@ -580,8 +585,24 @@ func (s *APIKeyService) OverlaySubsiteGroupForAPIKey(ctx context.Context, key *A
 	s.overlaySubsiteGroupForUser(ctx, key.User, key)
 }
 
+// projectGroupStatusForSubsiteID projects a subsite_only group as StatusInactive
+// when rendering an API key for a main-site caller (userSubsiteID == nil or <= 0),
+// matching the exact appearance of a delisted/inactive group without mutating shared pointers.
+func projectGroupStatusForSubsiteID(userSubsiteID *int64, key *APIKey) {
+	if key == nil || key.Group == nil {
+		return
+	}
+	effective := key.Group.EffectiveStatusForSubsiteID(userSubsiteID)
+	if effective == key.Group.Status {
+		return
+	}
+	cloned := *key.Group
+	cloned.Status = effective
+	key.Group = &cloned
+}
+
 func (s *APIKeyService) overlaySubsiteGroupForUser(ctx context.Context, user *User, key *APIKey) {
-	if s == nil || s.subsiteService == nil || key == nil || key.Group == nil {
+	if key == nil || key.Group == nil {
 		return
 	}
 	if user == nil && key.User != nil {
@@ -593,13 +614,27 @@ func (s *APIKeyService) overlaySubsiteGroupForUser(ctx context.Context, user *Us
 		userID = user.ID
 		subsiteID = user.SubsiteID
 		if subsiteID == nil && (user.Email != "" || user.Role != "") {
+			projectGroupStatusForSubsiteID(nil, key)
 			return
 		}
 	} else {
 		userID = key.UserID
 	}
-	if userID <= 0 {
+	if s == nil || s.subsiteService == nil {
+		projectGroupStatusForSubsiteID(subsiteID, key)
 		return
+	}
+	if userID <= 0 {
+		projectGroupStatusForSubsiteID(subsiteID, key)
+		return
+	}
+	if subsiteID == nil {
+		resolved, err := s.subsiteService.GetUserSubsiteIDCached(ctx, userID)
+		if err != nil || resolved == nil || *resolved <= 0 {
+			projectGroupStatusForSubsiteID(nil, key)
+			return
+		}
+		subsiteID = resolved
 	}
 	proj := s.subsiteService.ProjectSubsiteGroupForUser(ctx, userID, subsiteID, key.Group.ID, key.Group.Name, key.Group.Description, key.Group.RateMultiplier)
 	if !proj.Applied && proj.AllowImageGeneration == nil {
@@ -626,11 +661,20 @@ func (s *APIKeyService) overlaySubsiteGroupForUser(ctx context.Context, user *Us
 }
 
 func (s *APIKeyService) overlaySubsiteGroupsForUser(ctx context.Context, userID int64, keys []APIKey) {
-	if s == nil || s.subsiteService == nil || userID <= 0 || len(keys) == 0 {
+	if s == nil || userID <= 0 || len(keys) == 0 {
+		return
+	}
+	if s.subsiteService == nil {
+		for i := range keys {
+			projectGroupStatusForSubsiteID(nil, &keys[i])
+		}
 		return
 	}
 	subsiteID, err := s.subsiteService.GetUserSubsiteIDCached(ctx, userID)
 	if err != nil || subsiteID == nil || *subsiteID <= 0 {
+		for i := range keys {
+			projectGroupStatusForSubsiteID(nil, &keys[i])
+		}
 		return
 	}
 	stubUser := &User{ID: userID, SubsiteID: subsiteID}
@@ -641,10 +685,10 @@ func (s *APIKeyService) overlaySubsiteGroupsForUser(ctx context.Context, userID 
 	}
 }
 
-func filterOutSelfOperatedPlazaGroups(groups []PlazaGroup) []PlazaGroup {
+func filterOutMainSiteHiddenPlazaGroups(groups []PlazaGroup) []PlazaGroup {
 	out := make([]PlazaGroup, 0, len(groups))
 	for i := range groups {
-		if groups[i].SubsiteID != nil && *groups[i].SubsiteID > 0 {
+		if (groups[i].SubsiteID != nil && *groups[i].SubsiteID > 0) || groups[i].SubsiteOnly {
 			continue
 		}
 		out = append(out, groups[i])
@@ -684,13 +728,13 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 	userRates map[int64]float64,
 ) ([]PlazaGroup, map[int64]float64) {
 	if s == nil {
-		return filterOutSelfOperatedPlazaGroups(groups), userRates
+		return filterOutMainSiteHiddenPlazaGroups(groups), userRates
 	}
 
 	if userID > 0 && s.userRepo != nil {
 		user, err := s.userRepo.GetByID(ctx, userID)
 		if err != nil || user == nil || user.SubsiteID == nil || *user.SubsiteID <= 0 {
-			return filterOutSelfOperatedPlazaGroups(groups), userRates
+			return filterOutMainSiteHiddenPlazaGroups(groups), userRates
 		}
 		var subscribedIDs map[int64]bool
 		if s.userSubRepo != nil {
@@ -719,6 +763,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				SubscriptionType:        pg.SubscriptionType,
 				RateMultiplier:          pg.RateMultiplier,
 				IsExclusive:             pg.IsExclusive,
+				SubsiteOnly:             pg.SubsiteOnly,
 				SubsiteID:               pg.SubsiteID,
 				SelfOperatedFundingMode: pg.SelfOperatedFundingMode,
 			}
@@ -805,6 +850,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				SubscriptionType:        pg.SubscriptionType,
 				RateMultiplier:          pg.RateMultiplier,
 				IsExclusive:             pg.IsExclusive,
+				SubsiteOnly:             pg.SubsiteOnly,
 				ImageRateIndependent:    pg.ImageRateIndependent,
 				ImageRateMultiplier:     pg.ImageRateMultiplier,
 				SubsiteID:               pg.SubsiteID,
@@ -836,7 +882,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 	}
 
 	_ = allowedGroups
-	return filterOutSelfOperatedPlazaGroups(groups), userRates
+	return filterOutMainSiteHiddenPlazaGroups(groups), userRates
 }
 
 // ResolveSubsitePlazaDescription returns the active subsite's custom Model Plaza
@@ -1053,15 +1099,16 @@ func (s *APIKeyService) incrementAPIKeyErrorCount(ctx context.Context, userID in
 // 对于标准类型分组：使用原有的 AllowedGroups 和 IsExclusive 逻辑，
 // 并对分站归属用户强制叠加 subsite_distributable + subsite_group_configs.enabled 约束。
 func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group *Group) bool {
-	if group != nil && group.SubsiteID != nil && *group.SubsiteID > 0 {
-		if user == nil || user.SubsiteID == nil || *user.SubsiteID != *group.SubsiteID {
+	if group == nil || user == nil {
+		return false
+	}
+	if !group.IsActiveForUser(user) {
+		if group.Status != "" || group.SubsiteOnly {
 			return false
 		}
-		tenant, ok := SubsiteTenantFromContext(ctx)
-		if !ok || tenant == nil || !tenant.IsActive() || tenant.ID != *group.SubsiteID {
-			return false
-		}
-		if s.subsiteService != nil && !s.subsiteService.IsGroupAllowedForSubsiteUser(ctx, user, group) {
+	}
+	if group.SubsiteID != nil && *group.SubsiteID > 0 {
+		if !s.subsiteService.IsSelfOperatedGroupHostAllowed(ctx, user.SubsiteID, *group.SubsiteID) {
 			return false
 		}
 		if group.IsSubscriptionType() {
@@ -2046,13 +2093,12 @@ func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([
 	// 过滤出用户有权限的分组
 	availableGroups := make([]Group, 0, len(allGroups))
 	for _, group := range allGroups {
+		if !group.IsActiveForUser(user) {
+			continue
+		}
 		if s.canUserBindGroupInternal(user, &group, subscribedGroupIDs) {
 			if group.SubsiteID != nil && *group.SubsiteID > 0 {
-				if user.SubsiteID == nil || *user.SubsiteID != *group.SubsiteID {
-					continue
-				}
-				tenant, ok := SubsiteTenantFromContext(ctx)
-				if !ok || tenant == nil || !tenant.IsActive() || tenant.ID != *group.SubsiteID {
+				if !s.subsiteService.IsSelfOperatedGroupHostAllowed(ctx, user.SubsiteID, *group.SubsiteID) {
 					continue
 				}
 			}

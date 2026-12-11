@@ -17,7 +17,7 @@ func TestCheckMigrationsRecognizesRenamedHistory(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"324_user_debt.sql", "323_user_debt.sql"},
 		{"325_crypto_signer_audit_actor.sql", "323_crypto_signer_audit_actor.sql"},
-		{"448_explicit_observer_role.sql", "445_explicit_observer_role.sql"},
+		{"468_explicit_observer_role.sql", "448_explicit_observer_role.sql"},
 	} {
 		current, previous := pair[0], pair[1]
 		t.Run(current, func(t *testing.T) {
@@ -133,4 +133,48 @@ func TestApplyMigrationsRenamedHistory(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestApplyMigrationsLegacyObserver448StillAppliesUpstream448(t *testing.T) {
+	const legacyObserver = "448_explicit_observer_role.sql"
+	const observer = "468_explicit_observer_role.sql"
+	const upstream = "448_usage_dashboard_hourly_dirty_buckets.sql"
+	const observerChecksum = "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"
+
+	observerContent, err := migrations.FS.ReadFile(observer)
+	require.NoError(t, err)
+	upstreamContent := "SELECT 1;"
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	prepareMigrationsBootstrapExpectations(mock)
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).WithArgs(upstream).WillReturnError(sql.ErrNoRows)
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(upstreamContent)).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)")).
+		WithArgs(upstream, migrationTestChecksum(upstreamContent)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).WithArgs(observer).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).
+		WithArgs(legacyObserver).WillReturnRows(sqlmock.NewRows([]string{"checksum"}).AddRow(observerChecksum))
+	for _, previous := range []string{
+		"431_explicit_observer_role.sql",
+		"418_explicit_observer_role.sql",
+		"408_explicit_observer_role.sql",
+		"445_explicit_observer_role.sql",
+	} {
+		mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).
+			WithArgs(previous).WillReturnError(sql.ErrNoRows)
+	}
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_unlock($1)")).WithArgs(migrationsAdvisoryLockID).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = applyMigrationsFS(t.Context(), db, fstest.MapFS{
+		upstream: {Data: []byte(upstreamContent)},
+		observer: {Data: observerContent},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
 }

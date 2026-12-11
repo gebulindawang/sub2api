@@ -161,13 +161,19 @@ func (r renamedMigration) histories() []migrationHistory {
 }
 
 var renamedMigrations = map[string]renamedMigration{
-	// Upstream uses 445 for subsite image config. Keep the observer-role migration
-	// at the next unique prefix while recognizing all previously shipped names.
-	"448_explicit_observer_role.sql": {
-		previousName: "431_explicit_observer_role.sql",
+	// Upstream uses 448 for usage dashboard dirty buckets and 445 for subsite
+	// image config. Keep the observer-role migration after the upstream range
+	// while recognizing every previously shipped name, including the 448 name
+	// used by the 2.4.50 Menghuan branch.
+	"468_explicit_observer_role.sql": {
+		previousName: "448_explicit_observer_role.sql",
 		checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
 		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
 		additionalHistory: []migrationHistory{
+			{
+				previousName: "431_explicit_observer_role.sql",
+				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
+			},
 			{
 				previousName: "418_explicit_observer_role.sql",
 				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",

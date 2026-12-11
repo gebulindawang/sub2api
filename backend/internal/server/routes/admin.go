@@ -596,6 +596,7 @@ func registerAccountRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpAu
 		accounts.POST("/:id/revert-proxy-fallback", h.Admin.Account.RevertProxyFallback)
 		accounts.GET("/:id/usage", h.Admin.Account.GetUsage)
 		accounts.GET("/:id/today-stats", h.Admin.Account.GetTodayStats)
+		accounts.GET("/:id/zero-output-profile", h.Admin.Account.GetZeroOutputProfile)
 		accounts.POST("/usage/batch", h.Admin.Account.GetBatchUsage)
 		accounts.POST("/today-stats/batch", h.Admin.Account.GetBatchTodayStats)
 		accounts.POST("/:id/clear-rate-limit", h.Admin.Account.ClearRateLimit)
@@ -960,6 +961,10 @@ func registerUsageRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		usage.POST("/cleanup-tasks/preview", h.Admin.Usage.PreviewCleanupTask)
 		usage.POST("/cleanup-tasks", h.Admin.Usage.CreateCleanupTask)
 		usage.POST("/cleanup-tasks/:id/cancel", h.Admin.Usage.CancelCleanupTask)
+		usage.POST("/exports", h.Admin.Usage.CreateExportJob)
+		usage.GET("/exports", h.Admin.Usage.ListExportJobs)
+		usage.POST("/exports/:id/cancel", h.Admin.Usage.CancelExportJob)
+		usage.GET("/exports/:id/download", h.Admin.Usage.DownloadExportJob)
 	}
 }
 
@@ -1145,6 +1150,11 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		subsites.DELETE("/:id/domains/:domain_id", h.Admin.Subsite.DeleteDomain)
 		subsites.GET("/:id/security", h.Admin.Subsite.GetSecurity)
 		subsites.POST("/:id/security/reset", h.Admin.Subsite.ResetSecurity)
+		subsites.POST("/:id/user-migrations/preview", h.Admin.Subsite.PreviewUserMigration)
+		subsites.POST("/:id/user-migrations", h.Admin.Subsite.ExecuteUserMigration)
+		subsites.GET("/:id/user-migrations", h.Admin.Subsite.ListUserMigrationBatches)
+		subsites.GET("/:id/user-migrations/:batch_id", h.Admin.Subsite.GetUserMigrationBatch)
+		subsites.POST("/:id/user-migrations/:batch_id/rollback", h.Admin.Subsite.RollbackUserMigration)
 	}
 }
 

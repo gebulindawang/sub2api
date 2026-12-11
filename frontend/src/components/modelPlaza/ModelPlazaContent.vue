@@ -69,6 +69,7 @@ import PlazaFilterBar from './PlazaFilterBar.vue'
 import PlazaGroupSection from './PlazaGroupSection.vue'
 import type { ModelPlazaGroup, ModelPlazaResponse } from '@/api/modelPlaza'
 import { matchesDeepSeekToolQuery } from '@/utils/deepseekTools'
+import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{
@@ -83,6 +84,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{ copyModel: [name: string] }>()
 const { t } = useI18n()
+const appStore = useAppStore()
 const authStore = useAuthStore()
 const isAuthenticated = computed(() => authStore.isAuthenticated)
 
@@ -98,7 +100,10 @@ const descriptionHtml = computed(() => {
   if (!md) return ''
   return sanitizeMarkdownHtml(
     marked.parse(md) as string,
-    props.response?.custom_description || props.response?.description_is_subsite
+    props.response?.custom_description ||
+    props.response?.description_is_subsite ||
+    appStore.isSubsite ||
+    authStore.isSubsiteUser
       ? { forbidExternalImages: true }
       : undefined
   )

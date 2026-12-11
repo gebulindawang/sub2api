@@ -78,11 +78,14 @@ func TestCheckMigrationsFSChecksumMismatchFailsClosed(t *testing.T) {
 }
 
 func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
-	const current = "448_explicit_observer_role.sql"
-	const previousCurrent = "431_explicit_observer_role.sql"
-	const previous = "408_explicit_observer_role.sql"
-	const previousRenumbered = "418_explicit_observer_role.sql"
+	const current = "468_explicit_observer_role.sql"
+	const shipped448 = "448_explicit_observer_role.sql"
+	const shipped431 = "431_explicit_observer_role.sql"
+	const shipped418 = "418_explicit_observer_role.sql"
+	const shipped408 = "408_explicit_observer_role.sql"
+	const shipped445 = "445_explicit_observer_role.sql"
 	const legacyChecksum = "9426e84a96e2477e4932bfc55cf01580c345b62112ac1fd5ac984bf8eb5aeea4"
+	const observerChecksum = "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"
 
 	content, err := migrations.FS.ReadFile(current)
 	require.NoError(t, err)
@@ -93,12 +96,16 @@ func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
 		checksum string
 		wantErr  string
 	}{
-		{name: "verified_431", previous: previousCurrent, checksum: "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"},
-		{name: "verified_408", previous: previous, checksum: legacyChecksum},
-		{name: "verified_418", previous: previousRenumbered, checksum: "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"},
-		{name: "mismatched_431", previous: previousCurrent, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
-		{name: "mismatched_408", previous: previous, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
-		{name: "mismatched_418", previous: previousRenumbered, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "verified_448", previous: shipped448, checksum: observerChecksum},
+		{name: "verified_431", previous: shipped431, checksum: observerChecksum},
+		{name: "verified_418", previous: shipped418, checksum: observerChecksum},
+		{name: "verified_408", previous: shipped408, checksum: legacyChecksum},
+		{name: "verified_445", previous: shipped445, checksum: observerChecksum},
+		{name: "mismatched_448", previous: shipped448, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "mismatched_431", previous: shipped431, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "mismatched_408", previous: shipped408, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "mismatched_418", previous: shipped418, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
+		{name: "mismatched_445", previous: shipped445, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()

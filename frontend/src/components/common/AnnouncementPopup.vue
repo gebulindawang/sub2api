@@ -58,6 +58,7 @@ import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { marked } from 'marked'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useAnnouncementStore } from '@/stores/announcements'
 import { formatRelativeWithDateTime } from '@/utils/format'
 import { sanitizeMarkdownHtml } from '@/utils/sanitize'
@@ -85,6 +86,7 @@ const emit = defineEmits<{
 
 const { t, locale } = useI18n()
 const appStore = useAppStore()
+const authStore = useAuthStore()
 const announcementStore = useAnnouncementStore()
 const displayedAnnouncement = computed<PreviewAnnouncement | null>(() => (
   props.preview ? props.announcement : announcementStore.currentPopup
@@ -143,7 +145,11 @@ function retryBody() {
 
 const isSubsiteAnnouncement = computed(() => {
   const current = displayedAnnouncement.value as { subsite_id?: number | null } | null
-  return Boolean(current?.subsite_id && current.subsite_id > 0) || appStore.isSubsite
+  return (
+    Boolean(current?.subsite_id && current.subsite_id > 0) ||
+    appStore.isSubsite ||
+    authStore.isSubsiteUser
+  )
 })
 
 const renderedContent = computed(() => {

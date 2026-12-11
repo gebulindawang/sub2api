@@ -257,7 +257,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == PlatformOpenAI {
 		s.rateLimitService.ResetOpenAI403CounterAsync(ctx, input.Account.ID)
 	}
-	if result.IsEmptyResponsesDisconnect(input.InboundEndpoint) {
+	if s.shouldWaiveEmptyResponsesDisconnect(ctx, result, input.Account, input.InboundEndpoint) {
 		logger.L().Info("openai_usage.empty_responses_disconnect_waived",
 			zap.String("request_id", result.RequestID), zap.String("model", result.Model))
 		if guard, ok := BalancePreauthorizationGuardFromContext(ctx); ok {
@@ -476,13 +476,14 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			}
 		}
 	}
-	// A provider can return explicit upstream errors (e.g. response.failed or
-	// deterministic request validation/context errors) over an HTTP-200 stream
-	// after reporting intermediate input usage. Settle billing/preauthorization
-	// at zero, log the observed tokens for diagnostics, and skip persisting a
-	// normal usage_logs / rollup entry so failed requests do not pollute usage
-	// tables or mimic zero-cost billing leaks (issue #802).
-	nonBillableUpstreamError := result.NonBillableUpstreamError && result.ForcedBillingCost <= 0
+	// A provider can return explicit upstream errors (e.g. response.failed, HTTP >= 400,
+	// or deterministic request validation/context errors) after reporting intermediate
+	// input usage. Settle billing/preauthorization at zero, log the observed tokens for
+	// diagnostics, and skip persisting a normal usage_logs / rollup entry so failed
+	// requests never overcharge users or mimic zero-cost billing leaks (issue #802).
+	zoSnap := resolveZeroOutputSnapshot(ctx)
+	zoStatusMatchesAttempt := zoSnap != nil && !result.OpenAIWSMode && (zoSnap.AccountID == 0 || zoSnap.AccountID == account.ID)
+	nonBillableUpstreamError := (result.NonBillableUpstreamError || (zoStatusMatchesAttempt && zoSnap.UpstreamStatus >= 400 && !result.PolicyRefusalBilled && !result.Usage.Refusal && !input.CyberBlocked)) && result.ForcedBillingCost <= 0
 	if nonBillableUpstreamError {
 		billingMode := string(BillingModeToken)
 		if cost != nil && strings.TrimSpace(cost.BillingMode) != "" {
@@ -772,6 +773,11 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 			tokens, preWaiveTotalCost, pricingAt,
 		)
 	}
+	if (result.Usage.Refusal || result.PolicyRefusalBilled || usageLog.RequestType == RequestTypeClaudeRefusal) &&
+		usageLog.AccountStatsCost == nil && !nonBillableUpstreamError && preWaiveTotalCost > 0 {
+		v := preWaiveTotalCost
+		usageLog.AccountStatsCost = &v
+	}
 
 	subsiteFrozen := subsiteRes.Applied
 	subsiteEff := subsiteRes.EffectiveRate
@@ -808,9 +814,19 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if !nonBillableUpstreamError && cost != nil {
 		accountQuotaTotalCost = cost.TotalCost
 	}
-	zeroOutputBillingWaived := shouldWaiveZeroOutputUserCharge(zeroOutputBillingWaiveInput{
+	zoSettings := s.settingService.GetZeroOutputBillingSettings(ctx)
+	cancelGuard := s.settingService.ZeroOutputCancelGuard()
+	cancelGuardBlocked := false
+	if cancelGuard != nil && result.ClientDisconnect && usageLog.OutputTokens == 0 && !nonBillableUpstreamError {
+		cancelGuardBlocked, _, _ = cancelGuard.ShouldSkipNoneWaiver(ctx, user.ID, time.Now(), zoSettings)
+	}
+	zoDecision := evaluateZeroOutputBillingWaive(zeroOutputBillingWaiveInput{
 		UsageLog:                 usageLog,
 		Cost:                     cost,
+		Account:                  account,
+		Snapshot:                 zoSnap,
+		BillingSettings:          zoSettings,
+		CancelGuardBlocked:       cancelGuardBlocked,
 		ClientDisconnect:         result.ClientDisconnect,
 		IncompleteStream:         result.IncompleteStream,
 		ClaudeRefusal:            result.Usage.Refusal,
@@ -825,10 +841,30 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		AudioUsage:               result.AudioUsage,
 		OCRPages:                 result.OCRPages,
 	})
+	zeroOutputBillingWaived := zoDecision.WaiveUser
+	preWaiveDiagCost := 0.0
 	if zeroOutputBillingWaived {
-		waiveZeroOutputUserBilling("service.openai_gateway", account, user, usageLog, cost, preWaiveTotalCost, result.ClientDisconnect)
+		preWaiveDiagCost = waiveZeroOutputUserBilling("service.openai_gateway", account, user, usageLog, cost, preWaiveTotalCost, result.ClientDisconnect, zoDecision)
 		subsiteEligible = false
+		if zoDecision.ClearAccountStatsCost {
+			accountQuotaTotalCost = 0
+		}
 	}
+	if cancelGuard != nil && !nonBillableUpstreamError {
+		cancelGuard.ObserveRequest(ctx, user.ID, zeroOutputBillingWaived && result.ClientDisconnect, time.Now())
+	}
+	populateUsageLogDiagnosticMetadata(usageLogDiagMetadataInput{
+		UsageLog:            usageLog,
+		Snapshot:            zoSnap,
+		Account:             account,
+		Decision:            zoDecision,
+		ClientDisconnect:    result.ClientDisconnect,
+		IncompleteStream:    result.IncompleteStream,
+		TokensEstimated:     result.Usage.CacheReadEstimated || ((result.ClientDisconnect || result.IncompleteStream) && usageLog.InputTokens > 0 && (zoSnap == nil || (!zoSnap.HasRawUsage && len(zoSnap.RawUsageJSON) == 0))),
+		ClaudeRefusal:       result.Usage.Refusal,
+		PolicyRefusalBilled: result.PolicyRefusalBilled,
+		CyberBlocked:        input.CyberBlocked,
+	})
 
 	if capturePreparedMediaUsage(ctx, usageLog, input, cost, accountRateMultiplier, isSubscriptionBilling, subsiteFrozen, subsiteEff, subsiteFloor, subsiteEligible, subsiteSnap) {
 		return nil
@@ -881,9 +917,29 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 		"service.openai_gateway",
 	)
 	if shouldRecordZeroOutputDiagnosticAfterBilling(billingErr) {
-		recordZeroOutputDiagnosticIfEligible(ctx, s.usageLogRepo, usageLog, account, result.ClientDisconnect, result.UpstreamTerminalEvent, hasNonTokenOutput, nonBillableUpstreamError, zeroOutputBillingWaived)
+		recordZeroOutputDiagnosticWithMeta(ctx, s.usageLogRepo, usageLog, account, result.ClientDisconnect, result.UpstreamTerminalEvent, hasNonTokenOutput, nonBillableUpstreamError, zeroOutputBillingWaived, zeroOutputDiagnosticMeta{
+			Snapshot:     zoSnap,
+			Decision:     zoDecision,
+			PreWaiveCost: preWaiveDiagCost,
+		})
 	}
 	return billingErr
+}
+
+// shouldWaiveEmptyResponsesDisconnect keeps the fork's built-in zero-output
+// behavior for an empty Responses client disconnect: refund the hold and leave
+// no usage row. An explicit per-account policy, or a non-default global policy,
+// opts back into the upstream zero-output policy engine instead of being
+// silently ignored.
+func (s *OpenAIGatewayService) shouldWaiveEmptyResponsesDisconnect(ctx context.Context, result *OpenAIForwardResult, account *Account, inboundEndpoint string) bool {
+	if !result.IsEmptyResponsesDisconnect(inboundEndpoint) {
+		return false
+	}
+	if AccountZeroOutputClientCancelPolicy(account) != ZeroOutputPolicyDefault {
+		return false
+	}
+	settings := s.settingService.GetZeroOutputBillingSettings(ctx)
+	return settings.DefaultPolicy == ZeroOutputPolicyBillAfterAccepted
 }
 
 // hasIdentifiedOpenAIResponsePricing 判断上游自报的响应模型是否可以作为计费基准，
