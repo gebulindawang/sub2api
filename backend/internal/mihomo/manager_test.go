@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -175,8 +176,14 @@ func TestOfficialKernelInstallation(t *testing.T) {
 	if os.Getenv("MIHOMO_INSTALL_SMOKE") != "1" {
 		t.Skip("set MIHOMO_INSTALL_SMOKE=1 to verify official download")
 	}
+	if runtime.GOOS != "linux" {
+		t.Skipf("the installer downloads and executes the Linux kernel build; current runtime is %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
 	m := New(t.TempDir())
 	t.Cleanup(m.Close)
+	if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
+		m.client.Transport = &githubTokenTransport{base: http.DefaultTransport, token: token}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	require.NoError(t, m.run(ctx, "install", saved{}))
@@ -259,6 +266,21 @@ func TestOfficialKernelInstallation(t *testing.T) {
 		startLegacy()
 		require.NoError(t, exec.CommandContext(ctx, "systemctl", "--user", "stop", unit).Run())
 	}
+}
+
+// githubTokenTransport uses an existing GitHub login for the release manifest
+// lookup without putting credentials into the production installer.
+type githubTokenTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t *githubTokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Host == "api.github.com" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Authorization", "Bearer "+t.token)
+	}
+	return t.base.RoundTrip(req)
 }
 
 func TestDisabledNodesAreExcludedFromRotation(t *testing.T) {
