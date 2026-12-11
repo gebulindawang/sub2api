@@ -901,8 +901,8 @@ func (m *Manager) start(ctx context.Context, path, secret string) error {
 	var owner *os.File
 	if m.managed {
 		var err error
-		owner, releaseOwner, err = lockHostOwner(m.dir)
-		if err != nil {
+		owner, releaseOwner, err = lockHostOwner(m.dir) //nolint:staticcheck // non-Linux stub always reports that managed kernels require Linux
+		if err != nil {                                 //nolint:staticcheck // non-Linux stub always reports that managed kernels require Linux
 			return err
 		}
 		defer releaseOwner()

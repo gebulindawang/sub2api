@@ -76,7 +76,7 @@ func callAliyunTranslateGeneral(ctx context.Context, client *openapi.Client, tex
 		ReqBodyType: dara.String("formData"),
 		BodyType:    dara.String("json"),
 	}, &openapiutil.OpenApiRequest{
-		Body: map[string]interface{}{
+		Body: map[string]any{
 			"FormatType":     "text",
 			"SourceLanguage": "zh",
 			"TargetLanguage": "en",

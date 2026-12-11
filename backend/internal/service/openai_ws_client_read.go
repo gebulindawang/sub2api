@@ -71,7 +71,7 @@ func (s *openAIWSClientSession) readFrames() {
 		default:
 			const reason = "too many pending websocket messages"
 			s.disconnect(NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, reason, nil))
-			_ = s.Conn.Close(coderws.StatusPolicyViolation, reason)
+			_ = s.Close(coderws.StatusPolicyViolation, reason)
 			return
 		}
 	}

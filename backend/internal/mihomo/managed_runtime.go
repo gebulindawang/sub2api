@@ -62,8 +62,8 @@ func (m *Manager) lockConfiguration(ctx context.Context) (func(), error) {
 	if err := os.MkdirAll(m.dir, 0700); err != nil {
 		return nil, errors.New("managed directory unavailable")
 	}
-	unlock, err := lockHostConfiguration(ctx, filepath.Join(m.dir, "reload.lock"))
-	if err != nil {
+	unlock, err := lockHostConfiguration(ctx, filepath.Join(m.dir, "reload.lock")) //nolint:staticcheck // non-Linux stub always reports that managed kernels require Linux
+	if err != nil {                                                                //nolint:staticcheck // non-Linux stub always reports that managed kernels require Linux
 		return nil, err
 	}
 	next, err := m.readManagedSettings()
@@ -112,7 +112,7 @@ func (m *Manager) stopManaged(ctx context.Context) error {
 	if err != nil || pid <= 1 {
 		return errors.New("invalid managed owner")
 	}
-	if err := terminateManagedKernel(m.dir, pid); err != nil {
+	if err := terminateManagedKernel(m.dir, pid); err != nil { //nolint:staticcheck // non-Linux stub always reports that managed kernels require Linux
 		return err
 	}
 	for {

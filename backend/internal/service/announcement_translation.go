@@ -123,12 +123,12 @@ func translateAnnouncementText(ctx context.Context, translator AnnouncementTrans
 		if err != nil {
 			return "", err
 		}
-		result.WriteString(translated)
+		_, _ = result.WriteString(translated)
 		if runes[split] == '\n' {
-			result.WriteByte('\n')
+			_ = result.WriteByte('\n')
 			split++
 		} else {
-			result.WriteByte(' ')
+			_ = result.WriteByte(' ')
 		}
 		runes = runes[split:]
 	}
@@ -137,7 +137,7 @@ func translateAnnouncementText(ctx context.Context, translator AnnouncementTrans
 		if err != nil {
 			return "", err
 		}
-		result.WriteString(translated)
+		_, _ = result.WriteString(translated)
 	}
 	return result.String(), nil
 }
