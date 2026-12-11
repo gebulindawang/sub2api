@@ -2258,6 +2258,7 @@ func (s *GeminiMessagesCompatService) writeGeminiNativeUpstreamError(c *gin.Cont
 	if contentType == "" {
 		contentType = "application/json"
 	}
+	copySafeRetryAfterHeader(c, resp.Header)
 	MarkResponseCommitted(c)
 	c.Data(resp.StatusCode, contentType, sanitizeClientUpstreamErrorBodyForContext(c, resp.StatusCode, respBody))
 	if upstreamMsg == "" {

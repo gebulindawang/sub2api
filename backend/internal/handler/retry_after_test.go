@@ -448,9 +448,6 @@ func TestRetryAfterWhenTheRetryBudgetIsExhausted(t *testing.T) {
 			}
 		})
 		t.Run(name+": the upstream's own Retry-After wins", func(t *testing.T) {
-			if name == "gemini native" {
-				t.Skip("the Gemini native passthrough never forwarded the upstream Retry-After")
-			}
 			c, rec := retryAfterTestContext("/v1/messages")
 			exit(c, mk(503, true, http.Header{"Retry-After": []string{"7"}}))
 			require.Equal(t, "7", rec.Header().Get("Retry-After"))

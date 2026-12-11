@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -90,6 +91,41 @@ func TestGeminiNativeAdaptiveErrorDoesNotConvertOrRetry(t *testing.T) {
 				require.JSONEq(t, body, rec.Body.String())
 			}
 			require.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestGeminiNativePassthroughForwardsSafeRetryAfter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status     int
+		retryAfter string
+		wantAny    bool
+	}{
+		"seconds":         {status: http.StatusBadRequest, retryAfter: "12"},
+		"http date":       {status: http.StatusNotFound, retryAfter: time.Now().Add(30 * time.Second).UTC().Format(http.TimeFormat), wantAny: true},
+		"secret bearing":  {status: http.StatusBadRequest, retryAfter: "refresh_token=must-not-leak"},
+		"far future date": {status: http.StatusNotFound, retryAfter: time.Now().Add(30 * 24 * time.Hour).UTC().Format(http.TimeFormat)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := `{"error":{"code":` + strconv.Itoa(tc.status) + `,"message":"native failure","status":"FAILED_PRECONDITION"}}`
+			svc := &GeminiMessagesCompatService{cfg: &config.Config{}, httpUpstream: &geminiBridgeUpstream{do: func(req *http.Request) (*http.Response, error) {
+				headers := http.Header{"Content-Type": {"application/json"}}
+				if tc.retryAfter != "" {
+					headers.Set("Retry-After", tc.retryAfter)
+				}
+				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}}}
+			c, rec := geminiBridgeContext()
+			_, err := svc.ForwardNative(context.Background(), c, geminiBridgeAccount(APIProtocolAdaptive), "gemini-4-argon", "generateContent", false, []byte(nativeGeminiSearchRequest))
+			require.Error(t, err)
+			require.Equal(t, tc.status, rec.Code)
+			if name == "seconds" {
+				require.Equal(t, "12", rec.Header().Get("Retry-After"))
+			} else if tc.wantAny {
+				require.NotEmpty(t, rec.Header().Get("Retry-After"))
+			} else {
+				require.Empty(t, rec.Header().Get("Retry-After"))
+			}
 		})
 	}
 }
