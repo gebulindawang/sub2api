@@ -347,6 +347,21 @@ class EmptyCommitMetadataTests(unittest.TestCase):
         self.assertNotIn("missing-git-private-path", result.stdout + result.stderr)
         self.assertEqual(result.stderr, "")
 
+    def test_non_ascii_paths_are_scanned_in_staged_and_all_modes(self):
+        (self.repo / "tools").mkdir()
+        shutil.copyfile(SCANNER, self.repo / "tools" / "check_sensitive.py")
+        path = self.repo / "docs" / "运行说明.txt"
+        path.parent.mkdir()
+        path.write_text("safe heading\n", encoding="utf-8")
+        self.run_git("add", "--", path.relative_to(self.repo))
+
+        for arguments in ((), ("--all",)):
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*arguments)
+                self.assertEqual(result.returncode, 0, "non-ASCII path must not fail closed")
+                self.assertIn("check_sensitive: OK", result.stdout)
+                self.assertEqual(result.stderr, "")
+
     def test_real_commit_message_hook_rejects_sensitive_empty_commit(self):
         (self.repo / "tools").mkdir()
         shutil.copyfile(SCANNER, self.repo / "tools" / "check_sensitive.py")

@@ -15,6 +15,7 @@
     "typecheck": "tsc -p tsconfig.node.json && vue-tsc --noEmit",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:manifest": "node --test scripts/build-manifest.test.mjs",
     "test:coverage": "vitest run --coverage",
     "lint:fix": "eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts --fix"
   },

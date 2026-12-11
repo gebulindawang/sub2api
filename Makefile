@@ -27,7 +27,7 @@ release-spa: build-frontend build-backend verify-embed verify-spa
 # 运行测试（后端 + 前端）
 # Public repository guard. Run before every commit; CI runs the same script.
 sensitive:
-	@python tools/check_sensitive.py --all
+	@python3 tools/check_sensitive.py --all
 
 test: test-backend test-frontend
 
@@ -39,6 +39,7 @@ test-frontend: test-frontend-checks test-frontend-unit
 test-frontend-checks:
 	@pnpm --dir frontend run lint:check
 	@pnpm --dir frontend run typecheck
+	@pnpm --dir frontend run test:manifest
 	@pnpm --dir frontend exec vue-tsc -p dev/tsconfig.json --noEmit
 	@pnpm --dir frontend exec vitest run --config dev/vitest.config.ts
 

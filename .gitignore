@@ -182,6 +182,9 @@ scripts
 #openspec/
 code-reviews/
 AGENTS.md
+
+# macOS AppleDouble metadata can be regenerated in any directory.
+._*
 backend/cmd/server/server
 deploy/docker-compose.override.yml
 .gocache/

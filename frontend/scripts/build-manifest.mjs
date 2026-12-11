@@ -13,7 +13,7 @@
  */
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -24,6 +24,7 @@ export const PRODUCT = 'web-frontend'
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const REPO_ROOT = resolve(HERE, '../..')
 const MODES = new Set(['spa', 'ssr'])
+const FILESYSTEM_METADATA_NAMES = new Set(['.DS_Store', 'Thumbs.db', 'desktop.ini'])
 
 function sha256(buffer) {
   return createHash('sha256').update(buffer).digest('hex')
@@ -69,6 +70,18 @@ function walk(root, current = root, files = []) {
     else if (info.isFile()) files.push(relative(root, full).split(sep).join('/'))
   }
   return files
+}
+
+export function isFilesystemMetadata(path) {
+  const name = path.split('/').pop() || ''
+  return name.startsWith('._') || FILESYSTEM_METADATA_NAMES.has(name)
+}
+
+export function removeFilesystemMetadata(root) {
+  const base = resolve(root)
+  const removed = walk(base).filter(isFilesystemMetadata)
+  for (const path of removed) unlinkSync(join(base, path))
+  return removed
 }
 
 /** Stable JSON: object keys sorted at every level, so hashes never depend on insertion order. */
@@ -240,21 +253,24 @@ function runCli() {
   if (command === 'emit') {
     if (!args.dir) throw new Error('emit requires --dir')
     if (!args.mode) throw new Error('emit requires --mode spa|ssr')
+    const removed = removeFilesystemMetadata(args.dir)
     const manifest = createManifest({ dir: args.dir, mode: args.mode, version: args.version, commit: args.commit })
     const target = join(resolve(args.dir), MANIFEST_NAME)
     writeFileSync(target, `${JSON.stringify(manifest, null, 2)}\n`)
+    removed.push(...removeFilesystemMetadata(args.dir))
     if (args['copy-to']) {
       const copyTo = resolve(args['copy-to'])
       mkdirSync(dirname(copyTo), { recursive: true })
       copyFileSync(target, copyTo)
     }
-    printResult({ errors: [], warnings: [], manifest }, 'manifest emitted')
+    printResult({ errors: [], warnings: [], manifest }, `manifest emitted (pruned ${removed.length} metadata files)`)
     if (manifest.dirty) console.warn('warn: build produced from a dirty checkout')
     return
   }
 
   if (command === 'verify') {
     if (!args.dir) throw new Error('verify requires --dir')
+    const removed = removeFilesystemMetadata(args.dir)
     const result = verifyManifest(args.dir, {
       mode: args.mode,
       binary: args.binary,
@@ -263,6 +279,9 @@ function runCli() {
       allowCommitDrift: Boolean(args['allow-commit-drift']),
       strict: Boolean(args.strict),
     })
+    if (removed.length > 0) {
+      result.warnings.push(`pruned ${removed.length} filesystem metadata files from build output`)
+    }
     const ok = printResult(result, 'manifest verified')
     if (!ok) process.exit(1)
     return

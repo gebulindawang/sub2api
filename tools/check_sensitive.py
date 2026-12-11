@@ -9,16 +9,17 @@ synthetic fixtures require exact path and content hashes; infrastructure
 identifiers (hosts, IPs, relay domains) are checked in prose/config.
 
 Usage:
-    python tools/check_sensitive.py          # staged changes (pre-commit)
-    python tools/check_sensitive.py --all    # every tracked file
-    python tools/check_sensitive.py --message-file PATH  # commit-msg hook
-    python tools/check_sensitive.py --metadata-range BASE..HEAD  # new commits
+    python3 tools/check_sensitive.py          # staged changes (pre-commit)
+    python3 tools/check_sensitive.py --all    # every tracked file
+    python3 tools/check_sensitive.py --message-file PATH  # commit-msg hook
+    python3 tools/check_sensitive.py --metadata-range BASE..HEAD  # new commits
 """
 
 import io
 import argparse
 import hashlib
 import json
+import os
 from pathlib import PurePosixPath
 import re
 import subprocess
@@ -169,13 +170,22 @@ def _git(args):
     return _git_bytes(args).decode("utf-8", "replace")
 
 
+def _git_paths(args):
+    return [
+        os.fsdecode(path)
+        for path in _git_bytes(args).split(b"\0")
+        if path
+    ]
+
+
 def staged_files():
-    out = _git(["git", "diff", "--cached", "--name-only", "--diff-filter=ACMRT"])
-    return [f for f in out.splitlines() if f.strip()]
+    return _git_paths([
+        "git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRT",
+    ])
 
 
 def tracked_files():
-    return [f for f in _git(["git", "ls-files"]).splitlines() if f.strip()]
+    return _git_paths(["git", "ls-files", "-z"])
 
 
 def staged_content(path):
@@ -207,7 +217,7 @@ def fixture_baseline(scan_all):
         except OSError as exc:
             raise ValueError("unable to read fixture baseline") from exc
     else:
-        tracked = _git(["git", "ls-files", "--", FIXTURE_ALLOWLIST_PATH]).splitlines()
+        tracked = _git_paths(["git", "ls-files", "-z", "--", FIXTURE_ALLOWLIST_PATH])
         if FIXTURE_ALLOWLIST_PATH not in tracked:
             return {}
         raw = staged_content(FIXTURE_ALLOWLIST_PATH)
