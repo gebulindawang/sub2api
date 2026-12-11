@@ -60,10 +60,10 @@ func setupUpdateStepUpRouter(t *testing.T, h updateStepUpHarness) (*gin.Engine, 
 	}
 	adminSvc := &updateStepUpAdminStub{target: target}
 
-	actorRepo := &totpDemotionActorRepo{actor: &service.User{ID: 41, Role: service.RoleAdmin, Status: service.StatusActive, TotpEnabled: h.actorTotp}}
+	actorRepo := &totpDemotionActorRepo{actor: &service.User{ID: 1, Role: service.RoleAdmin, Status: service.StatusActive, TotpEnabled: h.actorTotp}}
 	cache := &totpDemotionGrantCache{}
 	if h.grant {
-		cache.grantUserID = 41
+		cache.grantUserID = 1
 		cache.grantSession = "admin-session"
 	}
 	totpSvc := service.NewTotpService(actorRepo, nil, cache, nil, nil, nil)
@@ -77,7 +77,8 @@ func setupUpdateStepUpRouter(t *testing.T, h updateStepUpHarness) (*gin.Engine, 
 
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 41})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1})
+		c.Set(string(middleware.ContextKeyUserRole), service.RoleAdmin)
 		c.Set(middleware.ContextKeySessionID, "admin-session")
 		if h.adminAPIKey {
 			c.Set("auth_method", service.AuditAuthMethodAdminAPIKey)

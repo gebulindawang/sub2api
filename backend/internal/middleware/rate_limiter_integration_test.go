@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +92,16 @@ func performRequest(router *gin.Engine) *httptest.ResponseRecorder {
 
 func startRedis(t *testing.T, ctx context.Context) *redis.Client {
 	t.Helper()
+	if addr := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR")); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 5})
+		require.NoError(t, rdb.FlushDB(ctx).Err())
+		require.NoError(t, rdb.Ping(ctx).Err())
+		t.Cleanup(func() {
+			_ = rdb.FlushDB(context.Background()).Err()
+			_ = rdb.Close()
+		})
+		return rdb
+	}
 	ensureDockerAvailable(t)
 
 	redisContainer, err := tcredis.Run(ctx, redisImageTag)
@@ -122,7 +133,7 @@ func ensureDockerAvailable(t *testing.T) {
 	if dockerAvailable() {
 		return
 	}
-	t.Skip("Docker 未启用，跳过依赖 testcontainers 的集成测试")
+	t.Skip("Docker 未启用，且未设置 SUB2API_TEST_REDIS_ADDR")
 }
 
 func dockerAvailable() bool {

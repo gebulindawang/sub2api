@@ -75,6 +75,9 @@ func ticketPostgres(t *testing.T) (*sql.DB, *service.TicketService, context.Cont
 			require.NoError(t, err)
 		}
 	}
+	_, err = db.ExecContext(ctx, `ALTER TABLE users ADD COLUMN subsite_id BIGINT;
+		ALTER TABLE support_tickets ADD COLUMN subsite_id BIGINT;`)
+	require.NoError(t, err)
 	repo := NewTicketRepository(db)
 	return db, service.NewTicketService(repo, &ticketPostgresUsers{db: db}), ctx
 }

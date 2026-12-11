@@ -78,7 +78,7 @@ func TestUsageHandler_GetZeroOutputDiagnostic(t *testing.T) {
 		r := gin.New()
 		r.GET("/api/v1/admin/usage/:id/zero-output-diagnostic", func(c *gin.Context) {
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 2})
-			c.Set(string(middleware.ContextKeyUserRole), service.RoleAdmin)
+			c.Set(string(middleware.ContextKeyUserRole), service.RoleObserver)
 			h.GetZeroOutputDiagnostic(c)
 		})
 

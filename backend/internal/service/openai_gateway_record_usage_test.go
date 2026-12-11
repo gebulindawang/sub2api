@@ -219,11 +219,15 @@ func i64p(v int64) *int64 {
 	return &v
 }
 
-func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository, rateRepo UserGroupRateRepository) *OpenAIGatewayService {
+func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo UserRepository, subRepo UserSubscriptionRepository, rateRepo UserGroupRateRepository, accountRepo ...AccountRepository) *OpenAIGatewayService {
 	cfg := &config.Config{}
 	cfg.Default.RateMultiplier = 1.1
+	var accounts AccountRepository
+	if len(accountRepo) > 0 {
+		accounts = accountRepo[0]
+	}
 	svc := NewOpenAIGatewayService(
-		nil,
+		accounts,
 		usageRepo,
 		nil,
 		userRepo,
@@ -253,6 +257,7 @@ func newOpenAIRecordUsageServiceForTest(usageRepo UsageLogRepository, userRepo U
 		nil,
 		"service.openai_gateway.test",
 	)
+	svc.StopOpenAICodexTicketHarvester()
 	return svc
 }
 
@@ -1434,9 +1439,9 @@ func TestOpenAIGatewayServiceRecordUsage_SparkShadowUsesCurrentParentBillingSett
 				&openAIRecordUsageUserRepoStub{},
 				&openAIRecordUsageSubRepoStub{},
 				nil,
+				accountRepo,
 			)
 			swapInOpenAILadderCatalog(t, svc)
-			svc.accountRepo = accountRepo
 			parentID := int64(4016)
 
 			err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
@@ -3153,17 +3158,17 @@ func TestOpenAIGatewayServiceRecordUsage_CodexDefaultEchoKeepsFastBilling(t *tes
 
 func TestOpenAIGatewayServiceRecordUsage_ShadowUsesParentCredentialTierContract(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	parentID := int64(9001)
+	accountRepo := &openAIRecordUsageAccountRepoStub{account: &Account{
+		ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+	}}
 	svc := newOpenAIRecordUsageServiceForTest(
 		usageRepo,
 		&openAIRecordUsageUserRepoStub{},
 		&openAIRecordUsageSubRepoStub{},
 		nil,
+		accountRepo,
 	)
-	parentID := int64(9001)
-	accountRepo := &openAIRecordUsageAccountRepoStub{account: &Account{
-		ID: parentID, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
-	}}
-	svc.accountRepo = accountRepo
 	serviceTier := "priority"
 	tokens := UsageTokens{InputTokens: 100, OutputTokens: 50}
 

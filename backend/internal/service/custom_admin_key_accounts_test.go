@@ -179,6 +179,10 @@ func (*scopedAdminWriteTestGroups) GetByID(_ context.Context, id int64) (*Group,
 	return &Group{ID: id}, nil
 }
 
+func (g *scopedAdminWriteTestGroups) GetByIDLite(ctx context.Context, id int64) (*Group, error) {
+	return g.GetByID(ctx, id)
+}
+
 func TestScopedAdminWriteEnforcesScopeAndAtomicCreate(t *testing.T) {
 	login, db := scopedAdminAccountTestDB(t)
 	_, err := db.Exec(`CREATE TABLE account_groups(account_id BIGINT,group_id BIGINT);

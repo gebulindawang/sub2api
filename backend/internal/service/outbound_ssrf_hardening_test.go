@@ -246,7 +246,8 @@ func TestCNProbesAndAccountTest_ForcePublicHostsOnlyAndRedirectsDisabled(t *test
 			Platform: PlatformDeepseek,
 			Type:     AccountTypeAPIKey,
 			Credentials: map[string]any{
-				"api_key": "test-key-must-not-leak",
+				"api_key":  "test-key-must-not-leak",
+				"base_url": "https://1.1.1.1",
 			},
 		}
 		res, err := svc.QueryBalanceForAccount(context.Background(), acc)
@@ -275,7 +276,7 @@ func TestCNProbesAndAccountTest_ForcePublicHostsOnlyAndRedirectsDisabled(t *test
 			Credentials: map[string]any{
 				"api_key":      "test-key-must-not-leak",
 				"account_mode": AccountModeCoding,
-				"base_url":     "https://api.kimi.com/coding",
+				"base_url":     "https://1.1.1.1/api.kimi.com/coding",
 			},
 		}
 		res, err := svc.QueryUsageForAccount(context.Background(), acc)

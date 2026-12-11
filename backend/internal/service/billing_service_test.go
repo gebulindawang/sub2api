@@ -1595,7 +1595,10 @@ func TestCacheCreationSplitPricingSafety(t *testing.T) {
 				}
 				stats := calculateTokenStatsCost(statsPricing, tokens)
 				require.NotNil(t, stats)
-				require.InDelta(t, cost, *stats, 1e-12)
+				// Different floating-point operation orders can differ by a few ULPs
+				// at the synthetic maximum token count.
+				tolerance := math.Max(1e-12, 2*(math.Nextafter(cost, math.Inf(1))-cost))
+				require.InDelta(t, cost, *stats, tolerance)
 			}
 		}
 	}

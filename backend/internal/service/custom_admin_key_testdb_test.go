@@ -6,12 +6,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	dbent "github.com/Wei-Shaw/sub2api/ent"
-	_ "github.com/lib/pq"
-	"github.com/stretchr/testify/require"
+	"net/url"
 	"os"
 	"testing"
 	"time"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	_ "github.com/lib/pq"
+	"github.com/stretchr/testify/require"
 )
 
 type scopedTestSQL interface {
@@ -37,7 +39,12 @@ func scopedAdminAccountTestDB(t *testing.T) (*scopedTestDB, *sql.DB) {
 	name := fmt.Sprintf("scoped_accounts_%d", time.Now().UnixNano())
 	_, err = base.Exec(`CREATE SCHEMA ` + name)
 	require.NoError(t, err)
-	db, err := sql.Open("postgres", dsn+" search_path="+name)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	query := u.Query()
+	query.Set("search_path", name)
+	u.RawQuery = query.Encode()
+	db, err := sql.Open("postgres", u.String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close(); _, _ = base.Exec(`DROP SCHEMA ` + name + ` CASCADE`); _ = base.Close() })
 	_, err = db.Exec(`CREATE TABLE accounts(id BIGSERIAL PRIMARY KEY,name TEXT DEFAULT '',platform TEXT DEFAULT 'openai',type TEXT DEFAULT 'oauth',credentials JSONB DEFAULT '{}',status TEXT DEFAULT 'active',schedulable BOOLEAN DEFAULT true,error_message TEXT,temp_unschedulable_until TIMESTAMPTZ,temp_unschedulable_reason TEXT,deleted_at TIMESTAMPTZ,parent_account_id BIGINT,proxy_id BIGINT,expires_at TIMESTAMPTZ,updated_at TIMESTAMPTZ DEFAULT NOW());

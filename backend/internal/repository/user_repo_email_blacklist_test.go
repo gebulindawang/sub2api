@@ -24,8 +24,8 @@ func TestUserRepository_BatchDisableUsers_DoesNotQueryDeadMCPOAuthTable(t *testi
 	repo := &userRepository{client: client, sql: db}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery(`(?s)UPDATE users SET status = \$1, updated_at = NOW\(\)\s+WHERE id = ANY\(\$2\) AND deleted_at IS NULL AND role <> \$3 AND status <> \$1\s+RETURNING id`).
-		WithArgs(service.StatusDisabled, pq.Array([]int64{42, 7}), service.RoleAdmin).
+	mock.ExpectQuery(`(?s)UPDATE users SET status = \$1, updated_at = NOW\(\)\s+WHERE id = ANY\(\$2\) AND deleted_at IS NULL AND role NOT IN \(\$3, \$4\) AND status <> \$1\s+RETURNING id`).
+		WithArgs(service.StatusDisabled, pq.Array([]int64{42, 7}), service.RoleAdmin, service.RoleObserver).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)).AddRow(int64(7)))
 	mock.ExpectCommit()
 

@@ -66,7 +66,6 @@ func TestReadSSELineLimited_BoundsMemoryAndAllows10MBBase64(t *testing.T) {
 
 func TestAccountTestService_BoundedBodyAndSSELineLimit(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	// 1. readAccountTestBodyLimited rejects oversized JSON bodies without OOM.
 	oversized := bytes.NewReader(bytes.Repeat([]byte("a"), 1024))
@@ -101,7 +100,6 @@ func TestAccountTestService_BoundedBodyAndSSELineLimit(t *testing.T) {
 
 func TestCollectStreamToNonStreamingEnforcesTotalByteLimit(t *testing.T) {
 	t.Parallel()
-	gin.SetMode(gin.TestMode)
 
 	// 1. collectGeminiSSEObservedWithLimits aborts once total bytes exceed maxTotalBytes
 	// even when every individual SSE event is far smaller than maxLineSize.

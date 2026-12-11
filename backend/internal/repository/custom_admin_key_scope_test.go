@@ -85,8 +85,7 @@ func TestScopedAdminAccountListPostgresRulesAndPagination(t *testing.T) {
 	schema := fmt.Sprintf("scoped_list_test_%d", time.Now().UnixNano())
 	_, err = base.Exec(`CREATE SCHEMA ` + schema)
 	require.NoError(t, err)
-	db, err := sql.Open("postgres", dsn+" search_path="+schema)
-	require.NoError(t, err)
+	db := scopedAdminTestDBWithSearchPath(t, dsn, schema)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	t.Cleanup(func() {
 		_ = client.Close()
@@ -97,7 +96,7 @@ func TestScopedAdminAccountListPostgresRulesAndPagination(t *testing.T) {
 	_, err = db.Exec(`CREATE TABLE accounts (
 		id BIGINT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', notes TEXT, platform TEXT NOT NULL,
 		type TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', schedulable BOOLEAN NOT NULL DEFAULT true,
-		concurrency INT NOT NULL DEFAULT 1, priority INT NOT NULL DEFAULT 1, credentials JSONB DEFAULT '{}', deleted_at TIMESTAMPTZ
+		concurrency INT NOT NULL DEFAULT 1, priority INT NOT NULL DEFAULT 1, credentials JSONB DEFAULT '{}', deleted_at TIMESTAMPTZ, subsite_id BIGINT
 	);
 	CREATE TABLE account_groups(account_id BIGINT, group_id BIGINT, priority INT DEFAULT 50, created_at TIMESTAMPTZ DEFAULT NOW());
 	INSERT INTO accounts(id,platform,type) VALUES
@@ -177,7 +176,9 @@ func TestScopedAdminCodexCandidatesUseCredentialWriteScope(t *testing.T) {
  (3,'openai','apikey','{}'),(4,'anthropic','oauth','{}'),(5,'openai','oauth','{}'),(6,'openai','oauth','{}');
  INSERT INTO account_groups VALUES(1,1),(1,2),(2,2),(3,1),(4,1),(6,1);
  UPDATE accounts SET deleted_at=NOW() WHERE id=6;
- UPDATE accounts SET credentials='{"access_token":"inside"}';`)
+ UPDATE accounts SET credentials='{"access_token":"inside"}';
+ ALTER TABLE accounts ADD COLUMN subsite_id BIGINT;
+ ALTER TABLE accounts ADD COLUMN credentials_cipher TEXT;`)
 	require.NoError(t, err)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	repo := newAccountRepositoryWithSQL(client, db, nil)
@@ -211,7 +212,9 @@ func TestScopedAdminCodexCandidatesMatchIdentityWithoutLoadingUnrelatedCredentia
  (5,'openai','oauth','{"email":" Test@Example.COM ","access_token":"email-only"}'),
  (6,'openai','oauth','{"chatgpt_account_id":"elsewhere","chatgpt_user_id":"member","email":"test@example.com","access_token":"different-workspace"}'),
  (7,'openai','oauth','{"chatgpt_account_id":123.00,"chatgpt_user_id":9007199254740993,"access_token":"numeric-legacy"}');
- INSERT INTO accounts SELECT id,'openai','oauth',jsonb_build_object('access_token','unrelated-'||id,'refresh_token',repeat('x',8192)),NULL FROM generate_series(100,1100) AS id;`)
+ INSERT INTO accounts SELECT id,'openai','oauth',jsonb_build_object('access_token','unrelated-'||id,'refresh_token',repeat('x',8192)),NULL FROM generate_series(100,1100) AS id;
+ ALTER TABLE accounts ADD COLUMN subsite_id BIGINT;
+ ALTER TABLE accounts ADD COLUMN credentials_cipher TEXT;`)
 	require.NoError(t, err)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	repo := newAccountRepositoryWithSQL(client, db, nil)

@@ -46,6 +46,16 @@ func TestAuthRegisterRateLimitThresholdHitReturns429(t *testing.T) {
 
 func startAuthRouteRedis(t *testing.T, ctx context.Context) *redis.Client {
 	t.Helper()
+	if addr := strings.TrimSpace(os.Getenv("SUB2API_TEST_REDIS_ADDR")); addr != "" {
+		rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 6})
+		require.NoError(t, rdb.FlushDB(ctx).Err())
+		require.NoError(t, rdb.Ping(ctx).Err())
+		t.Cleanup(func() {
+			_ = rdb.FlushDB(context.Background()).Err()
+			_ = rdb.Close()
+		})
+		return rdb
+	}
 	ensureAuthRouteDockerAvailable(t)
 
 	redisContainer, err := tcredis.Run(ctx, authRouteRedisImageTag)
@@ -75,7 +85,7 @@ func ensureAuthRouteDockerAvailable(t *testing.T) {
 	if authRouteDockerAvailable() {
 		return
 	}
-	t.Skip("Docker 未启用，跳过认证限流集成测试")
+	t.Skip("Docker 未启用，且未设置 SUB2API_TEST_REDIS_ADDR")
 }
 
 func authRouteDockerAvailable() bool {

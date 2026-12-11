@@ -6,21 +6,45 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/migrations"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 )
 
-// Same disposable PostgreSQL/testcontainers convention as repository's CI suite;
-// no external DSN is accepted, so this cannot accidentally target a live store.
-func TestSmallRetentionPostgresStore(t *testing.T) {
+func openSmallRetentionTestDB(t *testing.T, ctx context.Context) *sql.DB {
+	t.Helper()
+	dsn := strings.TrimSpace(os.Getenv("SUB2API_CAPTURE_TEST_DSN"))
+	if dsn != "" {
+		u, err := url.Parse(dsn)
+		require.NoError(t, err)
+		require.Contains(t, []string{"127.0.0.1", "localhost", "::1"}, u.Hostname(), "capture integration requires a loopback database")
+		admin, err := sql.Open("postgres", dsn)
+		require.NoError(t, err)
+		schema := fmt.Sprintf("capture_retention_%d", time.Now().UnixNano())
+		_, err = admin.ExecContext(ctx, "CREATE SCHEMA "+pq.QuoteIdentifier(schema))
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, _ = admin.ExecContext(context.Background(), "DROP SCHEMA "+pq.QuoteIdentifier(schema)+" CASCADE")
+			_ = admin.Close()
+		})
+		query := u.Query()
+		query.Set("search_path", schema)
+		u.RawQuery = query.Encode()
+		db, err := sql.Open("postgres", u.String())
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		return db
+	}
+
 	probe, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	err := exec.CommandContext(probe, "docker", "info").Run()
 	cancel()
@@ -30,23 +54,31 @@ func TestSmallRetentionPostgresStore(t *testing.T) {
 		}
 		t.Skip("Docker unavailable; PostgreSQL integration runs in CI")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	image := os.Getenv("SUB2API_TEST_POSTGRES_IMAGE")
 	if image == "" {
 		image = "postgres:18.1-alpine3.23"
 	}
 	container, err := tcpostgres.Run(ctx, image, tcpostgres.WithDatabase("small_retention_fixture"), tcpostgres.WithUsername("postgres"), tcpostgres.WithPassword("postgres"), tcpostgres.BasicWaitStrategies())
 	require.NoError(t, err)
-	defer func() { require.NoError(t, container.Terminate(context.Background())) }()
-	dsn, err := container.ConnectionString(ctx, "sslmode=disable", "TimeZone=UTC")
+	t.Cleanup(func() { require.NoError(t, container.Terminate(context.Background())) })
+	dsn, err = container.ConnectionString(ctx, "sslmode=disable", "TimeZone=UTC")
 	require.NoError(t, err)
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, db.Close()) }()
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	return db
+}
+
+// Same disposable PostgreSQL/testcontainers convention as repository's CI suite.
+// A local opt-in uses an isolated schema in an explicitly supplied loopback DB.
+func TestSmallRetentionPostgresStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	db := openSmallRetentionTestDB(t, ctx)
 	db.SetMaxOpenConns(8)
 	db.SetMaxIdleConns(8)
 	store := &SmallStore{DB: db}
+	var err error
 	for _, filename := range []string{"319_small_request_retention.sql", "320_small_request_retention_occurrences.sql"} {
 		if filename == "320_small_request_retention_occurrences.sql" {
 			require.False(t, store.Ready(ctx), "capture must remain off until the occurrence migration exists")

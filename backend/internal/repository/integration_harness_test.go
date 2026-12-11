@@ -35,9 +35,12 @@ const (
 )
 
 // externalPostgresDSNEnv points the suite at an already running PostgreSQL so it
-// can run on machines without a container runtime. Redis is not started in that
-// mode: tests that need it (testRedis) are skipped.
+// can run on machines without a container runtime.
 const externalPostgresDSNEnv = "SUB2API_TEST_POSTGRES_DSN"
+
+// externalRedisAddrEnv is the matching opt-in for an already running Redis.
+// Without it, external PostgreSQL mode still skips tests that need Redis.
+const externalRedisAddrEnv = "SUB2API_TEST_REDIS_ADDR"
 
 var (
 	integrationDB        *sql.DB
@@ -165,6 +168,16 @@ func runWithExternalPostgres(ctx context.Context, m *testing.M, dsn string) int 
 	integrationDB = db
 	integrationEntClient = dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	defer func() { _ = integrationEntClient.Close() }()
+	if addr := strings.TrimSpace(os.Getenv(externalRedisAddrEnv)); addr != "" {
+		integrationRedis = redisclient.NewClient(&redisclient.Options{Addr: addr})
+		if err := integrationRedis.Ping(ctx).Err(); err != nil {
+			log.Printf("failed to ping external redis: %v", err)
+			_ = integrationRedis.Close()
+			integrationRedis = nil
+			return 1
+		}
+		defer func() { _ = integrationRedis.Close() }()
+	}
 	return m.Run()
 }
 
@@ -282,7 +295,7 @@ func testEntSQLTx(t *testing.T) (*dbent.Client, *sql.Tx) {
 func testRedis(t *testing.T) *redisclient.Client {
 	t.Helper()
 	if integrationRedis == nil {
-		t.Skip("redis is not available (external postgres mode)")
+		t.Skip("redis is not available (set SUB2API_TEST_REDIS_ADDR in external postgres mode)")
 	}
 
 	prefix := fmt.Sprintf(

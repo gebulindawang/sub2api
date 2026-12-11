@@ -249,9 +249,10 @@ func TestAdminService_CreateUser_AdminSkipsDefaultPlatformQuotas(t *testing.T) {
 	}
 
 	user, err := svc.CreateUser(context.Background(), &CreateUserInput{
-		Email:    "admin@example.test",
-		Password: "strong-pass",
-		Role:     RoleAdmin,
+		Email:        "admin@example.test",
+		Password:     "strong-pass",
+		Role:         RoleAdmin,
+		ActorAdminID: PrimaryAdminUserID,
 	})
 
 	require.NoError(t, err)

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,9 +17,6 @@ import (
 )
 
 func TestCollectionWithOfficialKernel(t *testing.T) {
-	if os.Getenv("MIHOMO_INSTALL_SMOKE") != "1" {
-		t.Skip("opt-in official kernel download")
-	}
 	fake := func(name string) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect {
@@ -61,13 +57,12 @@ func TestCollectionWithOfficialKernel(t *testing.T) {
 		require.NoError(t, err)
 		return map[string]any{"name": name, "type": "http", "server": u.Hostname(), "port": port}
 	}
-	m := New(t.TempDir())
-	defer m.Close()
-	// The opt-in smoke test downloads a release asset before local probes.
+	m := officialKernelManager(t)
+	// The opt-in smoke test downloads a release asset before local probes unless
+	// MIHOMO_KERNEL_BINARY supplies the same official binary for an offline run.
 	m.client.Timeout = 90 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	require.NoError(t, m.run(ctx, "install", saved{}))
 	require.NoError(t, m.run(ctx, "start", saved{UseOnce: true, Nodes: []map[string]any{node("first", first.URL), node("second", second.URL)}}))
 	c, err := BeginCollection(ctx, Endpoint)
 	require.NoError(t, err)

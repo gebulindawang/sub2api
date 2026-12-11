@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,18 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
 )
+
+func scopedAdminTestDBWithSearchPath(t *testing.T, dsn, schema string) *sql.DB {
+	t.Helper()
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+	query := u.Query()
+	query.Set("search_path", schema)
+	u.RawQuery = query.Encode()
+	db, err := sql.Open("postgres", u.String())
+	require.NoError(t, err)
+	return db
+}
 
 // 只使用显式指定的隔离测试数据库，每次创建并清理独立 schema。
 func scopedAdminKeyTestDB(t *testing.T) *sql.DB {
@@ -28,8 +41,7 @@ func scopedAdminKeyTestDB(t *testing.T) *sql.DB {
 	schema := fmt.Sprintf("scoped_admin_test_%d", time.Now().UnixNano())
 	_, err = base.Exec(`CREATE SCHEMA ` + schema)
 	require.NoError(t, err)
-	db, err := sql.Open("postgres", dsn+" search_path="+schema)
-	require.NoError(t, err)
+	db := scopedAdminTestDBWithSearchPath(t, dsn, schema)
 	t.Cleanup(func() {
 		_ = db.Close()
 		_, _ = base.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)

@@ -40,11 +40,11 @@ func setupCreateUserStepUpRouter(t *testing.T, h createStepUpHarness) (*gin.Engi
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	actorRepo := &globalTotpActorRepo{actor: &service.User{
-		ID: 42, Role: service.RoleAdmin, Status: service.StatusActive, TotpEnabled: true,
+		ID: 1, Role: service.RoleAdmin, Status: service.StatusActive, TotpEnabled: true,
 	}}
 	cache := &globalTotpGrantCache{grants: map[globalTotpGrantKey]bool{}}
 	if h.grant {
-		require.NoError(t, cache.SetStepUpGrant(context.Background(), 42, "stepup-session", service.FactorTOTP, service.StepUpGrantTTL))
+		require.NoError(t, cache.SetStepUpGrant(context.Background(), 1, "stepup-session", service.FactorTOTP, service.StepUpGrantTTL))
 	}
 	settings := service.NewSettingService(&settingHandlerRepoStub{values: map[string]string{
 		service.SettingKeyTotpEnabled:   "true",
@@ -58,7 +58,8 @@ func setupCreateUserStepUpRouter(t *testing.T, h createStepUpHarness) (*gin.Engi
 
 	router := gin.New()
 	router.Use(func(c *gin.Context) {
-		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 42})
+		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 1})
+		c.Set(string(middleware.ContextKeyUserRole), service.RoleAdmin)
 		c.Set(middleware.ContextKeySessionID, "stepup-session")
 		if h.adminAPIKey {
 			c.Set("auth_method", service.AuditAuthMethodAdminAPIKey)

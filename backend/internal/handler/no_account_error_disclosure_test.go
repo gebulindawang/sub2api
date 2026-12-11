@@ -146,7 +146,7 @@ func TestGatewayHandlersKeepSelectionDiagnosticsOutOfClientResponses(t *testing.
 	require.NotEmpty(t, files)
 
 	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
+		if strings.HasPrefix(name, ".") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
