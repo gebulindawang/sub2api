@@ -70,6 +70,24 @@ func (s *gatewayModelsAccountRepoStub) ListSchedulableByGroupID(ctx context.Cont
 	return out, nil
 }
 
+func (s *gatewayModelsAccountRepoStub) ListSchedulableByGroupIDAndPlatforms(ctx context.Context, groupID int64, platforms []string) ([]service.Account, error) {
+	accounts, err := s.ListSchedulableByGroupID(ctx, groupID)
+	if err != nil || len(accounts) == 0 {
+		return accounts, err
+	}
+	allowed := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		allowed[platform] = struct{}{}
+	}
+	out := make([]service.Account, 0, len(accounts))
+	for _, account := range accounts {
+		if _, ok := allowed[account.Platform]; ok {
+			out = append(out, account)
+		}
+	}
+	return out, nil
+}
+
 func (s *gatewayModelsAccountRepoStub) ListByGroup(ctx context.Context, groupID int64) ([]service.Account, error) {
 	return s.ListSchedulableByGroupID(ctx, groupID)
 }
@@ -88,6 +106,7 @@ func newGatewayModelsHandlerForTest(repo service.AccountRepository) *GatewayHand
 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		),
+		geminiCompatService: service.NewGeminiMessagesCompatService(repo, nil, nil, nil, nil, nil, nil, nil, nil),
 	}
 }
 
@@ -1645,7 +1664,6 @@ func TestGatewayModels_GeminiGroupUsesAntigravityDefaultMappingWhenUnset(t *test
 
 // Codex 通过 /models?client_version= 走 CodexModels，同样应看到混合调度账号的 gemini-* 映射。
 func TestGatewayModels_CodexGeminiGroupListsAntigravityGeminiMappings(t *testing.T) {
-	t.Skip("upstream semantics (gemini group lists only gemini-platform + mixed antigravity gemini-* models) conflict with the fork's deliberate list-by-actual-accounts design in GatewayHandler.modelsForGroupID (gemini-labeled groups carrying OpenAI-type accounts must expose their mapped models); pending an explicit product decision before changing model listing")
 	gin.SetMode(gin.TestMode)
 
 	groupID := int64(24)

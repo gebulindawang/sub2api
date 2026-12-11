@@ -1764,6 +1764,11 @@ func (h *GatewayHandler) codexModelIDsForGroup(ctx context.Context, group *servi
 	}
 
 	availableModels := h.gatewayService.GetAvailableModels(ctx, groupID, platform)
+	if platform == service.PlatformGemini && h.geminiCompatService != nil {
+		if antigravityModels, err := h.geminiCompatService.AntigravityGeminiModelIDs(ctx, groupID, true); err == nil {
+			availableModels = mergeModelIDs(availableModels, antigravityModels)
+		}
+	}
 	fallbackModels := defaultCodexModelIDsForPlatform(platform)
 	if group.ModelAllowlistEnabled() {
 		return group.FilterModelsForListing(modelListingSource(platform, availableModels, fallbackModels))
