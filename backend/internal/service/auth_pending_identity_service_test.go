@@ -362,7 +362,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_IsIdempotentUnderConc
 }
 
 func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessionReference(t *testing.T) {
-	t.Skip("legacy NULL pending_auth_session_id rows only exist in production PostgreSQL history; sqlite unit schema rejects NULL")
+	t.Skip("sqlite unit schema cannot hold a NULL pending_auth_session_id; the PostgreSQL regression is TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessionReferencePostgres with SUB2API_TEST_POSTGRES_DSN")
 
 	svc, client := newAuthPendingIdentityServiceTestClient(t)
 	ctx := context.Background()
