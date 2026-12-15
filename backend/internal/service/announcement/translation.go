@@ -11,6 +11,7 @@ import (
 )
 
 var (
+	ErrAnnouncementTranslationConflict      = infraerrors.Conflict("ANNOUNCEMENT_TRANSLATION_CONFLICT", "The announcement changed during translation. Refresh and retry.")
 	ErrAnnouncementTranslationNotConfigured = infraerrors.ServiceUnavailable("ANNOUNCEMENT_TRANSLATION_NOT_CONFIGURED", "Configure the Aliyun translation credentials on the backend first")
 	ErrAnnouncementTranslationAccessDenied  = infraerrors.New(http.StatusBadGateway, "ANNOUNCEMENT_TRANSLATION_ACCESS_DENIED", "Check the Aliyun AccessKey and its machine translation permissions")
 	ErrAnnouncementTranslationUnavailable   = infraerrors.New(http.StatusBadGateway, "ANNOUNCEMENT_TRANSLATION_SERVICE_UNAVAILABLE", "Check whether Aliyun Machine Translation General Edition is active and available on the account")
@@ -66,17 +67,8 @@ func (s *AnnouncementService) ensureAnnouncementTranslation(ctx context.Context,
 // announcement so subsequent requests do not call the translation service.
 func (s *AnnouncementService) EnsureEnglishTranslations(ctx context.Context, items []UserAnnouncement) error {
 	for i := range items {
-		a := &items[i].Announcement
-		if a.TitleEN != "" && a.ContentEN != "" {
-			continue
-		}
-		if err := s.ensureAnnouncementTranslation(ctx, a); err != nil {
+		if err := s.backfillAnnouncementTranslation(ctx, &items[i].Announcement); err != nil {
 			return err
-		}
-		if a.TitleEN != "" || a.ContentEN != "" {
-			if err := s.announcementRepo.Update(ctx, a); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -89,19 +81,45 @@ func (s *AnnouncementService) EnsureTranslations(ctx context.Context, items []An
 		return nil
 	}
 	for i := range items {
-		a := &items[i]
-		if a.TitleEN != "" && a.ContentEN != "" {
-			continue
-		}
-		if err := s.ensureAnnouncementTranslation(ctx, a); err != nil {
+		if err := s.backfillAnnouncementTranslation(ctx, &items[i]); err != nil {
 			return err
 		}
-		if a.TitleEN != "" || a.ContentEN != "" {
-			if err := s.announcementRepo.Update(ctx, a); err != nil {
-				return err
-			}
-		}
 	}
+	return nil
+}
+
+func (s *AnnouncementService) backfillAnnouncementTranslation(ctx context.Context, a *Announcement) error {
+	if a.TitleEN != "" && a.ContentEN != "" {
+		return nil
+	}
+	translated := *a
+	if err := s.ensureAnnouncementTranslation(ctx, &translated); err != nil {
+		return err
+	}
+	if translated.TitleEN == a.TitleEN && translated.ContentEN == a.ContentEN {
+		return nil
+	}
+	applied, err := s.announcementRepo.BackfillEnglishTranslations(ctx, &translated)
+	if err != nil {
+		return err
+	}
+	if !applied {
+		current, err := s.announcementRepo.GetByID(ctx, a.ID)
+		if err != nil {
+			return err
+		}
+		scope := AnnouncementActiveScope{}
+		if a.SubsiteID != nil {
+			scope.SubsiteID = *a.SubsiteID
+		}
+		if !MatchesScope(scope, *current) {
+			return ErrAnnouncementNotFound
+		}
+		// Visibility or source text may have changed. The caller must reload
+		// and repeat its eligibility checks before returning this announcement.
+		return ErrAnnouncementTranslationConflict
+	}
+	a.TitleEN, a.ContentEN = translated.TitleEN, translated.ContentEN
 	return nil
 }
 

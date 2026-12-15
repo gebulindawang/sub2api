@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"net/http"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -9,7 +10,8 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// BackendModeUserGuard blocks non-admin users from accessing user routes when backend mode is enabled.
+// BackendModeUserGuard restricts user routes in backend mode. Observers may
+// read their own identity through the exact authenticated GET route.
 // Must be placed AFTER JWT auth middleware so that the user role is available in context.
 func BackendModeUserGuard(settingService *service.SettingService) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -18,7 +20,7 @@ func BackendModeUserGuard(settingService *service.SettingService) gin.HandlerFun
 			return
 		}
 		role, _ := GetUserRoleFromContext(c)
-		if role == "admin" {
+		if role == service.RoleAdmin || (role == service.RoleObserver && c.Request.Method == http.MethodGet && c.FullPath() == "/api/v1/auth/me") {
 			c.Next()
 			return
 		}

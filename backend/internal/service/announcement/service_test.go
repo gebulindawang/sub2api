@@ -33,6 +33,11 @@ func (s *announcementRepoStub) Update(_ context.Context, a *Announcement) error 
 	return nil
 }
 
+func (s *announcementRepoStub) BackfillEnglishTranslations(_ context.Context, a *Announcement) (bool, error) {
+	s.item = a
+	return true, nil
+}
+
 func (*announcementRepoStub) Delete(context.Context, int64) error {
 	return nil
 }

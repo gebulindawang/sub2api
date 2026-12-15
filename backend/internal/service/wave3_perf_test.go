@@ -37,6 +37,10 @@ func (s *announcementRepoStub) Update(_ context.Context, a *announcement.Announc
 	return nil
 }
 
+func (s *announcementRepoStub) BackfillEnglishTranslations(ctx context.Context, a *announcement.Announcement) (bool, error) {
+	return true, s.Update(ctx, a)
+}
+
 func (*announcementRepoStub) Delete(context.Context, int64) error { return nil }
 
 func (*announcementRepoStub) List(context.Context, pagination.PaginationParams, announcement.AnnouncementListFilters) ([]announcement.Announcement, *pagination.PaginationResult, error) {

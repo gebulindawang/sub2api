@@ -80,6 +80,9 @@ type AnnouncementRepository interface {
 	Create(ctx context.Context, a *Announcement) error
 	GetByID(ctx context.Context, id int64) (*Announcement, error)
 	Update(ctx context.Context, a *Announcement) error
+	// BackfillEnglishTranslations fills only empty English fields on the same site and business version.
+	// It returns the stored English fields in a, including another backfill's winning values.
+	BackfillEnglishTranslations(ctx context.Context, a *Announcement) (bool, error)
 	Delete(ctx context.Context, id int64) error
 
 	List(ctx context.Context, params pagination.PaginationParams, filters AnnouncementListFilters) ([]Announcement, *pagination.PaginationResult, error)

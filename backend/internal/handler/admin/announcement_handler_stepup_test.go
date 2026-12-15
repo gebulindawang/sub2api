@@ -49,6 +49,10 @@ func (r *announcementStepUpRepo) Update(_ context.Context, a *announcement.Annou
 	return nil
 }
 
+func (r *announcementStepUpRepo) BackfillEnglishTranslations(ctx context.Context, a *announcement.Announcement) (bool, error) {
+	return true, r.Update(ctx, a)
+}
+
 func (r *announcementStepUpRepo) Delete(context.Context, int64) error { return nil }
 
 func (r *announcementStepUpRepo) List(context.Context, pagination.PaginationParams, announcement.AnnouncementListFilters) ([]announcement.Announcement, *pagination.PaginationResult, error) {

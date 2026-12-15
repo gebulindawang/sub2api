@@ -439,3 +439,34 @@ func TestBackendModeAuthGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendModeObserverIdentityRouteBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, route, path string
+		want                      int
+	}{
+		{"exact identity", http.MethodGet, "/api/v1/auth/me", "/api/v1/auth/me?user_id=999", http.StatusOK},
+		{"identity write", http.MethodPost, "/api/v1/auth/me", "/api/v1/auth/me", http.StatusForbidden},
+		{"identity head", http.MethodHead, "/api/v1/auth/me", "/api/v1/auth/me", http.StatusForbidden},
+		{"profile read", http.MethodGet, "/api/v1/user/profile", "/api/v1/user/profile", http.StatusForbidden},
+		{"profile write", http.MethodPut, "/api/v1/user/profile", "/api/v1/user/profile", http.StatusForbidden},
+		{"admin write", http.MethodPost, "/api/v1/admin/users", "/api/v1/admin/users", http.StatusForbidden},
+		{"nested identity", http.MethodGet, "/api/v1/auth/me/extra", "/api/v1/auth/me/extra", http.StatusForbidden},
+		{"prefixed lookalike", http.MethodGet, "/other/api/v1/auth/me", "/other/api/v1/auth/me", http.StatusForbidden},
+		{"parameter lookalike", http.MethodGet, "/api/v1/auth/:field", "/api/v1/auth/me", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(gin.TestMode)
+			settings := newBackendModeSettingService(t, "true")
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				c.Set(string(ContextKeyUserRole), service.RoleObserver)
+				c.Next()
+			}, BackendModeUserGuard(settings))
+			router.Handle(tc.method, tc.route, func(c *gin.Context) { c.Status(http.StatusOK) })
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, httptest.NewRequest(tc.method, tc.path, nil))
+			require.Equal(t, tc.want, response.Code)
+		})
+	}
+}

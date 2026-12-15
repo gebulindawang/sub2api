@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -141,6 +142,27 @@ func (r *announcementRepository) Update(ctx context.Context, a *service.Announce
 		return translatePersistenceError(err, service.ErrAnnouncementNotFound, nil)
 	}
 	return nil
+}
+
+// BackfillEnglishTranslations keeps read-time translation independent of edits,
+// publishing and archiving. updated_at remains the business mutation version so
+// concurrent backfills can reuse the first stored translation.
+func (r *announcementRepository) BackfillEnglishTranslations(ctx context.Context, a *service.Announcement) (bool, error) {
+	var subsiteID any
+	if a.SubsiteID != nil && *a.SubsiteID > 0 {
+		subsiteID = *a.SubsiteID
+	}
+	const query = `UPDATE announcements
+        SET title_en = CASE WHEN COALESCE(title_en, '') = '' THEN $4 ELSE title_en END,
+            content_en = CASE WHEN COALESCE(content_en, '') = '' THEN $5 ELSE content_en END
+        WHERE id = $1 AND subsite_id IS NOT DISTINCT FROM $2 AND updated_at = $3
+        RETURNING title_en, content_en`
+	err := scanSingleRow(ctx, clientFromContext(ctx, r.client), query,
+		[]any{a.ID, subsiteID, a.UpdatedAt, a.TitleEN, a.ContentEN}, &a.TitleEN, &a.ContentEN)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (r *announcementRepository) Delete(ctx context.Context, id int64) error {
