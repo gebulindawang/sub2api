@@ -110,11 +110,12 @@ func TestUpstreamChannelReadsAreSecretFreeWhileWritesAndRevealAreGated(t *testin
 }
 
 // 页面加载用的批量只读聚合即使实现成 POST，也不能被 mutating 规则误判成 step-up：
-// AccountsView 加载时会自动调用 today-stats/batch 与 usage/batch。
+// AccountsView 加载时会自动调用 today-stats/batch、usage/batch 与 cache-stats/batch。
 func TestReadOnlyBatchAggregatesAreSecretFree(t *testing.T) {
 	for _, path := range []string{
 		"/api/v1/admin/accounts/today-stats/batch",
 		"/api/v1/admin/accounts/usage/batch",
+		"/api/v1/admin/accounts/cache-stats/batch",
 	} {
 		resolved, ok := Resolve("POST", path)
 		if !ok {
@@ -123,11 +124,42 @@ func TestReadOnlyBatchAggregatesAreSecretFree(t *testing.T) {
 		if resolved.Class != ClassSecretFree || resolved.Reason != ReasonAccountUsageAggregate {
 			t.Fatalf("POST %s 应为 secret_free/%s，实际 %s/%s", path, ReasonAccountUsageAggregate, resolved.Class, resolved.Reason)
 		}
+		if IsMachineAllowlisted("POST", path) {
+			t.Fatalf("POST %s 不得进入机器白名单", path)
+		}
 		// 同一前缀的写操作仍必须要求 step-up。
 		write, ok := Resolve("POST", "/api/v1/admin/accounts/batch")
 		if !ok || write.Class != ClassStepUpRequired {
 			t.Fatalf("POST /api/v1/admin/accounts/batch 必须保持 step-up，实际 %+v", write)
 		}
+	}
+	billingPreview, ok := Resolve("POST", "/api/v1/admin/channels/billing-preview")
+	if !ok || billingPreview.Class != ClassSecretFree || billingPreview.Reason != ReasonChannelPricingConfig || IsStepUpRequired("POST", "/api/v1/admin/channels/billing-preview") {
+		t.Fatalf("POST /api/v1/admin/channels/billing-preview 应为 secret_free/%s，实际 %+v ok=%v", ReasonChannelPricingConfig, billingPreview, ok)
+	}
+	if IsMachineAllowlisted("POST", "/api/v1/admin/channels/billing-preview") {
+		t.Fatal("POST /api/v1/admin/channels/billing-preview 不得进入机器白名单")
+	}
+	pricingIntegrity, ok := Resolve("GET", "/api/v1/admin/channels/pricing/integrity")
+	if !ok || pricingIntegrity.Class != ClassSecretFree || IsStepUpRequired("GET", "/api/v1/admin/channels/pricing/integrity") {
+		t.Fatalf("GET /api/v1/admin/channels/pricing/integrity 应为 secret_free，实际 %+v ok=%v", pricingIntegrity, ok)
+	}
+	for _, mut := range []struct{ method, path string }{
+		{"POST", "/api/v1/admin/channels"},
+		{"PUT", "/api/v1/admin/channels/1"},
+		{"DELETE", "/api/v1/admin/channels/1"},
+	} {
+		w, ok := Resolve(mut.method, mut.path)
+		if !ok || w.Class != ClassStepUpRequired {
+			t.Fatalf("%s %s 必须保持 step-up，实际 %+v ok=%v", mut.method, mut.path, w, ok)
+		}
+	}
+	groupCacheSummary, ok := Resolve("GET", "/api/v1/admin/accounts/group-cache-summary")
+	if !ok || groupCacheSummary.Class != ClassSecretFree || IsStepUpRequired("GET", "/api/v1/admin/accounts/group-cache-summary") {
+		t.Fatalf("GET /api/v1/admin/accounts/group-cache-summary 应为 secret_free，实际 %+v ok=%v", groupCacheSummary, ok)
+	}
+	if IsMachineAllowlisted("GET", "/api/v1/admin/accounts/group-cache-summary") {
+		t.Fatal("GET /api/v1/admin/accounts/group-cache-summary 不得进入机器白名单")
 	}
 	timerBatch, ok := Resolve("POST", "/api/v1/admin/accounts/schedulable-timers/batch-summary")
 	if !ok || timerBatch.Class != ClassSecretFree || timerBatch.Reason != ReasonAccountTimerBatchSummary {
@@ -143,7 +175,6 @@ func TestCredentialRevealingReadsRequireStepUp(t *testing.T) {
 		"/api/v1/admin/accounts/data",
 		"/api/v1/admin/backups/:id/download-url",
 		"/api/v1/admin/backups/s3-config",
-		"/api/v1/admin/plugins/:id/config",
 		"/api/v1/admin/users/:id/api-keys",
 		"/api/v1/admin/groups/:id/api-keys",
 		"/api/v1/admin/debug-dumps/:name",
@@ -191,8 +222,6 @@ func TestRedactedResourceReadsAreSecretFreeButWritesAreGated(t *testing.T) {
 		"/api/v1/admin/settings",
 		"/api/v1/admin/payment/orders",
 		"/api/v1/admin/backups",
-		"/api/v1/admin/data-management/config",
-		"/api/v1/admin/plugins",
 	}
 	for _, path := range reads {
 		resolved, ok := Resolve("GET", path)
@@ -209,8 +238,6 @@ func TestRedactedResourceReadsAreSecretFreeButWritesAreGated(t *testing.T) {
 		"/api/v1/admin/settings",
 		"/api/v1/admin/payment/providers",
 		"/api/v1/admin/backups",
-		"/api/v1/admin/data-management/backups",
-		"/api/v1/admin/plugins/upload",
 	} {
 		resolved, ok := Resolve("POST", path)
 		if !ok {
@@ -531,7 +558,6 @@ func TestLowRiskAdminProbesDoNotCrossSensitiveBoundaries(t *testing.T) {
 		{"GET", "/api/v1/admin/accounts/data"},
 		{"GET", "/api/v1/admin/proxies/data"},
 		{"GET", "/api/v1/admin/backups/s3-config"},
-		{"GET", "/api/v1/admin/plugins/:id/config"},
 		{"GET", "/api/v1/admin/debug-dumps/:name"},
 		{"GET", "/api/v1/admin/users/:id/api-keys"},
 		{"GET", "/api/v1/admin/groups/:id/api-keys"},
@@ -596,8 +622,6 @@ func TestSixHardenedAdminRouteFamiliesRequireStepUpForMutationsOnly(t *testing.T
 	}{
 		{"/api/v1/admin/risk-control", "/api/v1/admin/risk-control/config"},
 		{"/api/v1/admin/prompt-audit", "/api/v1/admin/prompt-audit/config"},
-		{"/api/v1/admin/channel-monitors", "/api/v1/admin/channel-monitors"},
-		{"/api/v1/admin/channel-monitor-templates", "/api/v1/admin/channel-monitor-templates"},
 		{"/api/v1/admin/channels", "/api/v1/admin/channels"},
 		{"/api/v1/admin/security-penalties", "/api/v1/admin/security-penalties/config"},
 	}
@@ -696,6 +720,84 @@ func TestProviderCredentialMutationsRequireStepUpAndMarkSensitiveResource(t *tes
 		read, ok := Resolve("GET", f.readPath)
 		if !ok || read.Class != ClassSecretFree {
 			t.Fatalf("GET %s 应保持 secret_free，实际 %+v ok=%v", f.readPath, read, ok)
+		}
+	}
+}
+
+func TestGroupAutoPriorityPolicy(t *testing.T) {
+	preview, ok := Resolve("GET", "/api/v1/admin/groups/:id/auto-priority/preview")
+	if !ok || preview.Class != ClassSecretFree {
+		t.Fatalf("GET auto-priority/preview 应为 secret_free，实际 %+v ok=%v", preview, ok)
+	}
+	apply, ok := Resolve("POST", "/api/v1/admin/groups/:id/auto-priority")
+	if !ok || apply.Class != ClassStepUpRequired || apply.Resource != ResourceUpstreamAccounts || apply.Rule != "exact:groups.auto-priority" {
+		t.Fatalf("POST auto-priority 必须要求 step-up（upstream_accounts），实际 %+v ok=%v", apply, ok)
+	}
+	if IsMachineAllowlisted("POST", "/api/v1/admin/groups/:id/auto-priority") {
+		t.Fatal("POST auto-priority 不得进入机器白名单")
+	}
+}
+
+// H5 + M2 回归：分组删除/复制/复合路由写/RPM 覆盖写，以及返利码删除、用量/系统日志
+// 清理与全站用量导出/下载必须归类为 step_up_required 且不得进入机器白名单；
+// 对应的只读查询与预览继续保持 secret_free。
+func TestHardenedGroupAndDestructiveExportRoutesRequireStepUp(t *testing.T) {
+	mustStepUp := []struct {
+		method string
+		path   string
+	}{
+		// H5 group lifecycle / routing / quota mutations
+		{"DELETE", "/api/v1/admin/groups/:id"},
+		{"POST", "/api/v1/admin/groups/:id/duplicate"},
+		{"POST", "/api/v1/admin/groups/:id/composite-routes"},
+		{"PUT", "/api/v1/admin/groups/:id/composite-routes/:route_id"},
+		{"DELETE", "/api/v1/admin/groups/:id/composite-routes/:route_id"},
+		{"PUT", "/api/v1/admin/groups/:id/rpm-overrides"},
+		{"DELETE", "/api/v1/admin/groups/:id/rpm-overrides"},
+		// M2 destructive cleanup / affiliate code deletion / bulk usage export
+		{"DELETE", "/api/v1/admin/affiliates/users/:user_id/codes"},
+		{"POST", "/api/v1/admin/usage/cleanup-tasks"},
+		{"POST", "/api/v1/admin/ops/system-logs/cleanup"},
+		{"POST", "/api/v1/admin/usage/exports"},
+		{"GET", "/api/v1/admin/usage/exports/:id/download"},
+	}
+	for _, route := range mustStepUp {
+		resolved, ok := Resolve(route.method, route.path)
+		if !ok {
+			t.Fatalf("%s %s 未归类", route.method, route.path)
+		}
+		if resolved.Class != ClassStepUpRequired {
+			t.Fatalf("%s %s 必须要求 step-up，实际 %s/%s (%s)", route.method, route.path, resolved.Class, resolved.Reason, resolved.Rule)
+		}
+		if resolved.Resource == ResourceNone {
+			t.Fatalf("%s %s 必须标注敏感资源", route.method, route.path)
+		}
+		if IsMachineAllowlisted(route.method, route.path) {
+			t.Fatalf("%s %s 不得进入机器白名单", route.method, route.path)
+		}
+		if route.method == "GET" {
+			justification, hasJust := StepUpReadRuleJustification(resolved.Rule)
+			if !hasJust || justification == "" {
+				t.Fatalf("GET %s 缺少只读 step-up 理由（rule=%s）", route.path, resolved.Rule)
+			}
+		}
+	}
+
+	// 只读列表与预览保持 secret_free，避免页面加载误弹 2FA。
+	staySecretFree := []struct {
+		method string
+		path   string
+	}{
+		{"GET", "/api/v1/admin/groups/:id/composite-routes"},
+		{"POST", "/api/v1/admin/groups/:id/composite-routes/preview"},
+		{"GET", "/api/v1/admin/usage/cleanup-tasks"},
+		{"POST", "/api/v1/admin/usage/cleanup-tasks/preview"},
+		{"GET", "/api/v1/admin/usage/exports"},
+	}
+	for _, route := range staySecretFree {
+		resolved, ok := Resolve(route.method, route.path)
+		if !ok || resolved.Class != ClassSecretFree || IsStepUpRequired(route.method, route.path) {
+			t.Fatalf("%s %s 应保持 secret_free，实际 %+v ok=%v", route.method, route.path, resolved, ok)
 		}
 	}
 }

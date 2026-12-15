@@ -138,6 +138,8 @@ type SubsiteBalanceClawbackResult struct {
 	OwnerNetFundedRemaining float64 `json:"owner_net_funded_remaining"`
 	MaxRefundableRemaining  float64 `json:"max_refundable_remaining"`
 	MaxDeductibleRemaining  float64 `json:"max_deductible_remaining"`
+	RebateReversed          float64 `json:"rebate_reversed,omitempty"`
+	RebateBalanceDeducted   float64 `json:"-"`
 	IdempotentReplay        bool    `json:"idempotent_replay"`
 }
 
@@ -179,6 +181,8 @@ type SubsiteDisableAndReclaimResult struct {
 	DebtOffset             float64             `json:"debt_offset"`
 	OwnerRefunded          float64             `json:"owner_refunded"`
 	ForfeitedAmount        float64             `json:"forfeited_amount"`
+	RebateReversed         float64             `json:"rebate_reversed,omitempty"`
+	RebateBalanceDeducted  float64             `json:"-"`
 	IdempotentReplay       bool                `json:"idempotent_replay"`
 	User                   *SubsiteUserSummary `json:"-"`
 }
@@ -232,6 +236,50 @@ func (s *SubsiteConsoleService) GetOwnerUserClawbackPreview(
 		return nil, err
 	}
 	return repo.GetSubsiteUserClawbackPreview(ctx, subsite.ID, subsite.OwnerUserID, targetUserID)
+}
+
+// SubsiteUserConcurrencyReader reads live in-flight gateway request counts for a user.
+type SubsiteUserConcurrencyReader interface {
+	GetUserConcurrency(ctx context.Context, userID int64) (int, error)
+}
+
+// acquireUserInflightBalanceFence atomically installs a short-lived user inflight
+// balance fence (blocking concurrent wallet mutations and new gateway balance
+// admissions even when BILLING_BALANCE_PREAUTHORIZATION_ENABLED=false) and then
+// verifies the debited user holds zero active gateway concurrency slots in Redis.
+// Fails closed on any Redis/fence error or active request/fence conflict.
+func (s *SubsiteConsoleService) acquireUserInflightBalanceFence(ctx context.Context, userID int64) (func(), error) {
+	noop := func() {}
+	if s == nil || userID <= 0 {
+		return noop, nil
+	}
+	release := noop
+	if s.billingCache != nil {
+		acquired, rel, err := s.billingCache.AcquireUserInflightBalanceFence(ctx, userID, defaultInflightBalanceFenceTTL)
+		if err != nil {
+			return noop, ErrServiceUnavailable.WithCause(err)
+		}
+		if !acquired {
+			return noop, ErrUserInflightRequestsActive
+		}
+		if rel != nil {
+			release = rel
+		}
+	}
+	if s.concurrencySvc != nil {
+		if userReader, ok := s.concurrencySvc.(SubsiteUserConcurrencyReader); ok && userReader != nil {
+			activeSlots, err := userReader.GetUserConcurrency(ctx, userID)
+			if err != nil {
+				release()
+				return noop, ErrServiceUnavailable.WithCause(err)
+			}
+			if activeSlots > 0 {
+				release()
+				return noop, ErrUserInflightRequestsActive
+			}
+		}
+	}
+	return release, nil
 }
 
 func (s *SubsiteConsoleService) newSubsiteBonusHeldLookup(subsiteID, targetUserID int64) func(context.Context) (decimal.Decimal, error) {
@@ -315,6 +363,7 @@ func (s *SubsiteConsoleService) ClawbackUserBonus(
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateSubsiteBonusBalanceCache(ctx, subsite.ID, targetUserID)
 
 	if !res.IdempotentReplay {
 		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "user_bonus_clawback", "user", strconv.FormatInt(targetUserID, 10), map[string]any{
@@ -380,6 +429,12 @@ func (s *SubsiteConsoleService) ClawbackUserBalance(
 		return nil, err
 	}
 
+	releaseFence, err := s.acquireUserInflightBalanceFence(ctx, targetUserID)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseFence()
+
 	res, err := repo.ClawbackUserBalanceAtomic(ctx, SubsiteBalanceClawbackAtomicInput{
 		SubsiteID:      subsite.ID,
 		OwnerUserID:    subsite.OwnerUserID,
@@ -394,9 +449,16 @@ func (s *SubsiteConsoleService) ClawbackUserBalance(
 		return nil, err
 	}
 
-	s.syncClawbackBalanceCaches(ctx, subsiteClawbackBalanceSyncNamespace, subsite.ID, subsite.OwnerUserID, targetUserID, idempKey, res.DeductedAmount, res.TargetSpendableBalance, res.OwnerRefunded)
+	rebateBalDeducted := 0.0
 	if !res.IdempotentReplay {
-		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "user_balance_clawback", "user", strconv.FormatInt(targetUserID, 10), map[string]any{
+		rebateBalDeducted = res.RebateBalanceDeducted
+	}
+	s.syncClawbackBalanceCaches(ctx, subsiteClawbackBalanceSyncNamespace, subsite.ID, subsite.OwnerUserID, targetUserID, idempKey, res.DeductedAmount, res.TargetSpendableBalance, res.OwnerRefunded, rebateBalDeducted)
+	if res.IdempotentReplay && res.DebtOffset > 0 {
+		s.invalidateAuthCache(ctx, subsite.OwnerUserID)
+	}
+	if !res.IdempotentReplay {
+		auditDetail := map[string]any{
 			"user_id":          targetUserID,
 			"deducted_amount":  res.DeductedAmount,
 			"before_balance":   res.BeforeBalance,
@@ -407,7 +469,14 @@ func (s *SubsiteConsoleService) ClawbackUserBalance(
 			"forfeited_amount": res.ForfeitedAmount,
 			"reason":           reason,
 			"idempotency_key":  idempKey,
-		}, clientIP)
+		}
+		if res.RebateReversed > 0 {
+			auditDetail["rebate_reversed"] = res.RebateReversed
+		}
+		if res.RebateBalanceDeducted > 0 {
+			auditDetail["rebate_balance_deducted"] = res.RebateBalanceDeducted
+		}
+		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "user_balance_clawback", "user", strconv.FormatInt(targetUserID, 10), auditDetail, clientIP)
 	}
 	return res, nil
 }
@@ -516,6 +585,14 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 		return nil, err
 	}
 
+	if mode == SubsiteDisableReclaimModeOwnerFunded || mode == SubsiteDisableReclaimModeAllAvailable {
+		releaseFence, fenceErr := s.acquireUserInflightBalanceFence(ctx, targetUserID)
+		if fenceErr != nil {
+			return nil, fenceErr
+		}
+		defer releaseFence()
+	}
+
 	var bonusHeldLookup func(context.Context) (decimal.Decimal, error)
 	if mode == SubsiteDisableReclaimModeAllAvailable {
 		bonusHeldLookup = s.newSubsiteBonusHeldLookup(subsite.ID, targetUserID)
@@ -534,9 +611,16 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 	if err != nil {
 		return nil, err
 	}
+	if res.BonusDeducted > 0 || mode == SubsiteDisableReclaimModeAllAvailable {
+		s.invalidateSubsiteBonusBalanceCache(ctx, subsite.ID, targetUserID)
+	}
 
-	if res.BalanceDeducted > 0 || res.OwnerRefunded > 0 {
-		s.syncClawbackBalanceCaches(ctx, subsiteDisableReclaimSyncNamespace, subsite.ID, subsite.OwnerUserID, targetUserID, idempKey, res.BalanceDeducted, res.TargetSpendableBalance, res.OwnerRefunded)
+	rebateBalDeducted := 0.0
+	if !res.IdempotentReplay {
+		rebateBalDeducted = res.RebateBalanceDeducted
+	}
+	if res.BalanceDeducted > 0 || res.OwnerRefunded > 0 || rebateBalDeducted > 0 {
+		s.syncClawbackBalanceCaches(ctx, subsiteDisableReclaimSyncNamespace, subsite.ID, subsite.OwnerUserID, targetUserID, idempKey, res.BalanceDeducted, res.TargetSpendableBalance, res.OwnerRefunded, rebateBalDeducted)
 	}
 	// On delayed replay, never revoke sessions if the owner has already re-enabled
 	// the account; still revoke when the account remains disabled so a partial
@@ -548,11 +632,11 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 		}
 		s.revokeUserAccessEverywhere(ctx, targetUserID, revokeReason)
 	}
-	if res.OwnerRefunded > 0 {
+	if res.OwnerRefunded > 0 || rebateBalDeducted > 0 || (res.IdempotentReplay && res.DebtOffset > 0) {
 		s.invalidateAuthCache(ctx, subsite.OwnerUserID)
 	}
 	if !res.IdempotentReplay {
-		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "subsite.user.disable_and_reclaim", "user", strconv.FormatInt(targetUserID, 10), map[string]any{
+		auditDetail := map[string]any{
 			"user_id":          targetUserID,
 			"reclaim_mode":     res.ReclaimMode,
 			"balance_deducted": res.BalanceDeducted,
@@ -564,7 +648,14 @@ func (s *SubsiteConsoleService) DisableOwnerUserAndReclaim(
 			"forfeited_amount": res.ForfeitedAmount,
 			"reason":           reason,
 			"idempotency_key":  idempKey,
-		}, clientIP)
+		}
+		if res.RebateReversed > 0 {
+			auditDetail["rebate_reversed"] = res.RebateReversed
+		}
+		if res.RebateBalanceDeducted > 0 {
+			auditDetail["rebate_balance_deducted"] = res.RebateBalanceDeducted
+		}
+		s.RecordAuditLog(ctx, subsite.ID, actorUserID, "subsite.user.disable_and_reclaim", "user", strconv.FormatInt(targetUserID, 10), auditDetail, clientIP)
 	}
 	if fresh, gErr := s.GetOwnerUser(ctx, subsite, targetUserID); gErr == nil {
 		res.User = fresh
@@ -580,12 +671,25 @@ func subsiteClawbackLiveEventID(eventNamespace string, subsiteID int64, role, id
 	return fmt.Sprintf("%s:%d:%s:%s", ns, subsiteID, role, idempKey)
 }
 
+func (s *SubsiteConsoleService) invalidateSubsiteBonusBalanceCache(ctx context.Context, subsiteID, targetUserID int64) {
+	if s == nil || subsiteID <= 0 || targetUserID <= 0 {
+		return
+	}
+	if s.billingCache != nil {
+		_ = s.billingCache.InvalidateSubsiteBonusBalance(ctx, subsiteID, targetUserID)
+		return
+	}
+	if s.subsiteService != nil {
+		s.subsiteService.InvalidateBonusBalanceCache(ctx, subsiteID, targetUserID)
+	}
+}
+
 func (s *SubsiteConsoleService) syncClawbackBalanceCaches(
 	ctx context.Context,
 	eventNamespace string,
 	subsiteID, ownerUserID, targetUserID int64,
 	idempKey string,
-	deductedAmount, targetSpendableBalance, ownerRefunded float64,
+	deductedAmount, targetSpendableBalance, ownerRefunded, rebateBalanceDeducted float64,
 ) {
 	if s.billingCache != nil && deductedAmount > 0 {
 		targetEventID := subsiteClawbackLiveEventID(eventNamespace, subsiteID, "target", idempKey)
@@ -611,16 +715,21 @@ func (s *SubsiteConsoleService) syncClawbackBalanceCaches(
 			)
 		}
 	}
-	if ownerRefunded > 0 {
+	// Combine ownerRefunded and rebateBalanceDeducted into a single net delta so
+	// merge-settlement mode never executes a DEL followed by a relative DECRBYFLOAT
+	// (which could double-deduct rebateBalanceDeducted if a concurrent read reloads PG).
+	ownerNetDelta := decimal.NewFromFloat(ownerRefunded).Sub(decimal.NewFromFloat(rebateBalanceDeducted)).Truncate(8)
+	if !ownerNetDelta.IsZero() {
+		netFloat, _ := ownerNetDelta.Float64()
 		syncCommittedLiveBalanceAdjustment(
 			s.billingCache,
 			ownerUserID,
 			subsiteClawbackLiveEventID(eventNamespace, subsiteID, "owner", idempKey),
-			ownerRefunded,
+			netFloat,
 		)
 	}
 	s.invalidateAuthCache(ctx, targetUserID)
-	if ownerRefunded > 0 {
+	if ownerRefunded > 0 || rebateBalanceDeducted > 0 {
 		s.invalidateAuthCache(ctx, ownerUserID)
 	}
 }

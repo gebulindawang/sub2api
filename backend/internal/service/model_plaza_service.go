@@ -91,6 +91,8 @@ type PlazaGroup struct {
 	IsSelfOperated            bool
 	SelfOperatedFundingMode   *string
 	SubsiteOnly               bool
+	SortOrder                 int
+	HasCustomSortOrder        bool
 	Models                    []PlazaModel
 }
 
@@ -467,6 +469,7 @@ func (s *ModelPlazaService) listGroupsUncached(ctx context.Context) ([]PlazaGrou
 			IsSelfOperated:            g.SubsiteID != nil && *g.SubsiteID > 0,
 			SelfOperatedFundingMode:   g.SelfOperatedFundingMode,
 			SubsiteOnly:               g.SubsiteOnly,
+			SortOrder:                 g.SortOrder,
 		}
 		groupEnt[g.ID] = g
 		order = append(order, g.ID)
@@ -508,7 +511,7 @@ func (s *ModelPlazaService) listGroupsUncached(ctx context.Context) ([]PlazaGrou
 		}
 		ch.normalizeBillingModelSource()
 		supported := ch.SupportedModels()
-		fillGlobalPricingFallback(s.pricingService, supported)
+		fillChannelGlobalPricingFallback(ch, s.pricingService, supported)
 
 		for _, gid := range ch.GroupIDs {
 			pg, ok := byGroup[gid]

@@ -6,6 +6,7 @@
     v-model:search-term="query"
     :groups="groups"
     :color-mode="false"
+    :preserve-group-order="true"
     :fuse="{ resultLimit: 100 }"
     :title="t('common.search')"
     :placeholder="uiT('dashboardSearchButton.label')"
@@ -27,13 +28,70 @@
       />
     </template>
     <template #empty>
-      <p class="py-6 text-center text-sm text-muted">{{ uiT('commandPalette.noMatch', { searchTerm: query }) }}</p>
+      <div class="flex flex-col items-center gap-2 px-4 py-8 text-center" data-testid="command-palette-empty">
+        <UIcon name="i-lucide-search-x" class="size-6 text-dimmed" aria-hidden="true" />
+        <p class="text-sm font-medium text-default">
+          {{ uiT('commandPalette.noMatch', { searchTerm: query }) }}
+        </p>
+        <p class="text-xs text-muted text-pretty">
+          {{ t('commandPalette.emptyHint') }}
+        </p>
+        <UButton
+          v-if="query"
+          type="button"
+          color="neutral"
+          variant="outline"
+          size="xs"
+          class="mt-1"
+          data-testid="command-palette-clear"
+          @click="query = ''"
+        >
+          {{ t('commandPalette.clearSearch') }}
+        </UButton>
+      </div>
+    </template>
+    <template #footer>
+      <div
+        class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 border-t border-default px-3 py-2 text-xs text-muted"
+        data-testid="command-palette-footer"
+      >
+        <div class="flex flex-wrap items-center gap-3">
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="↑" size="sm" />
+            <UKbd value="↓" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.navigate') }}</span>
+          </span>
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="enter" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.select') }}</span>
+          </span>
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="escape" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.close') }}</span>
+          </span>
+        </div>
+        <div class="hidden flex-wrap items-center gap-3 sm:flex">
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="meta" size="sm" />
+            <UKbd value="K" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.palette') }}</span>
+          </span>
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="D" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.theme') }}</span>
+          </span>
+          <span class="inline-flex items-center gap-1">
+            <UKbd value="/" size="sm" />
+            <span>{{ t('commandPalette.shortcuts.pageSearch') }}</span>
+          </span>
+        </div>
+      </div>
     </template>
   </UDashboardSearch>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import type { CommandPaletteGroup, CommandPaletteItem } from '@nuxt/ui'
@@ -63,6 +121,7 @@ const operationsNavigation = useOperationsNavigation()
 const colorMode = useSiteColorMode()
 const open = ref(false)
 const query = ref('')
+const hasPageSearchInput = ref(false)
 
 type PartnerSearchModule = typeof import('./consolePartnerSearchEntries')
 const partnerSearchModule = shallowRef<PartnerSearchModule | null>(null)
@@ -110,8 +169,7 @@ const destinations = computed((): Destination[] => {
       : isFeatureFlagEnabled(FeatureFlags.affiliate)
   const availableChannelsEnabledForUser =
     !isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.availableChannels)
-  const invoiceEnabledForUser =
-    !isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.invoice)
+  const invoiceEnabledForUser = isFeatureFlagEnabled(FeatureFlags.invoice)
   const subsiteFeatureEnabled = isFeatureFlagEnabled(FeatureFlags.subsite)
   const ownsSubsiteResolved = subsiteFeatureEnabled && isMainSiteUser && (ownsSubsite.value || subsiteAppOwns.value)
   const showSubsiteApply =
@@ -184,7 +242,6 @@ const destinations = computed((): Destination[] => {
     { path: '/admin/groups', label: t('admin.groups.title'), icon: 'i-lucide-folder', group: 'admin', keywords: ['groups', '分组管理', '分组'] },
     ...(!auth.isSimpleMode ? [{ path: '/admin/subscriptions', label: t('nav.subscriptions'), icon: 'i-lucide-credit-card', group: 'admin' as const, keywords: ['subscriptions', '订阅管理'] }] : []),
     { path: '/admin/accounts', label: t('admin.accounts.title'), icon: 'i-lucide-server', group: 'admin', keywords: ['accounts', '账号管理', '账号'] },
-    ...(isFeatureFlagEnabled(FeatureFlags.pluginManagement) ? [{ path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', group: 'admin' as const, keywords: ['plugins', '插件管理'] }] : []),
     { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone', group: 'admin', keywords: ['announcements', '公告', '公告管理'] },
     { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle', group: 'admin', keywords: ['tickets', '工单管理', '工单'] },
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server', group: 'admin', keywords: ['proxies', 'ip管理', '代理管理'] },
@@ -216,7 +273,7 @@ const destinations = computed((): Destination[] => {
       { path: '/admin/orders/dashboard', label: t('nav.paymentDashboard'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['payment', 'dashboard', '支付概览', '支付看板'] },
       { path: '/admin/orders', label: t('nav.orderManagement'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['orders', '订单管理'] },
       { path: '/admin/orders/plans', label: t('nav.paymentPlans'), icon: 'i-lucide-clipboard-list', group: 'admin' as const, keywords: ['plans', '订阅套餐', '支付套餐'] },
-      ...(isFeatureFlagEnabled(FeatureFlags.invoice) ? [
+      ...(!isTenantIsolated && isFeatureFlagEnabled(FeatureFlags.invoice) ? [
         { path: '/admin/orders/invoices', label: t('nav.invoiceManagement'), icon: 'i-lucide-file-text', group: 'admin' as const, keywords: ['invoice', 'invoices', '发票', '发票管理', '开票审核'] },
       ] : []),
     ] : []),
@@ -293,23 +350,52 @@ const groups = computed((): CommandPaletteGroup<CommandPaletteItem>[] => {
     class: 'console-search-result',
     onSelect: () => navigate(item.path)
   })
+  const hasAdminGroup = results.value.some(item => item.group === 'admin')
   const navigation = (['admin', 'personal', 'settings'] as const).flatMap((group) => {
     const items = results.value.filter(item => item.group === group).map(toItem)
     if (!items.length) return []
     return [{
       id: `nav-${group}`,
-      label: group === 'personal' && results.value.some(item => item.group === 'admin')
-        ? t('nav.myAccount')
-        : group === 'settings'
-          ? t('admin.settings.title')
-          : undefined,
+      label: group === 'admin'
+        ? t('commandPalette.groups.admin')
+        : group === 'personal'
+          ? (hasAdminGroup ? t('nav.myAccount') : t('commandPalette.groups.navigation'))
+          : t('admin.settings.title'),
       // Already filtered above; Fuse must not drop or reorder these.
       ignoreFilter: true,
       items
     }]
   })
+  const quickActionItems: CommandPaletteItem[] = [
+    {
+      label: t('commandPalette.actions.toggleTheme'),
+      description: t('commandPalette.actions.toggleThemeDesc'),
+      icon: colorMode.isDark.value ? 'i-lucide-sun' : 'i-lucide-moon',
+      kbds: ['D'],
+      onSelect: () => colorMode.toggle()
+    },
+    ...(hasPageSearchInput.value
+      ? [{
+          label: t('commandPalette.actions.focusSearch'),
+          description: t('commandPalette.actions.focusSearchDesc'),
+          icon: 'i-lucide-search',
+          kbds: ['/'],
+          onSelect: () => {
+            open.value = false
+            void nextTick(() => {
+              focusPageSearchInput()
+            })
+          }
+        }]
+      : [])
+  ]
+  const quickActions: CommandPaletteGroup<CommandPaletteItem> = {
+    id: 'quick-actions',
+    label: t('commandPalette.groups.quickActions'),
+    items: quickActionItems
+  }
   // Our own theme group: Nuxt UI's colorMode is off, the site keeps its own light / dark state.
-  const theme = {
+  const theme: CommandPaletteGroup<CommandPaletteItem> = {
     id: 'theme',
     label: uiT('dashboardSearch.theme'),
     items: THEME_MODE_OPTIONS.map((mode) => ({
@@ -319,11 +405,116 @@ const groups = computed((): CommandPaletteGroup<CommandPaletteItem>[] => {
       onSelect: () => colorMode.setPreference(mode)
     }))
   }
-  return [...navigation, theme]
+  return [...navigation, quickActions, theme]
 })
 
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false
+  if (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLSelectElement
+  ) {
+    return true
+  }
+  if (target instanceof HTMLElement) {
+    if (target.isContentEditable) return true
+    const contentEditable = target.getAttribute('contenteditable')
+    if (contentEditable === '' || contentEditable === 'true' || contentEditable === 'plaintext-only') {
+      return true
+    }
+  }
+  return Boolean(
+    target.closest('[contenteditable="true"], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"]'),
+  )
+}
+
+function hasOpenModalDialog(): boolean {
+  if (typeof document === 'undefined') return false
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"][aria-modal="true"]:not([aria-hidden="true"]), [role="alertdialog"][aria-modal="true"]:not([aria-hidden="true"]), [data-slot="modal"][data-state="open"], [data-test="palette"]',
+    ),
+  )
+}
+
+function isEligiblePageSearchInput(el: HTMLInputElement): boolean {
+  if (el.disabled || el.readOnly || el.hidden) return false
+  if (el.type && !['text', 'search', 'email', 'url', 'tel'].includes(el.type.toLowerCase())) return false
+  if (el.closest('[hidden], [aria-hidden="true"], [inert], [role="dialog"], [role="alertdialog"], [data-test="palette"]')) {
+    return false
+  }
+  const style = window.getComputedStyle(el)
+  if (style.display === 'none' || style.visibility === 'hidden') return false
+  return true
+}
+
+function findPageSearchInput(): HTMLInputElement | null {
+  if (typeof document === 'undefined') return null
+  const root: Document | Element = document.querySelector('main, [role="main"]') ?? document
+  const explicitSelectors = [
+    'input[data-page-search]',
+    'input[data-search-input]',
+    'input[type="search"]',
+    'input[role="searchbox"]',
+  ].join(', ')
+  for (const candidate of root.querySelectorAll<HTMLInputElement>(explicitSelectors)) {
+    if (isEligiblePageSearchInput(candidate)) return candidate
+  }
+  for (const candidate of root.querySelectorAll<HTMLInputElement>('input')) {
+    if (!isEligiblePageSearchInput(candidate)) continue
+    const slotRoot = candidate.closest('[data-slot="root"]')
+    if (slotRoot?.querySelector('[class*="lucide:search"], [class*="i-lucide-search"]')) {
+      return candidate
+    }
+    const hint = `${candidate.getAttribute('aria-label') || ''} ${candidate.placeholder || ''}`.toLowerCase()
+    if (/\b(?:search|filter)\b|搜索|筛选|查找/.test(hint)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+function focusPageSearchInput(): boolean {
+  const input = findPageSearchInput()
+  if (!input) return false
+  input.focus()
+  input.select?.()
+  return true
+}
+
+function handleGlobalShortcut(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing) return
+  if (event.ctrlKey || event.metaKey || event.altKey) return
+  if (open.value || hasOpenModalDialog()) return
+  if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return
+
+  if (event.key === '/' || (event.code === 'Slash' && !event.shiftKey)) {
+    if (focusPageSearchInput()) {
+      event.preventDefault()
+    }
+    return
+  }
+
+  if (!event.shiftKey && event.key.toLowerCase() === 'd') {
+    event.preventDefault()
+    colorMode.toggle()
+  }
+}
+
 watch(open, (value) => {
-  if (value) query.value = ''
+  if (value) {
+    query.value = ''
+    hasPageSearchInput.value = findPageSearchInput() !== null
+  }
+})
+
+onMounted(() => {
+  document.addEventListener('keydown', handleGlobalShortcut)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', handleGlobalShortcut)
 })
 
 function navigate(path?: string) {

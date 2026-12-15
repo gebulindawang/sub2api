@@ -91,6 +91,7 @@ func (s *GatewayService) forwardBedrock(
 	if err != nil {
 		return nil, fmt.Errorf("prepare bedrock request body: %w", err)
 	}
+	bedrockBody = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, bedrockBody, incompleteProtocolAnthropic, mappedModel, reqModel)
 
 	proxyURL := ""
 	if account.ProxyID != nil && account.Proxy != nil {
@@ -128,6 +129,9 @@ func (s *GatewayService) forwardBedrock(
 				gone = anthropicClientGoneResult(account, body, reqModel, mappedModel, reqStream, startTime, nil)
 			}
 			return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+		}
+		if upstream.drainEnded() {
+			return nil, err
 		}
 		if !isClientContextEnded(ctx, c) {
 			return nil, normalizeNonClientCancelError(err)
@@ -181,8 +185,8 @@ func (s *GatewayService) forwardBedrock(
 			// 估算出了东西、上游已上报真实 usage、上游显式报错保留诊断用量、或流式预扣补扣中止时带结果返回；
 			// 无任何已观测/估算 usage 的读错误由 partialStreamUsageResult 返回 nil，保持不计费。
 			if outputTokens > 0 || inputTokens > 0 || isBalanceHoldTopUpError(err) ||
-				(streamResult != nil && (streamResult.nonBillableUpstreamError || streamResult.usage.hasObservedTokens())) {
-				if partial := partialStreamUsageResult(c, resp, streamResult, reqModel, mappedModel, startTime, err); partial != nil {
+				(streamResult != nil && (streamResult.nonBillableUpstreamError || streamResult.usage.hasObservedTokensForAccount(account))) {
+				if partial := partialStreamUsageResultForAccount(c, resp, account, streamResult, reqModel, mappedModel, startTime, err); partial != nil {
 					return partial, err
 				}
 			}
@@ -199,6 +203,9 @@ func (s *GatewayService) forwardBedrock(
 			// 上游已受理，客户端在最终 JSON 读完前离开：没有 usage 可读，输入按估算计费。
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, reqModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			if upstream.drainEnded() {
+				return nil, err
 			}
 			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}

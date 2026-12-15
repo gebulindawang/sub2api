@@ -7,11 +7,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
-	"golang.org/x/sync/singleflight"
+	"github.com/Wei-Shaw/sub2api/internal/util/sliceutil"
+	"github.com/Wei-Shaw/sub2api/internal/util/ttlcache"
 )
 
 const (
@@ -20,11 +21,16 @@ const (
 )
 
 var (
+	ErrChannelMonitorDisabled         = infraerrors.Forbidden("CHANNEL_MONITOR_DISABLED", "channel monitor feature is disabled")
 	ErrChannelMonitorV2InvalidRange   = errors.New("invalid channel monitor v2 range")
 	ErrChannelMonitorV2InvalidGroupBy = errors.New("invalid channel monitor v2 group_by")
 	ErrChannelMonitorV2InvalidConfig  = errors.New("invalid channel monitor v2 config")
 	ErrChannelMonitorV2ConfigConflict = errors.New("channel monitor v2 config was modified")
 )
+
+type channelMonitorRuntimeReader interface {
+	GetChannelMonitorRuntime(ctx context.Context) ChannelMonitorRuntime
+}
 
 type ChannelMonitorV2GroupBy string
 
@@ -452,73 +458,14 @@ type channelMonitorV2RouteQualityRepository interface {
 	GetRouteQualityRows(ctx context.Context, filter ChannelMonitorV2Filter, config ChannelMonitorV2Config) ([]ChannelMonitorV2MatrixRow, error)
 }
 
-type channelMonitorV2CacheEntry struct {
-	value     any
-	expiresAt time.Time
-}
-
-type channelMonitorV2ReadCache struct {
-	mu      sync.RWMutex
-	entries map[string]channelMonitorV2CacheEntry
-	sf      singleflight.Group
-}
-
-func (c *channelMonitorV2ReadCache) get(key string, now time.Time) (any, bool) {
-	c.mu.RLock()
-	entry, ok := c.entries[key]
-	c.mu.RUnlock()
-	if !ok || !now.Before(entry.expiresAt) {
-		return nil, false
-	}
-	return entry.value, true
-}
-
-func (c *channelMonitorV2ReadCache) set(key string, value any, now time.Time, ttl time.Duration) {
-	expiresAt := now.Add(ttl)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[string]channelMonitorV2CacheEntry, 32)
-	}
-	if len(c.entries) >= channelMonitorV2ReadCacheMaxEntries {
-		if _, exists := c.entries[key]; !exists {
-			for k, e := range c.entries {
-				if !now.Before(e.expiresAt) {
-					delete(c.entries, k)
-				}
-			}
-			if len(c.entries) >= channelMonitorV2ReadCacheMaxEntries {
-				var oldestKey string
-				var oldestExp time.Time
-				for k, e := range c.entries {
-					if oldestKey == "" || e.expiresAt.Before(oldestExp) {
-						oldestKey = k
-						oldestExp = e.expiresAt
-					}
-				}
-				if oldestKey != "" {
-					delete(c.entries, oldestKey)
-				}
-			}
-		}
-	}
-	c.entries[key] = channelMonitorV2CacheEntry{value: value, expiresAt: expiresAt}
-}
-
-func (c *channelMonitorV2ReadCache) clear() {
-	c.mu.Lock()
-	c.entries = nil
-	c.mu.Unlock()
-}
-
 type ChannelMonitorV2Service struct {
 	repo               ChannelMonitorV2Repository
 	settings           channelMonitorRuntimeReader
 	quality            *GroupQualityCheckService
 	now                func() time.Time
-	readCache          channelMonitorV2ReadCache
-	userReadCache      channelMonitorV2ReadCache
-	qualityEventsCache channelMonitorV2ReadCache
+	readCache          ttlcache.Cache[any]
+	userReadCache      ttlcache.Cache[any]
+	qualityEventsCache ttlcache.Cache[any]
 	readCacheTTL       time.Duration
 }
 
@@ -710,9 +657,9 @@ func (s *ChannelMonitorV2Service) UpdateConfig(ctx context.Context, cfg ChannelM
 	cfg.UpdatedBy = &actorID
 	updated, err := s.repo.UpdateConfig(ctx, cfg, expectedVersion)
 	if err == nil {
-		s.readCache.clear()
-		s.userReadCache.clear()
-		s.qualityEventsCache.clear()
+		s.readCache.Clear()
+		s.userReadCache.Clear()
+		s.qualityEventsCache.Clear()
 	}
 	return updated, err
 }
@@ -1394,38 +1341,14 @@ func ChannelMonitorV2IgnoredCategorySet(cfg ChannelMonitorV2Config) map[string]s
 }
 
 func normalizeStringSet(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
-	}
-	sort.Strings(out)
-	return out
+	return sliceutil.SortedUniqueTrimmedStrings(values)
 }
 
 func normalizeInt64Set(values []int64) []int64 {
-	seen := make(map[int64]struct{}, len(values))
-	out := make([]int64, 0, len(values))
-	for _, value := range values {
-		if value <= 0 {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
+	if out := sliceutil.SortedUniquePositiveInt64s(values); len(out) > 0 {
+		return out
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
+	return []int64{}
 }
 
 func normalizeChannelMonitorV2GroupIDs(values []int64) ([]int64, error) {
@@ -1494,12 +1417,12 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 				band = healthBand(float64(*p95), float64(thresholds.WarningTTFTMs), float64(thresholds.CriticalTTFTMs))
 			}
 			if p95 != nil {
-				if *p95 > channelMonitorV2TTFTP95CriticalMs {
+				if *p95 >= channelMonitorV2TTFTP95CriticalMs {
 					if s > channelMonitorV2TTFTP95CriticalTTFTScoreCap {
 						s = channelMonitorV2TTFTP95CriticalTTFTScoreCap
 					}
 					band = "critical"
-				} else if *p95 > channelMonitorV2TTFTP95WarningMs {
+				} else if *p95 >= channelMonitorV2TTFTP95WarningMs {
 					if s > channelMonitorV2TTFTP95WarningTTFTScoreCap {
 						s = channelMonitorV2TTFTP95WarningTTFTScoreCap
 					}
@@ -1513,17 +1436,21 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 			parts = append(parts, scored{score: s, weight: thresholds.TTFTWeight, band: result.TTFT})
 		}
 	}
+	cacheScoringEnabled := thresholds.WarningCacheRate > 0 || thresholds.CriticalCacheRate > 0
 	// Cache: need a meaningful denominator; higher rate is better.
 	if metrics.CacheRateDenominator >= result.MinimumSample {
 		s := cacheRateScore(metrics.CacheRate)
-		if thresholds.WarningCacheRate <= 0 && thresholds.CriticalCacheRate <= 0 {
-			// A zero/zero cache threshold means "do not penalize cache misses".
+		if !cacheScoringEnabled {
+			// A zero/zero cache threshold means "do not score cache": keep display
+			// fields neutral without inflating the weighted denominator with a free 100.
 			s = 100
 		}
 		result.CacheScore = &s
 		// Invert for healthBand (lower is worse): use (1 - rate) against warning/critical floors.
 		result.Cache = cacheRateBand(metrics.CacheRate, thresholds.WarningCacheRate, thresholds.CriticalCacheRate)
-		parts = append(parts, scored{score: s, weight: thresholds.CacheWeight, band: result.Cache})
+		if cacheScoringEnabled {
+			parts = append(parts, scored{score: s, weight: thresholds.CacheWeight, band: result.Cache})
+		}
 	}
 
 	if len(parts) == 0 {
@@ -1541,14 +1468,15 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 	result.Score = &overall
 	result.Overall = scoreBand(overall)
 	// Hard P95 TTFT degradation caps: prevent routes with severe tail latency
-	// (>30s warning, >60s critical) from appearing green/healthy despite low P50.
+	// (>=30s warning, >=60s critical, matching histogram upper bounds) from
+	// appearing green/healthy despite low P50.
 	if metrics.TTFT.SampleCount >= result.MinimumSample && metrics.TTFT.P95Ms != nil {
-		if *metrics.TTFT.P95Ms > channelMonitorV2TTFTP95CriticalMs {
+		if *metrics.TTFT.P95Ms >= channelMonitorV2TTFTP95CriticalMs {
 			if overall > channelMonitorV2TTFTP95CriticalOverallCap {
 				overall = channelMonitorV2TTFTP95CriticalOverallCap
 			}
 			result.Overall = "critical"
-		} else if *metrics.TTFT.P95Ms > channelMonitorV2TTFTP95WarningMs {
+		} else if *metrics.TTFT.P95Ms >= channelMonitorV2TTFTP95WarningMs {
 			if overall > channelMonitorV2TTFTP95WarningOverallCap {
 				overall = channelMonitorV2TTFTP95WarningOverallCap
 			}
@@ -1557,9 +1485,14 @@ func ChannelMonitorV2HealthForWithThresholds(metrics ChannelMonitorV2Metric, thr
 			}
 		}
 	}
+	if result.TTFT == "critical" && result.Overall == "healthy" {
+		if overall > channelMonitorV2TTFTP95WarningOverallCap {
+			overall = channelMonitorV2TTFTP95WarningOverallCap
+		}
+		result.Overall = "warning"
+	}
 	// 缓存率低于 30% 时，这个分组实际已经不可用：即使请求都成功，
 	// 也把整体状态压成 critical，让卡片直接显示红色。
-	cacheScoringEnabled := thresholds.WarningCacheRate > 0 || thresholds.CriticalCacheRate > 0
 	if cacheScoringEnabled && metrics.CacheRateDenominator >= result.MinimumSample && metrics.CacheRate < 0.30 {
 		result.Overall = "critical"
 		result.Cache = "critical"
@@ -1754,7 +1687,7 @@ func channelMonitorV2LoadCached[T any](
 func channelMonitorV2LoadCachedFrom[T any](
 	ctx context.Context,
 	s *ChannelMonitorV2Service,
-	cache *channelMonitorV2ReadCache,
+	cache *ttlcache.Cache[any],
 	key string,
 	cloneFn func(T) T,
 	loadFn func(context.Context) (T, bool, error),
@@ -1771,7 +1704,7 @@ func channelMonitorV2LoadCachedFrom[T any](
 func channelMonitorV2LoadCachedWithTTL[T any](
 	ctx context.Context,
 	s *ChannelMonitorV2Service,
-	cache *channelMonitorV2ReadCache,
+	cache *ttlcache.Cache[any],
 	key string,
 	cloneFn func(T) T,
 	loadFn func(context.Context) (T, time.Duration, error),
@@ -1784,13 +1717,13 @@ func channelMonitorV2LoadCachedWithTTL[T any](
 		val, _, err := loadFn(ctx)
 		return val, err
 	}
-	if cached, ok := cache.get(key, s.clock()); ok {
+	if cached, ok := cache.Get(key, s.clock()); ok {
 		if val, ok := cached.(T); ok {
 			return cloneFn(val), nil
 		}
 	}
-	ch := cache.sf.DoChan(key, func() (any, error) {
-		if cached, ok := cache.get(key, s.clock()); ok {
+	ch := cache.DoChan(key, func() (any, error) {
+		if cached, ok := cache.Get(key, s.clock()); ok {
 			if val, ok := cached.(T); ok {
 				return cloneFn(val), nil
 			}
@@ -1803,7 +1736,7 @@ func channelMonitorV2LoadCachedWithTTL[T any](
 		}
 		if entryTTL > 0 {
 			// 缓存内始终存放深拷贝副本，确保后续原地脱敏/分站改名绝不污染缓存。
-			cache.set(key, cloneFn(val), s.clock(), entryTTL)
+			cache.SetWithTTLLimit(key, cloneFn(val), s.clock(), entryTTL, channelMonitorV2ReadCacheMaxEntries)
 		}
 		return val, nil
 	})

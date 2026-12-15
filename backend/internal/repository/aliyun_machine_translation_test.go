@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	openapiutil "github.com/alibabacloud-go/darabonba-openapi/v2/utils"
 	"github.com/alibabacloud-go/tea/dara"
@@ -23,9 +23,9 @@ func TestAliyunTranslateGeneralSDKResponse(t *testing.T) {
 		wantErr error
 	}{
 		{"success", http.StatusOK, `{"Code":200,"Data":{"Translated":"Hello"}}`, "Hello", nil},
-		{"service inactive", http.StatusOK, `{"Code":10010}`, "", service.ErrAnnouncementTranslationUnavailable},
-		{"access denied", http.StatusForbidden, `{"Code":"Forbidden","Message":"Access denied"}`, "", service.ErrAnnouncementTranslationAccessDenied},
-		{"empty result", http.StatusOK, `{"Code":200,"Data":{}}`, "", service.ErrAnnouncementTranslationFailed},
+		{"service inactive", http.StatusOK, `{"Code":10010}`, "", announcement.ErrAnnouncementTranslationUnavailable},
+		{"access denied", http.StatusForbidden, `{"Code":"Forbidden","Message":"Access denied"}`, "", announcement.ErrAnnouncementTranslationAccessDenied},
+		{"empty result", http.StatusOK, `{"Code":200,"Data":{}}`, "", announcement.ErrAnnouncementTranslationFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

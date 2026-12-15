@@ -163,6 +163,11 @@ func TestOpsTraffic1mUpsertSQLAndTransaction(t *testing.T) {
 		"COALESCE(e.is_count_tokens, FALSE) = FALSE",
 		"jsonb_typeof(e.upstream_errors) = 'array'",
 		"ON CONFLICT (scope, bucket_start, platform, group_id) DO UPDATE SET",
+		"ul.total_cost AS total_cost",
+		"ul.billing_type AS billing_type",
+		"ul.rate_multiplier AS rate_multiplier",
+		"ul.diag_flags AS diag_flags",
+		"WHERE tokens > 0 AND actual_cost = 0 AND total_cost = 0 AND billing_type = 0 AND COALESCE(rate_multiplier, 1) > 0 AND (COALESCE(diag_flags, 0) & 514) = 0",
 	} {
 		require.Contains(t, opsTraffic1mUpsertSQL, want)
 	}
@@ -1517,5 +1522,70 @@ func TestOpsTraffic1mReadPathsEnforceRepeatableReadReadOnlySnapshot(t *testing.T
 		require.Empty(t, conn.txOpts)
 		require.Zero(t, conn.rollbacks)
 		require.Equal(t, []bool{false}, conn.queriesIn)
+	})
+}
+
+func TestOpsRepositoryFindMissingMinuteBucketRanges(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+
+	t.Run("full coverage skips gap scan", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		mock.ExpectQuery(regexp.QuoteMeta("FROM ops_traffic_metrics_1m")).
+			WithArgs(start, end).
+			WillReturnRows(sqlmock.NewRows([]string{"covered_minutes", "max_bucket_start"}).
+				AddRow(int64(60), end.Add(-time.Minute)))
+
+		repo := &opsRepository{db: db}
+		gaps, err := repo.FindMissingMinuteBucketRanges(context.Background(), start, end, 8)
+		require.NoError(t, err)
+		require.Empty(t, gaps)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("gapped window returns contiguous ranges newest first", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		mock.ExpectQuery(regexp.QuoteMeta("FROM ops_traffic_metrics_1m")).
+			WithArgs(start, end).
+			WillReturnRows(sqlmock.NewRows([]string{"covered_minutes", "max_bucket_start"}).
+				AddRow(int64(57), end.Add(-time.Minute)))
+		mock.ExpectQuery(regexp.QuoteMeta("WITH expected AS")).
+			WithArgs(start, end, 8).
+			WillReturnRows(sqlmock.NewRows([]string{"range_start", "range_end"}).
+				AddRow(start.Add(40*time.Minute), start.Add(42*time.Minute)).
+				AddRow(start.Add(10*time.Minute), start.Add(11*time.Minute)))
+
+		repo := &opsRepository{db: db}
+		gaps, err := repo.FindMissingMinuteBucketRanges(context.Background(), start, end, 8)
+		require.NoError(t, err)
+		require.Equal(t, []service.OpsMinuteBucketRange{
+			{Start: start.Add(40 * time.Minute), End: start.Add(42 * time.Minute)},
+			{Start: start.Add(10 * time.Minute), End: start.Add(11 * time.Minute)},
+		}, gaps)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("missing relation 42P01 returns nil without error", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+
+		mock.ExpectQuery(regexp.QuoteMeta("FROM ops_traffic_metrics_1m")).
+			WithArgs(start, end).
+			WillReturnError(&pq.Error{Code: "42P01", Message: `relation "ops_traffic_metrics_1m" does not exist`})
+
+		repo := &opsRepository{db: db}
+		gaps, err := repo.FindMissingMinuteBucketRanges(context.Background(), start, end, 8)
+		require.NoError(t, err)
+		require.Empty(t, gaps)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

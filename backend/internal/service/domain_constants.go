@@ -238,25 +238,28 @@ const (
 	// 白名单非空时，是否放行非白名单域名按主域名限量注册（每域名 1 个账户）。
 	// 默认 false：非白名单域名直接拒绝（白名单严格模式）。
 	SettingKeyRegistrationEmailDomainQuotaEnabled = "registration_email_domain_quota_enabled"
-	SettingKeyRegistrationEmailBlacklist          = "registration_email_blacklist"     // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
-	SettingKeyPromoCodeEnabled                    = "promo_code_enabled"               // 是否启用优惠码功能
-	SettingKeyPasswordResetEnabled                = "password_reset_enabled"           // 是否启用忘记密码功能（需要先开启邮件验证）
-	SettingKeyFrontendURL                         = "frontend_url"                     // 前端基础URL，用于生成邮件中的重置密码链接
-	SettingKeyInvitationCodeEnabled               = "invitation_code_enabled"          // 是否启用邀请码注册
-	SettingKeyAffiliateEnabled                    = "affiliate_enabled"                // 邀请返利功能总开关
-	SettingKeyAffiliateRebateRate                 = "affiliate_rebate_rate"            // 邀请返利比例（百分比，0-100）
-	SettingKeyAffiliateRebateFreezeHours          = "affiliate_rebate_freeze_hours"    // 返利冻结期（小时，0=不冻结）
-	SettingKeyAffiliateRebateDurationDays         = "affiliate_rebate_duration_days"   // 返利有效期（天，0=永久）
-	SettingKeyAffiliateRebatePerInviteeCap        = "affiliate_rebate_per_invitee_cap" // 单人返利上限（0=无上限）
-	SettingKeyAffiliateAdminRechargeEnabled       = "affiliate_admin_recharge_enabled" // 管理员充值是否产生返利
-	SettingKeyRiskControlEnabled                  = "risk_control_enabled"             // 是否启用风控中心入口与审计链路
-	SettingKeyContentModerationConfig             = "content_moderation_config"        // 内容审计配置（JSON）
-	SettingKeyCyberSessionBlockEnabled            = "cyber_session_block_enabled"      // cyber 命中后会话级自动屏蔽总开关(默认关)
-	SettingKeyCyberSessionBlockTTLSeconds         = "cyber_session_block_ttl_seconds"  // 会话屏蔽 TTL 秒数(默认 3600)
-	SettingKeyLoginAgreementEnabled               = "login_agreement_enabled"          // 登录前是否要求同意条款
-	SettingKeyLoginAgreementMode                  = "login_agreement_mode"             // 条款确认展示模式：modal / checkbox
-	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"       // 条款更新日期（展示用）
-	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"        // 条款文档列表（JSON，Markdown 内容）
+	SettingKeyRegistrationEmailBlacklist          = "registration_email_blacklist"       // 注册邮箱精确黑名单（JSON 数组，按收件箱身份匹配；不进 SystemSettings，由专用接口读写）
+	SettingKeyRegistrationIPLimitEnabled          = "registration_ip_limit_enabled"      // 是否开启同 IP 注册数量限制
+	SettingKeyRegistrationIPLimitCount            = "registration_ip_limit_count"        // 同 IP 允许注册账号数量上限（1-1000，默认 3）
+	SettingKeyRegistrationIPLimitWindowHours      = "registration_ip_limit_window_hours" // 同 IP 注册统计时间窗口（小时，0=永久，默认 24）
+	SettingKeyPromoCodeEnabled                    = "promo_code_enabled"                 // 是否启用优惠码功能
+	SettingKeyPasswordResetEnabled                = "password_reset_enabled"             // 是否启用忘记密码功能（需要先开启邮件验证）
+	SettingKeyFrontendURL                         = "frontend_url"                       // 前端基础URL，用于生成邮件中的重置密码链接
+	SettingKeyInvitationCodeEnabled               = "invitation_code_enabled"            // 是否启用邀请码注册
+	SettingKeyAffiliateEnabled                    = "affiliate_enabled"                  // 邀请返利功能总开关
+	SettingKeyAffiliateRebateRate                 = "affiliate_rebate_rate"              // 邀请返利比例（百分比，0-100）
+	SettingKeyAffiliateRebateFreezeHours          = "affiliate_rebate_freeze_hours"      // 返利冻结期（小时，0=不冻结）
+	SettingKeyAffiliateRebateDurationDays         = "affiliate_rebate_duration_days"     // 返利有效期（天，0=永久）
+	SettingKeyAffiliateRebatePerInviteeCap        = "affiliate_rebate_per_invitee_cap"   // 单人返利上限（0=无上限）
+	SettingKeyAffiliateAdminRechargeEnabled       = "affiliate_admin_recharge_enabled"   // 管理员充值是否产生返利
+	SettingKeyRiskControlEnabled                  = "risk_control_enabled"               // 是否启用风控中心入口与审计链路
+	SettingKeyContentModerationConfig             = "content_moderation_config"          // 内容审计配置（JSON）
+	SettingKeyCyberSessionBlockEnabled            = "cyber_session_block_enabled"        // cyber 命中后会话级自动屏蔽总开关(默认关)
+	SettingKeyCyberSessionBlockTTLSeconds         = "cyber_session_block_ttl_seconds"    // 会话屏蔽 TTL 秒数(默认 3600)
+	SettingKeyLoginAgreementEnabled               = "login_agreement_enabled"            // 登录前是否要求同意条款
+	SettingKeyLoginAgreementMode                  = "login_agreement_mode"               // 条款确认展示模式：modal / checkbox
+	SettingKeyLoginAgreementUpdatedAt             = "login_agreement_updated_at"         // 条款更新日期（展示用）
+	SettingKeyLoginAgreementDocuments             = "login_agreement_documents"          // 条款文档列表（JSON，Markdown 内容）
 
 	// 邮件服务设置
 	SettingKeySMTPHost             = "smtp_host"              // SMTP服务器地址
@@ -508,33 +511,15 @@ const (
 	// =========================
 
 	// SettingKeyChannelMonitorEnabled is a DB-backed soft switch for the channel monitor feature.
-	// When false: runner skips scheduling and user-facing endpoints return an empty list.
+	// When false: passive aggregation skips work and user-facing endpoints return an empty list.
 	SettingKeyChannelMonitorEnabled = "channel_monitor_enabled"
-
-	// SettingKeyChannelMonitorMode selects exclusive implementation:
-	// "v1" active probes, "v2" passive aggregation. Default "v1" (opt-in to v2).
-	SettingKeyChannelMonitorMode = "channel_monitor_mode"
-
-	// ChannelMonitorModeV1/V2 are the only accepted mode values.
-	ChannelMonitorModeV1 = "v1"
-	ChannelMonitorModeV2 = "v2"
-
-	// SettingKeyChannelMonitorDefaultIntervalSeconds controls the default interval (seconds)
-	// pre-filled when creating a new channel monitor from the admin UI. Range: [15, 3600].
-	SettingKeyChannelMonitorDefaultIntervalSeconds = "channel_monitor_default_interval_seconds"
 
 	// SettingKeyChannelMonitorHideThroughput hides RPM/TPM (and similar absolute
 	// throughput rates) from non-admin user-facing monitor APIs and UI, so users
 	// cannot reverse-estimate fleet volume from rates × window length.
-	// Default false (show rates). Admin endpoints always keep full metrics.
+	// Default true (hide rates). Admin endpoints always keep full metrics.
 	SettingKeyChannelMonitorHideThroughput = "channel_monitor_hide_throughput"
 
-	// SettingKeyChannelMonitorShowQuota controls whether quota/balance snapshots
-	// attached to channel monitors (check_mode=quota/quota_probe) are exposed on
-	// the user-facing monitor APIs and UI. Default false (hidden); parsed
-	// fail-closed (only the literal "true" enables it). Admin endpoints always
-	// keep the full snapshots regardless of this flag.
-	SettingKeyChannelMonitorShowQuota = "channel_monitor_show_quota"
 	// SettingKeyChannelMonitorHideUserRanking hides the user ranking tab and
 	// /users payload from non-admin channel-monitor v2 viewers.
 	// Default false (keep the current ranking tab). Admin endpoints always keep it.
@@ -577,10 +562,6 @@ const (
 	// SettingKeyModelPlazaDescription stores the Markdown blurb rendered at the top of
 	// the Model Plaza page (global pricing notes, exchange rate, promotions, ...).
 	SettingKeyModelPlazaDescription = "model_plaza_description"
-
-	// SettingKeyPluginManagementEnabled controls sidebar visibility only; it does
-	// not stop or otherwise change already loaded plugin runtimes.
-	SettingKeyPluginManagementEnabled = "plugin_management_enabled"
 
 	// SettingKeyUpstreamBillingProbeSettings stores the global enable switch and interval
 	// for probing remote Sub2API API-key billing metadata.
@@ -676,17 +657,19 @@ const (
 	SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled = "openai_advanced_scheduler_sticky_weighted_enabled"
 	// SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled OpenAI 高级调度下是否优先使用订阅账号池。
 	SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled = "openai_advanced_scheduler_subscription_priority_enabled"
-	SettingKeyOpenAIAdvancedSchedulerLBTopK                      = "openai_advanced_scheduler_lb_top_k"
-	SettingKeyOpenAIAdvancedSchedulerWeightPriority              = "openai_advanced_scheduler_weight_priority"
-	SettingKeyOpenAIAdvancedSchedulerWeightLoad                  = "openai_advanced_scheduler_weight_load"
-	SettingKeyOpenAIAdvancedSchedulerWeightQueue                 = "openai_advanced_scheduler_weight_queue"
-	SettingKeyOpenAIAdvancedSchedulerWeightErrorRate             = "openai_advanced_scheduler_weight_error_rate"
-	SettingKeyOpenAIAdvancedSchedulerWeightTTFT                  = "openai_advanced_scheduler_weight_ttft"
-	SettingKeyOpenAIAdvancedSchedulerWeightReset                 = "openai_advanced_scheduler_weight_reset"
-	SettingKeyOpenAIAdvancedSchedulerWeightQuotaHeadroom         = "openai_advanced_scheduler_weight_quota_headroom"
-	SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost          = "openai_advanced_scheduler_weight_upstream_cost"
-	SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse      = "openai_advanced_scheduler_weight_previous_response"
-	SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky         = "openai_advanced_scheduler_weight_session_sticky"
+	// SettingKeyOpenAICapabilityAutoDetectEnabled 是否开启 OpenAI 上游能力自动探测与分流（默认 true）。
+	SettingKeyOpenAICapabilityAutoDetectEnabled             = "openai_capability_auto_detect_enabled"
+	SettingKeyOpenAIAdvancedSchedulerLBTopK                 = "openai_advanced_scheduler_lb_top_k"
+	SettingKeyOpenAIAdvancedSchedulerWeightPriority         = "openai_advanced_scheduler_weight_priority"
+	SettingKeyOpenAIAdvancedSchedulerWeightLoad             = "openai_advanced_scheduler_weight_load"
+	SettingKeyOpenAIAdvancedSchedulerWeightQueue            = "openai_advanced_scheduler_weight_queue"
+	SettingKeyOpenAIAdvancedSchedulerWeightErrorRate        = "openai_advanced_scheduler_weight_error_rate"
+	SettingKeyOpenAIAdvancedSchedulerWeightTTFT             = "openai_advanced_scheduler_weight_ttft"
+	SettingKeyOpenAIAdvancedSchedulerWeightReset            = "openai_advanced_scheduler_weight_reset"
+	SettingKeyOpenAIAdvancedSchedulerWeightQuotaHeadroom    = "openai_advanced_scheduler_weight_quota_headroom"
+	SettingKeyOpenAIAdvancedSchedulerWeightUpstreamCost     = "openai_advanced_scheduler_weight_upstream_cost"
+	SettingKeyOpenAIAdvancedSchedulerWeightPreviousResponse = "openai_advanced_scheduler_weight_previous_response"
+	SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky    = "openai_advanced_scheduler_weight_session_sticky"
 
 	// SettingKeyBackendModeEnabled Backend 模式：禁用用户注册和自助服务，仅管理员可登录
 	SettingKeyBackendModeEnabled = "backend_mode_enabled"
@@ -718,6 +701,8 @@ const (
 	// SettingKeyBillingInflightReservationEnabled 余额模式「在途预留」运行时开关（默认 false）。
 	// 空值时回退到部署配置 billing.inflight_reservation.enabled。
 	SettingKeyBillingInflightReservationEnabled = "billing_inflight_reservation_enabled"
+	// SettingKeyBillingPricingGuardSettings 缺失定价守卫与回退策略配置（JSON，默认 legacy + default）。
+	SettingKeyBillingPricingGuardSettings = "billing_pricing_guard_settings"
 	// SettingKeyEnableClientDatelineNormalization 是否对 Anthropic OAuth/SetupToken 账号
 	// 的 /v1/messages 请求体做客户端 dateline 归一化（默认 true）。
 	// 归一化把 system prompt / <system-reminder> 块中 "Today's date is …" 语句里的
@@ -804,6 +789,17 @@ const SettingKeyUsageUserRankingEnabled = "usage_user_ranking_enabled"
 // custom subsite domains. Empty value falls back to cfg.Subsite.CnameTarget.
 const SettingKeySubsiteCnameTarget = "subsite_cname_target"
 
+// Isolated neutral wildcard base-domain provisioning settings for subsites (Issue #1034).
+const (
+	SettingKeySubsiteWildcardBaseDomains   = "subsite_wildcard_base_domains"
+	SettingKeySubsiteWildcardMaxPerSubsite = "subsite_wildcard_max_per_subsite"
+
+	SubsiteDefaultWildcardMaxPerSubsite = 1
+	SubsiteMinWildcardMaxPerSubsite     = 1
+	SubsiteMaxWildcardMaxPerSubsite     = 10
+	SubsiteMaxWildcardBaseDomains       = 10
+)
+
 // Subsite self-application configuration keys and defaults.
 const (
 	SettingKeySubsiteSelfApplyEnabled       = "subsite_self_apply_enabled"
@@ -858,3 +854,13 @@ const (
 	SettingKeyZeroOutputCancelGuardHourlyThreshold = "zero_output_cancel_guard_hourly_threshold"
 	SettingKeyZeroOutputCancelGuardRatioThreshold  = "zero_output_cancel_guard_ratio_threshold"
 )
+
+// Outbound max-output-tokens auto-clamping protection settings.
+const (
+	SettingKeyMaxOutputTokensCapEnabled = "max_output_tokens_cap_enabled"
+	SettingKeyMaxOutputTokensGlobalCap  = "max_output_tokens_global_cap"
+)
+
+// Sanitized in-app release changelog JSON override (Issue #1072).
+// Empty value falls back to the embedded sanitized release notes for the current build.
+const SettingKeyReleaseChangelog = "release_changelog"

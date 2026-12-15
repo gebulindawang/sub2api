@@ -197,13 +197,14 @@ type BulkUpdateAccountsRequest struct {
 }
 
 type BulkUpdateAccountFilters struct {
-	Platform     string `json:"platform"`
-	Type         string `json:"type"`
-	Status       string `json:"status"`
-	Group        string `json:"group"`
-	Search       string `json:"search"`
-	PrivacyMode  string `json:"privacy_mode"`
-	UpstreamHost string `json:"upstream_host"`
+	Platform           string `json:"platform"`
+	Type               string `json:"type"`
+	Status             string `json:"status"`
+	Group              string `json:"group"`
+	Search             string `json:"search"`
+	PrivacyMode        string `json:"privacy_mode"`
+	UpstreamHost       string `json:"upstream_host"`
+	HasUpstreamBalance bool   `json:"has_upstream_balance"`
 }
 
 // CheckMixedChannelRequest represents check mixed channel risk request
@@ -792,6 +793,10 @@ func (h *AccountHandler) List(c *gin.Context) {
 	if upstreamHost := service.NormalizeAccountUpstreamHostFilter(c.Query("upstream_host")); upstreamHost != "" {
 		listCtx = service.WithAccountListUpstreamHost(listCtx, upstreamHost)
 	}
+	hasUpstreamBalance := parseBoolQueryWithDefault(c.Query("has_upstream_balance"), false)
+	if hasUpstreamBalance {
+		listCtx = service.WithAccountListHasUpstreamBalance(listCtx, true)
+	}
 
 	accounts, total, err := h.adminService.ListAccounts(listCtx, page, pageSize, platform, accountType, status, search, groupID, privacyMode, sortBy, sortOrder)
 	if err != nil {
@@ -1015,7 +1020,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 				CurrentRPM:         item.CurrentRPM,
 			}
 		}
-		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true)
+		etag := buildAccountsListETag(compact, total, page, pageSize, platform, accountType, status, search, true, hasUpstreamBalance)
 		if etag != "" {
 			c.Header("ETag", etag)
 			c.Header("Vary", "If-None-Match")
@@ -1028,7 +1033,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 		return
 	}
 
-	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, false)
+	etag := buildAccountsListETag(result, total, page, pageSize, platform, accountType, status, search, false, hasUpstreamBalance)
 	if etag != "" {
 		c.Header("ETag", etag)
 		c.Header("Vary", "If-None-Match")
@@ -1047,27 +1052,31 @@ func buildAccountsListETag[T any](
 	page, pageSize int,
 	platform, accountType, status, search string,
 	lite bool,
+	hasUpstreamBalance ...bool,
 ) string {
+	onlyWithBalance := len(hasUpstreamBalance) > 0 && hasUpstreamBalance[0]
 	payload := struct {
-		Total       int64  `json:"total"`
-		Page        int    `json:"page"`
-		PageSize    int    `json:"page_size"`
-		Platform    string `json:"platform"`
-		AccountType string `json:"type"`
-		Status      string `json:"status"`
-		Search      string `json:"search"`
-		Lite        bool   `json:"lite"`
-		Items       []T    `json:"items"`
+		Total              int64  `json:"total"`
+		Page               int    `json:"page"`
+		PageSize           int    `json:"page_size"`
+		Platform           string `json:"platform"`
+		AccountType        string `json:"type"`
+		Status             string `json:"status"`
+		Search             string `json:"search"`
+		Lite               bool   `json:"lite"`
+		HasUpstreamBalance bool   `json:"has_upstream_balance,omitempty"`
+		Items              []T    `json:"items"`
 	}{
-		Total:       total,
-		Page:        page,
-		PageSize:    pageSize,
-		Platform:    platform,
-		AccountType: accountType,
-		Status:      status,
-		Search:      search,
-		Lite:        lite,
-		Items:       items,
+		Total:              total,
+		Page:               page,
+		PageSize:           pageSize,
+		Platform:           platform,
+		AccountType:        accountType,
+		Status:             status,
+		Search:             search,
+		Lite:               lite,
+		HasUpstreamBalance: onlyWithBalance,
+		Items:              items,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -1182,6 +1191,10 @@ func (h *AccountHandler) Create(c *gin.Context) {
 		return
 	}
 	if err := service.ValidateOpenAILongContextBillingExtra(req.Platform, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(req.Platform, req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -1414,6 +1427,11 @@ func (h *AccountHandler) Update(c *gin.Context) {
 	if len(req.Credentials) > 0 {
 		h.scheduleOpenAIResponsesProbe(account)
 	}
+	if h.accountTestService != nil && account != nil && account.Platform == service.PlatformOpenAI {
+		if len(req.Credentials) > 0 || (req.Extra != nil && (req.Extra[service.OpenAIMultimodalModeExtraKey] != nil || req.Extra[service.OpenAIMultimodalAutoProbeExtraKey] != nil)) {
+			h.accountTestService.ClearOpenAIMultimodalUnsupportedCache(c.Request.Context(), accountID)
+		}
+	}
 	if h.upstreamBillingProbe != nil {
 		h.upstreamBillingProbe.InvalidateAccountCache(accountID)
 	}
@@ -1474,6 +1492,9 @@ type TestAccountRequest struct {
 	ModelID string `json:"model_id"`
 	Prompt  string `json:"prompt"`
 	Mode    string `json:"mode"`
+	// Optional policy group ID to apply reasoning_effort_mappings &
+	// max_reasoning_effort consistently during manual account testing.
+	GroupID *int64 `json:"group_id,omitempty"`
 	// Optional media for Grok (and future) real generation tests.
 	// ImageDataURL / AudioDataURL are data:<mime>;base64,... payloads.
 	ImageDataURL string `json:"image_data_url"`
@@ -1507,7 +1528,25 @@ func (h *AccountHandler) Test(c *gin.Context) {
 	// Allow empty body, model_id is optional
 	_ = c.ShouldBindJSON(&req)
 
+	var policyGroupID *int64
+	if req.GroupID != nil && *req.GroupID != 0 {
+		if *req.GroupID < 0 {
+			response.BadRequest(c, "Invalid group ID")
+			return
+		}
+		if h.adminService != nil {
+			grp, grpErr := h.adminService.GetGroup(c.Request.Context(), *req.GroupID)
+			if grpErr != nil || grp == nil {
+				response.BadRequest(c, "Group not found")
+				return
+			}
+		}
+		gid := *req.GroupID
+		policyGroupID = &gid
+	}
+
 	opts := service.AccountTestOptions{
+		GroupID:      policyGroupID,
 		ImageDataURL: req.ImageDataURL,
 		AudioDataURL: req.AudioDataURL,
 	}
@@ -1842,6 +1881,10 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 	if err := service.ValidateOpenAILongContextBillingExtra(existing.Platform, req.Extra); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeAccountExtra(existing.Platform, existing.Type, req.Extra); err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
@@ -2339,6 +2382,10 @@ func (h *AccountHandler) BatchCreate(c *gin.Context) {
 			response.ErrorFrom(c, err)
 			return
 		}
+		if err := service.ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(item.Platform, item.Extra); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 	groupIDs := make([]int64, 0)
 	for _, item := range req.Accounts {
@@ -2684,13 +2731,14 @@ func toServiceBulkUpdateAccountFilters(filters *BulkUpdateAccountFilters) *servi
 		return nil
 	}
 	return &service.BulkUpdateAccountFilters{
-		Platform:     filters.Platform,
-		Type:         filters.Type,
-		Status:       filters.Status,
-		Group:        filters.Group,
-		Search:       filters.Search,
-		PrivacyMode:  filters.PrivacyMode,
-		UpstreamHost: filters.UpstreamHost,
+		Platform:           filters.Platform,
+		Type:               filters.Type,
+		Status:             filters.Status,
+		Group:              filters.Group,
+		Search:             filters.Search,
+		PrivacyMode:        filters.PrivacyMode,
+		UpstreamHost:       filters.UpstreamHost,
+		HasUpstreamBalance: filters.HasUpstreamBalance,
 	}
 }
 
@@ -3260,6 +3308,62 @@ func RespondAvailableModels(c *gin.Context, accountTestService *service.AccountT
 			})
 		}
 		response.Success(c, models)
+		return
+	}
+
+	// Handle Cline & Command Code accounts
+	if account.Platform == service.PlatformCline {
+		response.Success(c, []claude.Model{{ID: service.DefaultClineTestModel, Type: "model", DisplayName: service.DefaultClineTestModel}})
+		return
+	}
+	if account.Platform == service.PlatformCommandCode {
+		response.Success(c, []claude.Model{{ID: service.DefaultCommandCodeTestModel, Type: "model", DisplayName: service.DefaultCommandCodeTestModel}})
+		return
+	}
+
+	// Non-Anthropic platforms without static default catalogs (e.g. kimi, deepseek, zhipu, minimax)
+	// must never fall through to Claude default models when unmapped.
+	if account.Platform != "" && account.Platform != service.PlatformAnthropic {
+		mapping := account.GetModelMapping()
+		if len(mapping) > 0 {
+			keys := make([]string, 0, len(mapping))
+			for requestedModel := range mapping {
+				keys = append(keys, requestedModel)
+			}
+			sort.Strings(keys)
+			models := make([]claude.Model, 0, len(keys))
+			for _, requestedModel := range keys {
+				models = append(models, claude.Model{
+					ID:          requestedModel,
+					Type:        "model",
+					DisplayName: requestedModel,
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		if snapshot := account.GetUpstreamModelMetadataSnapshot(); snapshot != nil && len(snapshot.Models) > 0 {
+			keys := make([]string, 0, len(snapshot.Models))
+			for modelID := range snapshot.Models {
+				keys = append(keys, modelID)
+			}
+			sort.Strings(keys)
+			models := make([]claude.Model, 0, len(keys))
+			for _, modelID := range keys {
+				display := snapshot.Models[modelID].DisplayName
+				if strings.TrimSpace(display) == "" {
+					display = modelID
+				}
+				models = append(models, claude.Model{
+					ID:          modelID,
+					Type:        "model",
+					DisplayName: display,
+				})
+			}
+			response.Success(c, models)
+			return
+		}
+		response.Success(c, []claude.Model{})
 		return
 	}
 

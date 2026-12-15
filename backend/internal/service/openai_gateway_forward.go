@@ -25,6 +25,27 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
 		SetActualOpenAIUpstreamEndpoint(c, "/v1/chat/completions")
 	}
+	if account.IsOpenAI() {
+		requested := gjson.GetBytes(body, "model").String()
+		compact := isOpenAIResponsesCompactPath(c) && !shouldPreemptivelyConvertInboundResponsesToChat(account)
+		model := resolveOpenAIAccountUpstreamModelForRequest(account, requested, compact)
+		if compact {
+			if fallback := s.resolveOpenAICompactFallbackModel(account, requested); fallback != "" {
+				model = fallback
+			}
+		}
+		normalized, err := normalizeGPT63ResponsesRequest(body, model)
+		if err != nil {
+			if StopOpenAICompactSSEKeepaliveCommitted(c) || (c.Writer != nil && c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream")) {
+				MarkResponseCommitted(c)
+				writeOpenAICompactSSEFailureMessage(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			} else {
+				writeOpenAIResponsesFallbackError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			}
+			return nil, err
+		}
+		body = normalized
+	}
 	filteredBody, filterErr := filterOpenAIResponsesNoneReasoningEffortForAccount(c, account, body)
 	if filterErr != nil {
 		return nil, filterErr
@@ -696,6 +717,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 	if !isCodexCLI {
 		maxOutputTokens := requestTop.Get("max_output_tokens")
+		hasMaxOutputTokens := maxOutputTokens.Exists() && maxOutputTokens.Type != gjson.Null
 		if maxOutputTokens.Exists() {
 			switch account.Platform {
 			case PlatformOpenAI, PlatformDeepseek:
@@ -718,19 +740,26 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 		}
 		// /v1/responses 的规范输出上限字段是 max_output_tokens；部分客户端仍按
-		// Chat Completions 习惯发送 max_tokens，兼容 Responses 上游会拒绝该字段（#4417）。
-		// 仅对 OpenAI 平台归一化：Anthropic 合法使用 max_tokens，其 max_output_tokens
+		// Chat Completions 习惯发送 max_tokens，兼容 Responses 上游会拒绝或忽略该字段（#4417）。
+		// 对 OpenAI / DeepSeek 平台归一化：Anthropic 合法使用 max_tokens，其 max_output_tokens
 		// 反向转换已在上方 switch 中处理。
-		if account.Platform == PlatformOpenAI {
+		if account.Platform == PlatformOpenAI || account.Platform == PlatformDeepseek {
 			if maxTokens := requestTop.Get("max_tokens"); maxTokens.Exists() {
-				if !maxOutputTokens.Exists() {
-					markPatchSet("max_output_tokens", maxTokens.Value())
+				if !hasMaxOutputTokens && maxTokens.Type != gjson.Null {
+					markPatchSet("max_output_tokens", openAIJSONPatchValue(maxTokens))
+					hasMaxOutputTokens = true
 				}
 				markPatchDelete("max_tokens")
 			}
 		}
-		if requestTop.Get("max_completion_tokens").Exists() && (account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI) {
-			markPatchDelete("max_completion_tokens")
+		if maxCompletionTokens := requestTop.Get("max_completion_tokens"); maxCompletionTokens.Exists() {
+			if (account.Platform == PlatformDeepseek || (account.Platform == PlatformOpenAI && account.Type == AccountTypeAPIKey && isDeepSeekModelID(upstreamModel))) &&
+				!hasMaxOutputTokens && maxCompletionTokens.Type != gjson.Null {
+				markPatchSet("max_output_tokens", openAIJSONPatchValue(maxCompletionTokens))
+			}
+			if account.Type == AccountTypeAPIKey || account.Platform != PlatformOpenAI {
+				markPatchDelete("max_completion_tokens")
+			}
 		}
 		for _, unsupportedField := range []string{"prompt_cache_retention", "safety_identifier", "prompt_cache_options"} {
 			if unsupportedField == "prompt_cache_options" && account.Platform == PlatformKimi {
@@ -1213,12 +1242,16 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	originalBody = nil
 	reqBody = nil
 
+	persistentReq := markOpenAIPersistentContext(c, body, firstNonEmpty(upstreamModel, billingModel, originalModel))
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(c, body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)
 	reasoningEffortValue := ""
 	if reasoningEffort != nil {
 		reasoningEffortValue = *reasoningEffort
+	}
+	if persistentReq && reasoningEffortValue == "" {
+		reasoningEffortValue = "persistent"
 	}
 	firstOutputTimeout := time.Duration(0)
 	if reqStream && account.Platform == PlatformOpenAI {
@@ -1512,6 +1545,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		searchCount := 0
 		var imageOutputSizes []string
 		nonBillableUpstreamError := false
+		evictStickySession := false
 		clientDisconnect := false
 		incompleteStream := false
 		buildForwardResult := func() *OpenAIForwardResult {
@@ -1539,6 +1573,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				ClientDisconnect:              clientDisconnect,
 				IncompleteStream:              incompleteStream,
 				NonBillableUpstreamError:      nonBillableUpstreamError,
+				EvictStickySession:            evictStickySession,
 				PolicyRefusalBilled:           usage != nil && usage.Refusal,
 			}
 			if imageCount > 0 {
@@ -1556,6 +1591,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return forwardResult
 		}
+		var deliveryErr error
 		if reqStream {
 			streamCtx := ctx
 			if isExplicitOpenAICompactContext(c) && !compactModelFallbackRetried {
@@ -1572,10 +1608,17 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				imageOutputSizes = streamResult.imageOutputSizes
 				searchCount = streamResult.searchCount
 				nonBillableUpstreamError = streamResult.nonBillableUpstreamError
+				evictStickySession = streamResult.evictStickySession
 				clientDisconnect = streamResult.clientDisconnect
 				incompleteStream = streamResult.incompleteStream
 			}
-			if err != nil {
+			if errors.Is(err, errInvalidResponsesDelta) {
+				// A non-nil result triggers billing even on delivery failure.
+				if streamResult == nil || !openAIUsageHasTokens(streamResult.usage) {
+					return nil, err
+				}
+				deliveryErr = err
+			} else if err != nil {
 				if signal, ok := asOpenAICompactFallbackSignal(err); ok {
 					if retryBody, fallbackModel, retry := s.prepareOpenAICompactFallbackRetry(
 						c, account, requestedModel, body, http.StatusBadRequest, signal.message, signal.payload, compactModelFallbackRetried,
@@ -1635,7 +1678,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				applyIncompleteOpenAIStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, upstreamModel, err)
 				return preserveOpenAIStreamingResultOnError(buildForwardResult(), err)
 			}
-			if !nonBillableUpstreamError && usage != nil {
+			if deliveryErr == nil && !nonBillableUpstreamError && usage != nil {
 				reqMaxOut := requestedMaxOutputTokens
 				if reqMaxOut <= 0 && len(body) > 0 {
 					reqMaxOut = extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses)
@@ -1701,12 +1744,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			imageOutputSizes = nonStreamResult.imageOutputSizes
 			searchCount = nonStreamResult.searchCount
 			nonBillableUpstreamError = nonStreamResult.nonBillableUpstreamError
-			if !nonBillableUpstreamError && usage != nil {
+			evictStickySession = nonStreamResult.evictStickySession
+			if deliveryErr == nil && !nonBillableUpstreamError && usage != nil {
 				outputCap := resolveIncompleteOutputTokenCap(extractRequestedMaxOutputTokensForProtocol(body, incompleteProtocolOpenAIResponses), resolveModelMaxOutputTokens(s.billingService, account, upstreamModel, originalModel))
 				fillDeliveredOpenAIOutputAndZeroInputUsage(usage, 0, body, estimatedInputTokens, hasEstimatedInputTokens, outputCap, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 			}
 		}
-		s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		if deliveryErr == nil && !nonBillableUpstreamError {
+			s.bindHTTPResponseAccount(ctx, c, account, responseID)
+		}
 
 		// Extract and save Codex usage snapshot from response headers (for OAuth accounts).
 		// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
@@ -1718,7 +1764,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			notifyOpenAIAutoReset(*account.ParentAccountID)
 		}
 
-		return buildForwardResult(), nil
+		return buildForwardResult(), deliveryErr
 	}
 }
 
@@ -1904,6 +1950,9 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		}
 	}
 
+	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, body, incompleteProtocolOpenAIResponses)
+	body, injectedSub2APICacheKey := maybeInjectSub2APIResponsesPromptCacheKey(c, account, body, promptCacheKey)
+
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -1961,7 +2010,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 	if account.UsesOpenAICodexProtocol() {
 		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) || isOpenAICompatMessagesBridgeBody(c, body)
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。
-		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
+		clientSessionID := sanitizeSessionID(req.Header.Get("session_id"))
+		clientConversationID := sanitizeSessionID(req.Header.Get("conversation_id"))
+		if clientSessionID == "" {
+			clientSessionID = sanitizeSessionID(explicitOpenAIHeaderSessionID(c))
+		}
 		req.Header.Del("conversation_id")
 		req.Header.Del("session_id")
 
@@ -1982,17 +2035,24 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 		} else {
 			req.Header.Set("accept", "text/event-stream")
 		}
-		if promptCacheKey != "" {
-			isolated := isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), promptCacheKey)
+		sessionSeed := strings.TrimSpace(promptCacheKey)
+		if sessionSeed == "" {
+			sessionSeed = clientSessionID
+		}
+		if sessionSeed != "" {
+			isolated := isolateOpenAIUpstreamSessionID(apiKeyID, codexAccountIdentitySource(c, account), sessionSeed)
 			req.Header.Set("session_id", isolated)
 			if !compatMessagesBridge || clientConversationID != "" {
 				req.Header.Set("conversation_id", isolated)
 			}
 		}
-	} else if isOpenAIResponsesCompactPath(c) {
-		// compact 上游是 unary JSON 协议：API-key 账号也显式声明 Accept，
-		// 避免 OpenAI 兼容网关按 SSE 返回（#3777 期望行为 4）。
-		req.Header.Set("accept", "application/json")
+	} else {
+		applyOpenAIAPIKeyOutboundSessionHeaders(c, account, body, promptCacheKey, injectedSub2APICacheKey, req.Header)
+		if isOpenAIResponsesCompactPath(c) {
+			// compact 上游是 unary JSON 协议：API-key 账号也显式声明 Accept，
+			// 避免 OpenAI 兼容网关按 SSE 返回（#3777 期望行为 4）。
+			req.Header.Set("accept", "application/json")
+		}
 	}
 
 	// Apply custom User-Agent if configured

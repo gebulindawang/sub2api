@@ -47,6 +47,7 @@ type UpdateProxyRequest struct {
 	Port           int                    `json:"port" binding:"omitempty,min=1,max=65535"`
 	Username       string                 `json:"username"`
 	Password       string                 `json:"password"`
+	ClearPassword  bool                   `json:"clear_password"`
 	Status         string                 `json:"status" binding:"omitempty,oneof=active inactive"`
 	ExpiresAt      dto.NullableInt64Field `json:"expires_at"`
 	FallbackMode   string                 `json:"fallback_mode" binding:"omitempty,oneof=none proxy direct"`
@@ -203,6 +204,7 @@ func (h *ProxyHandler) Update(c *gin.Context) {
 		Port:           req.Port,
 		Username:       strings.TrimSpace(req.Username),
 		Password:       strings.TrimSpace(req.Password),
+		ClearPassword:  req.ClearPassword,
 		Status:         strings.TrimSpace(req.Status),
 		ExpiresAt:      expiresAt,
 		ClearExpiresAt: req.ExpiresAt.Set && expiresAt == nil,
@@ -304,14 +306,48 @@ func (h *ProxyHandler) GetStats(c *gin.Context) {
 		return
 	}
 
-	// Return mock data for now
-	_ = proxyID
+	ctx := c.Request.Context()
+	if _, err := h.adminService.GetProxy(ctx, proxyID); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	accounts, err := h.adminService.GetProxyAccounts(ctx, proxyID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	activeAccounts := 0
+	for i := range accounts {
+		if accounts[i].Status == service.StatusActive {
+			activeAccounts++
+		}
+	}
+
+	var (
+		averageLatency int64
+		successRate    float64
+	)
+	if latencyReader, ok := h.adminService.(interface {
+		GetProxyLatency(ctx context.Context, proxyID int64) (*service.ProxyLatencyInfo, error)
+	}); ok {
+		if info, lErr := latencyReader.GetProxyLatency(ctx, proxyID); lErr == nil && info != nil {
+			if info.Success {
+				successRate = 100.0
+				if info.LatencyMs != nil && *info.LatencyMs > 0 {
+					averageLatency = *info.LatencyMs
+				}
+			}
+		}
+	}
+
 	response.Success(c, gin.H{
-		"total_accounts":  0,
-		"active_accounts": 0,
+		"total_accounts":  len(accounts),
+		"active_accounts": activeAccounts,
 		"total_requests":  0,
-		"success_rate":    100.0,
-		"average_latency": 0,
+		"success_rate":    successRate,
+		"average_latency": averageLatency,
 	})
 }
 

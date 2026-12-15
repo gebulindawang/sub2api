@@ -108,6 +108,9 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 	if !h.checkSecurityAuditBeforeSubmit(c, apiKey, platform, body) {
 		return
 	}
+	if !h.checkPricingGuardBeforeSubmit(c, apiKey, platform, body) {
+		return
+	}
 
 	taskCtx, recorder, cancel, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
 	if err != nil {
@@ -158,6 +161,10 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", parsed.ParseErr.Error())
 			return false
 		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+			return false
+		}
 		model, moderationBody = parsed.Model, parsed.ModerationBody()
 	} else if h.openAI.gatewayService != nil {
 		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
@@ -176,6 +183,46 @@ func (h *AsyncImageHandler) checkSecurityAuditBeforeSubmit(c *gin.Context, apiKe
 	decision := h.openAI.checkSecurityAudit(c, reqLog, apiKey, subject, service.ContentModerationProtocolOpenAIImages, model, moderationBody)
 	if decision != nil && !decision.AllowNextStage {
 		h.openAI.openAISecurityAuditError(c, decision)
+		return false
+	}
+	return true
+}
+
+func (h *AsyncImageHandler) checkPricingGuardBeforeSubmit(c *gin.Context, apiKey *service.APIKey, platform string, body []byte) bool {
+	if h == nil || h.openAI == nil || h.openAI.gatewayService == nil || apiKey == nil {
+		return true
+	}
+	model := ""
+	sizeTier := ""
+	if platform == service.PlatformGrok {
+		parsed := service.ParseGrokMediaRequest(c.GetHeader("Content-Type"), body)
+		if parsed.ParseErr != nil {
+			return true
+		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			imageTaskJSONError(c, http.StatusBadRequest, "invalid_request_error", service.ErrModelNameTooLong.Error())
+			return false
+		}
+		model = strings.TrimSpace(parsed.Model)
+		sizeTier = strings.TrimSpace(parsed.SizeTier)
+	} else {
+		parsed, err := h.openAI.gatewayService.ParseOpenAIImagesRequest(c, body)
+		if err != nil {
+			return true
+		}
+		model = strings.TrimSpace(parsed.Model)
+		sizeTier = strings.TrimSpace(parsed.SizeTier)
+	}
+	if model == "" {
+		return true
+	}
+	subscription, _ := middleware2.GetSubscriptionFromContext(c)
+	mapping, _ := h.openAI.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, model)
+	guard := h.openAI.gatewayService.CheckPreRequestPricingGuard(
+		c.Request.Context(), apiKey, subscription, mapping, nil, model, service.BillingRequestKindImage, sizeTier, "",
+	)
+	if guard.Reject {
+		writeOpenAIPricingUnavailableError(h.openAI, c, false)
 		return false
 	}
 	return true
@@ -239,6 +286,9 @@ func (h *AsyncImageHandler) validateRequest(c *gin.Context, platform string, bod
 		}
 		if strings.TrimSpace(parsed.Model) == "" {
 			return errors.New("model is required")
+		}
+		if len(parsed.Model) > service.MaxGatewayModelNameLength {
+			return service.ErrModelNameTooLong
 		}
 		return nil
 	}

@@ -11,9 +11,6 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 func TestUpdateUpstreamBillingProbeSnapshotRequiresSameIdentityAndSnapshot(t *testing.T) {
@@ -31,7 +28,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRequiresSameIdentityAndSnapshot(t *te
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
-			driver := entsql.OpenDB(dialect.Postgres, db)
+			driver := dbent.OpenDB(dbent.DialectPostgres, db)
 			client := dbent.NewClient(dbent.Driver(driver))
 			t.Cleanup(func() { _ = client.Close() })
 
@@ -94,7 +91,7 @@ func TestUpdateUpstreamBillingProbeSnapshotCommitsSnapshotAndOutboxAtomically(t 
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	driver := entsql.OpenDB(dialect.Postgres, db)
+	driver := dbent.OpenDB(dbent.DialectPostgres, db)
 	client := dbent.NewClient(dbent.Driver(driver))
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -135,7 +132,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRejectsChangedProxyIdentity(t *testin
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
@@ -171,7 +168,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRollsBackWhenOutboxFails(t *testing.T
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	driver := entsql.OpenDB(dialect.Postgres, db)
+	driver := dbent.OpenDB(dbent.DialectPostgres, db)
 	client := dbent.NewClient(dbent.Driver(driver))
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -210,7 +207,7 @@ func TestUpdateUpstreamBillingProbeSnapshotRejectsChangedBaselineRateMultiplier(
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
-	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
 
 	baselineRate := 0.25
@@ -253,7 +250,7 @@ func TestUpdateUpstreamBalanceAlertStateMonotonicObservedAtFence(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 
 		mock.ExpectExec(
@@ -292,7 +289,7 @@ func TestUpdateUpstreamBalanceAlertStateMonotonicObservedAtFence(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = db.Close() })
-		client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 		t.Cleanup(func() { _ = client.Close() })
 
 		mock.ExpectExec(`(?s)`+regexp.QuoteMeta("UPDATE accounts")+`.*`+regexp.QuoteMeta("$6::timestamptz IS NULL")).
@@ -308,6 +305,39 @@ func TestUpdateUpstreamBalanceAlertStateMonotonicObservedAtFence(t *testing.T) {
 		repo := newAccountRepositoryWithSQL(client, db, nil)
 		err = repo.UpdateUpstreamBalanceAlertState(context.Background(), &service.Account{
 			ID:          72,
+			Platform:    service.PlatformOpenAI,
+			Type:        service.AccountTypeAPIKey,
+			Credentials: map[string]any{"api_key": "test-key-must-not-leak"},
+		}, &service.UpstreamBalanceAlertState{
+			Alerting: false,
+		})
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("allows clean state reset even when alert and auto_pause are disabled", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = db.Close() })
+		client := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
+		t.Cleanup(func() { _ = client.Close() })
+
+		mock.ExpectExec(
+			`(?s)`+regexp.QuoteMeta("UPDATE accounts")+
+				`.*`+regexp.QuoteMeta("extra ? 'upstream_balance_alert_state'")+
+				`.*`+regexp.QuoteMeta("COALESCE($1::jsonb ->> 'alerting', 'false') = 'false'"),
+		).WithArgs(
+			sqlmock.AnyArg(),
+			int64(73),
+			service.PlatformOpenAI,
+			service.AccountTypeAPIKey,
+			mustCredentialsCASParam(t, map[string]any{"api_key": "test-key-must-not-leak"}),
+			nil,
+		).WillReturnResult(sqlmock.NewResult(0, 1))
+
+		repo := newAccountRepositoryWithSQL(client, db, nil)
+		err = repo.UpdateUpstreamBalanceAlertState(context.Background(), &service.Account{
+			ID:          73,
 			Platform:    service.PlatformOpenAI,
 			Type:        service.AccountTypeAPIKey,
 			Credentials: map[string]any{"api_key": "test-key-must-not-leak"},

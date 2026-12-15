@@ -3,44 +3,45 @@
     <!-- Outer Scene Tabs matching ccswitch.io/zh/ (Ki) -->
     <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
       <div
-        class="inline-flex max-w-full gap-1 overflow-x-auto rounded-xl border border-slate-200/90 bg-white/90 p-1 shadow-2xs dark:border-dark-700 dark:bg-dark-900/90"
+        class="inline-flex max-w-full gap-1 overflow-x-auto rounded-xl border border-default bg-default/90 p-1 shadow-2xs"
         role="tablist"
       >
-        <button
+        <UButton
           v-for="tab in sceneTabs"
           :key="tab.id"
           type="button"
           role="tab"
+          :color="activeScene === tab.id ? 'primary' : 'neutral'"
+          :variant="activeScene === tab.id ? 'solid' : 'ghost'"
+          size="xs"
           :data-testid="`demo-scene-tab-${tab.id}`"
           :aria-selected="activeScene === tab.id"
-          class="flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors sm:px-3.5 sm:text-[13px]"
-          :class="
-            activeScene === tab.id
-              ? 'bg-blue-600 text-white shadow-xs'
-              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-300 dark:hover:bg-dark-800 dark:hover:text-white'
-          "
+          class="shrink-0 gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium sm:px-3.5 sm:text-[13px]"
           @click="jumpToScene(tab.id)"
         >
           <CcSwitchLucideIcon :name="tab.icon" class-name="h-3.5 w-3.5" :stroke-width="1.9" />
           <span>{{ tab.label }}</span>
-        </button>
+        </UButton>
       </div>
 
-      <button
+      <UButton
         v-if="guidedMode && guideDismissed"
         type="button"
-        class="inline-flex h-8 items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 text-xs font-medium text-slate-600 transition hover:bg-slate-50 dark:border-dark-700 dark:bg-dark-900 dark:text-slate-300 dark:hover:bg-dark-800"
+        color="neutral"
+        variant="outline"
+        size="xs"
+        class="h-8 rounded-full px-3 text-xs font-medium"
         @click="guideDismissed = false"
       >
-        <span class="h-1.5 w-1.5 rounded-full bg-orange-500" />
+        <span class="h-1.5 w-1.5 rounded-full bg-warning" />
         <span>{{ msg.window.guided.reopen }}</span>
-      </button>
+      </UButton>
     </div>
 
     <!-- 1:1 CC Switch Interactive Desktop Window (.ccswitch-app-demo) -->
     <div class="relative mx-auto w-full">
       <div
-        class="pointer-events-none absolute -inset-2 rounded-3xl bg-gradient-to-r from-blue-500/10 to-sky-500/10 opacity-60 blur-2xl"
+        class="pointer-events-none absolute -inset-2 rounded-3xl bg-gradient-to-r from-primary/10 to-primary/5 opacity-60 blur-2xl"
         aria-hidden="true"
       />
       <div
@@ -225,6 +226,7 @@ import {
   getAppDefaultModel,
   resolveDemoSiteName,
 } from './ccswitch/ccswitchDemoData'
+import { SVG_SITE_GATEWAY } from './ccswitch/ccswitchIcons'
 import CcSwitchAppsPane from './ccswitch/CcSwitchAppsPane.vue'
 import CcSwitchExtraPanes from './ccswitch/CcSwitchExtraPanes.vue'
 import CcSwitchLucideIcon from './ccswitch/CcSwitchLucideIcon.vue'
@@ -488,7 +490,8 @@ function openAddEditor() {
   editorDraft.value = {
     mode: 'add',
     appId,
-    name: resolvedSiteName.value,
+    isSiteProvider: false,
+    name: '',
     endpoint: getAppDefaultEndpoint(appId, props.origin),
     apiKey: props.maskedKeyPreview || 'demo-••••-8a9f',
     model: getAppDefaultModel(appId),
@@ -500,6 +503,7 @@ function openEditEditor(provider: CcsProviderItem) {
   editorDraft.value = {
     mode: 'edit',
     appId,
+    isSiteProvider: Boolean(provider.isSiteProvider),
     originalName: provider.name,
     name: provider.name,
     endpoint: provider.subtitle,
@@ -513,9 +517,12 @@ function saveEditorDraft() {
   if (!d) return
   const app = CC_SWITCH_APP_MAP[d.appId]
   if (!app) return
-  const cleanName = d.name.trim() || resolvedSiteName.value
-  const isSite = d.mode === 'add' || cleanName === resolvedSiteName.value
-  if (isSite) {
+  const currentSiteName = customSiteProviders.value[d.appId]?.name ?? resolvedSiteName.value
+  const isSiteEdit =
+    d.mode === 'edit' && (Boolean(d.isSiteProvider) || d.originalName === currentSiteName)
+  const cleanName = d.name.trim() || (isSiteEdit ? resolvedSiteName.value : '')
+  if (!cleanName) return
+  if (isSiteEdit) {
     customSiteProviders.value = {
       ...customSiteProviders.value,
       [d.appId]: createSiteProvider(
@@ -529,19 +536,41 @@ function saveEditorDraft() {
     }
   } else {
     const existing = customEditedProviders.value[d.appId] ?? [...app.providers]
-    customEditedProviders.value = {
-      ...customEditedProviders.value,
-      [d.appId]: existing.map((p) =>
-        p.name === d.originalName
-          ? {
-              ...p,
-              name: cleanName,
-              subtitle: d.endpoint.trim(),
-              modelBadge: d.model.trim() || p.modelBadge,
-              maskedKeyPreview: d.apiKey.trim() || p.maskedKeyPreview,
-            }
-          : p,
-      ),
+    if (d.mode === 'add') {
+      const nextItem: CcsProviderItem = {
+        id: `custom-${d.appId}-${Date.now()}-${existing.length}`,
+        iconSvg: SVG_SITE_GATEWAY,
+        iconBg: 'bg-slate-500/15',
+        iconColor: 'currentColor',
+        name: cleanName,
+        subtitle: d.endpoint.trim(),
+        modelBadge: d.model.trim() || getAppDefaultModel(d.appId),
+        maskedKeyPreview: d.apiKey.trim() || props.maskedKeyPreview || 'demo-••••-8a9f',
+      }
+      const duplicateIdx = existing.findIndex((p) => p.name === cleanName)
+      const nextList =
+        duplicateIdx >= 0
+          ? existing.map((p, idx) => (idx === duplicateIdx ? { ...p, ...nextItem, id: p.id } : p))
+          : [...existing, nextItem]
+      customEditedProviders.value = {
+        ...customEditedProviders.value,
+        [d.appId]: nextList,
+      }
+    } else {
+      customEditedProviders.value = {
+        ...customEditedProviders.value,
+        [d.appId]: existing.map((p) =>
+          p.name === d.originalName
+            ? {
+                ...p,
+                name: cleanName,
+                subtitle: d.endpoint.trim(),
+                modelBadge: d.model.trim() || p.modelBadge,
+                maskedKeyPreview: d.apiKey.trim() || p.maskedKeyPreview,
+              }
+            : p,
+        ),
+      }
     }
   }
   showToast({ text: fmt(msg.value.window.editor.savedToast, { name: cleanName }) })

@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
 	openapi "github.com/alibabacloud-go/darabonba-openapi/v2/client"
 	openapiutil "github.com/alibabacloud-go/darabonba-openapi/v2/utils"
 	"github.com/alibabacloud-go/tea/dara"
@@ -27,7 +27,7 @@ type aliyunMachineTranslator struct {
 
 // NewAliyunMachineTranslator creates the backend translator. Empty credentials
 // are allowed so local installations can start before translation is set up.
-func NewAliyunMachineTranslator(cfg *config.Config) service.AnnouncementTranslator {
+func NewAliyunMachineTranslator(cfg *config.Config) announcement.AnnouncementTranslator {
 	translator := &aliyunMachineTranslator{}
 	if cfg != nil {
 		translator.accessKeyID = strings.TrimSpace(cfg.AliyunMT.AccessKeyID)
@@ -41,7 +41,7 @@ func NewAliyunMachineTranslator(cfg *config.Config) service.AnnouncementTranslat
 
 func (t *aliyunMachineTranslator) TranslateChineseToEnglish(ctx context.Context, text string) (string, error) {
 	if t == nil || t.accessKeyID == "" || t.accessKeySecret == "" {
-		return "", service.ErrAnnouncementTranslationNotConfigured
+		return "", announcement.ErrAnnouncementTranslationNotConfigured
 	}
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -58,7 +58,7 @@ func (t *aliyunMachineTranslator) TranslateChineseToEnglish(ctx context.Context,
 		ConnectTimeout:  dara.Int(10_000),
 		ReadTimeout:     dara.Int(20_000),
 	}); err != nil {
-		return "", service.ErrAnnouncementTranslationNotConfigured
+		return "", announcement.ErrAnnouncementTranslationNotConfigured
 	}
 
 	return callAliyunTranslateGeneral(ctx, client, text)
@@ -91,15 +91,15 @@ func callAliyunTranslateGeneral(ctx context.Context, client *openapi.Client, tex
 		}
 		var networkErr net.Error
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || (errors.As(err, &networkErr) && networkErr.Timeout()) {
-			return "", service.ErrAnnouncementTranslationTimeout
+			return "", announcement.ErrAnnouncementTranslationTimeout
 		}
-		return "", service.ErrAnnouncementTranslationFailed
+		return "", announcement.ErrAnnouncementTranslationFailed
 	}
 
 	// CallApiWithCtx wraps the parsed JSON alongside HTTP status and headers.
 	body, ok := response["body"].(map[string]any)
 	if !ok {
-		return "", service.ErrAnnouncementTranslationFailed
+		return "", announcement.ErrAnnouncementTranslationFailed
 	}
 	if code := fmt.Sprint(body["Code"]); code != "200" {
 		return "", aliyunTranslationError(code, http.StatusOK)
@@ -107,7 +107,7 @@ func callAliyunTranslateGeneral(ctx context.Context, client *openapi.Client, tex
 	data, _ := body["Data"].(map[string]any)
 	translated, ok := data["Translated"].(string)
 	if !ok || strings.TrimSpace(translated) == "" {
-		return "", service.ErrAnnouncementTranslationFailed
+		return "", announcement.ErrAnnouncementTranslationFailed
 	}
 	return translated, nil
 }
@@ -115,17 +115,17 @@ func callAliyunTranslateGeneral(ctx context.Context, client *openapi.Client, tex
 func aliyunTranslationError(code string, status int) error {
 	switch code {
 	case "10001":
-		return service.ErrAnnouncementTranslationTimeout
+		return announcement.ErrAnnouncementTranslationTimeout
 	case "10009", "InvalidAccessKeyId.NotFound", "SignatureDoesNotMatch":
-		return service.ErrAnnouncementTranslationAccessDenied
+		return announcement.ErrAnnouncementTranslationAccessDenied
 	case "10010", "10013":
-		return service.ErrAnnouncementTranslationUnavailable
+		return announcement.ErrAnnouncementTranslationUnavailable
 	}
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return service.ErrAnnouncementTranslationAccessDenied
+		return announcement.ErrAnnouncementTranslationAccessDenied
 	case http.StatusGatewayTimeout:
-		return service.ErrAnnouncementTranslationTimeout
+		return announcement.ErrAnnouncementTranslationTimeout
 	}
-	return service.ErrAnnouncementTranslationFailed
+	return announcement.ErrAnnouncementTranslationFailed
 }

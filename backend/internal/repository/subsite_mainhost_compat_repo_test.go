@@ -5,13 +5,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"regexp"
-	"strings"
-	"testing"
-	"time"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -20,13 +13,17 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
 )
 
 func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T) {
 	d := func(v string) decimal.Decimal { return decimal.RequireFromString(v) }
 
 	t.Run("pure pre-migration balance cannot be forfeited by owner", func(t *testing.T) {
-		w, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("200"), d("0"), d("0"), d("200"))
+		w, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("200"), d("0"), d("0"), d("200"), d("0"))
 		require.True(t, w.Equal(d("200")))
 		require.True(t, ref.Equal(d("0")))
 		require.True(t, forf.Equal(d("0")))
@@ -36,7 +33,7 @@ func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T
 
 	t.Run("ownerNetFunded Tier 1 stays refundable while pre-migration balance stays protected from Tier 2", func(t *testing.T) {
 		// bal=250 (200 pre-migration + 50 owner transfer), netFunded=50 -> ref=50, forf=0, maxDed=50
-		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("250"), d("0"), d("50"), d("200"))
+		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("250"), d("0"), d("50"), d("200"), d("0"))
 		require.True(t, ref.Equal(d("50")))
 		require.True(t, forf.Equal(d("0")))
 		require.True(t, maxDed.Equal(d("50")))
@@ -45,7 +42,7 @@ func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T
 
 	t.Run("post-migration online topup above protected pre-migration balance remains forfeitable", func(t *testing.T) {
 		// bal=350 (200 pre-migration + 50 owner + 100 post-migration online), netFunded=50 -> ref=50, forf=100, maxDed=150
-		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("350"), d("0"), d("50"), d("200"))
+		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("350"), d("0"), d("50"), d("200"), d("0"))
 		require.True(t, ref.Equal(d("50")))
 		require.True(t, forf.Equal(d("100")))
 		require.True(t, maxDed.Equal(d("150")))
@@ -54,7 +51,7 @@ func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T
 
 	t.Run("current balance below pre-migration snapshot caps protected to current balance and keeps Tier 1 bounded by ownerNetFunded", func(t *testing.T) {
 		// bal=150, pre=200, netFunded=50 -> protected=150, ref=50, forf=0, maxDed=50
-		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("150"), d("0"), d("50"), d("200"))
+		_, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("150"), d("0"), d("50"), d("200"), d("0"))
 		require.True(t, prot.Equal(d("150")))
 		require.True(t, ref.Equal(d("50")))
 		require.True(t, forf.Equal(d("0")))
@@ -63,7 +60,7 @@ func TestComputeProtectedClawbackLimits_ProtectsPreMigrationBalance(t *testing.T
 
 	t.Run("unsettled settlements reduce forfeitable ceiling without eroding protected balance", func(t *testing.T) {
 		// bal=250, unsettled=30 (withdrawable=220), pre=200, netFunded=0 -> forf=20, maxDed=20
-		w, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("250"), d("30"), d("0"), d("200"))
+		w, ref, forf, maxDed, prot := computeProtectedClawbackLimits(d("250"), d("30"), d("0"), d("200"), d("0"))
 		require.True(t, w.Equal(d("220")))
 		require.True(t, ref.Equal(d("0")))
 		require.True(t, forf.Equal(d("20")))
@@ -79,7 +76,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		mock.ExpectQuery(`SELECT email, COALESCE\(username, ''\), role, status, balance_disabled, subsite_id, balance::text, COALESCE\(subsite_pre_migration_balance, 0\)::text`).
 			WithArgs(int64(101)).
@@ -96,7 +93,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"transfer"}).AddRow("40.00000000"))
 		mock.ExpectQuery(`(?s)FROM redeem_codes`).
 			WithArgs(int64(7), int64(101)).
-			WillReturnRows(sqlmock.NewRows([]string{"redeem"}).AddRow("0.00000000"))
+			WillReturnRows(sqlmock.NewRows([]string{"uninvoiced", "invoiced"}).AddRow("0.00000000", "0.00000000"))
 		mock.ExpectQuery(`(?s)FROM subsite_offline_clawbacks`).
 			WithArgs(int64(7), int64(101)).
 			WillReturnRows(sqlmock.NewRows([]string{"clawback"}).AddRow("0.00000000"))
@@ -117,9 +114,13 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		mock.ExpectBegin()
+		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
+			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
+			WithArgs(int64(10)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -131,12 +132,14 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 				AddRow(int64(101), "263.92000000", int64(7), "user", "263.92000000"))
 		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_offline_clawbacks`)).
 			WithArgs(int64(7), "k-prot-1").WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`(?s)FROM media_billing_jobs`).
+			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"m", "g", "b", "p"}).AddRow(false, false, false, false))
 		mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s`).
 			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("0.00000000"))
 		mock.ExpectQuery(`(?s)FROM subsite_commission_ledger`).
 			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"transfer"}).AddRow("0.00000000"))
 		mock.ExpectQuery(`(?s)FROM redeem_codes`).
-			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"redeem"}).AddRow("0.00000000"))
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"uninvoiced", "invoiced"}).AddRow("0.00000000", "0.00000000"))
 		mock.ExpectQuery(`(?s)FROM subsite_offline_clawbacks`).
 			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"clawback"}).AddRow("0.00000000"))
 		mock.ExpectRollback()
@@ -159,10 +162,14 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer func() { _ = db.Close() }()
-		repo := NewSubsiteRepository(db).(*subsiteRepository)
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		// bal=260, pre_migration=200, ownerNetFunded=20 -> maxRefundable=20, maxForfeitable=40, deduct=60, afterBal=200!
 		mock.ExpectBegin()
+		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
+			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
+			WithArgs(int64(10)).WillReturnError(sql.ErrNoRows)
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -174,6 +181,8 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 				AddRow(int64(101), "260.00000000", "active", int64(7), "user", "200.00000000"))
 		mock.ExpectQuery(regexp.QuoteMeta(`FROM subsite_disable_reclaims`)).
 			WithArgs(int64(7), "k-dis-prot").WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`(?s)FROM media_billing_jobs`).
+			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"m", "g", "b", "p"}).AddRow(false, false, false, false))
 		mock.ExpectExec(`UPDATE users\s+SET status = \$1, updated_at = NOW\(\)`).
 			WithArgs(service.StatusDisabled, int64(101), int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s`).
@@ -181,7 +190,7 @@ func TestSubsiteRepoClawback_PreMigrationBalanceProtection(t *testing.T) {
 		mock.ExpectQuery(`(?s)FROM subsite_commission_ledger`).
 			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"transfer"}).AddRow("20.00000000"))
 		mock.ExpectQuery(`(?s)FROM redeem_codes`).
-			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"redeem"}).AddRow("0.00000000"))
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"uninvoiced", "invoiced"}).AddRow("0.00000000", "0.00000000"))
 		mock.ExpectQuery(`(?s)FROM subsite_offline_clawbacks`).
 			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"clawback"}).AddRow("0.00000000"))
 		mock.ExpectExec(`UPDATE users\s+SET balance = balance - \$1, updated_at = NOW\(\)`).
@@ -312,7 +321,7 @@ func TestBindUserSubsiteIfEmpty_ReusesEntTxFromContext(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 
-	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	entClient := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	tx, err := entClient.Tx(ctx)
 	require.NoError(t, err)
 	txCtx := dbent.NewTxContext(ctx, tx)
@@ -346,7 +355,7 @@ func TestSubsiteRepo_TxAware_GetUserSubsiteID_And_IncrementDailyNewUsers(t *test
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectRollback()
 
-	entClient := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	entClient := dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	tx, err := entClient.Tx(ctx)
 	require.NoError(t, err)
 	txCtx := dbent.NewTxContext(ctx, tx)

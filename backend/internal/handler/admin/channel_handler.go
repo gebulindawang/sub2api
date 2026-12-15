@@ -23,6 +23,7 @@ type ChannelHandler struct {
 	billingService              *service.BillingService
 	pricingService              *service.PricingService
 	upstreamBillingProbeService *service.UpstreamBillingProbeService
+	pricingIntegrityService     *service.PricingIntegrityService
 }
 
 // NewChannelHandler creates a new admin channel handler
@@ -35,6 +36,14 @@ func NewChannelHandler(channelService *service.ChannelService, billingService *s
 func (h *ChannelHandler) SetUpstreamBillingProbeService(svc *service.UpstreamBillingProbeService) {
 	if h != nil {
 		h.upstreamBillingProbeService = svc
+	}
+}
+
+// SetPricingIntegrityService wires PricingIntegrityService for read-only
+// billing resolution preview and pricing integrity audits.
+func (h *ChannelHandler) SetPricingIntegrityService(svc *service.PricingIntegrityService) {
+	if h != nil {
+		h.pricingIntegrityService = svc
 	}
 }
 
@@ -1015,4 +1024,76 @@ func RespondChannelSyncUpstreamTimePricing(
 // POST /api/v1/admin/channels/pricing/sync-upstream-time-pricing
 func (h *ChannelHandler) SyncUpstreamTimePricing(c *gin.Context) {
 	RespondChannelSyncUpstreamTimePricing(c, h.upstreamBillingProbeService, nil)
+}
+
+type domesticPricingBatchRequest struct {
+	GroupIDs        []int64  `json:"group_ids" binding:"required,min=1,max=50"`
+	CNYExchangeRate *float64 `json:"cny_exchange_rate"`
+}
+
+type domesticPricingBatchEntryResponse struct {
+	channelModelPricingResponse
+	SourceModel     string `json:"source_model"`
+	MatchedProvider string `json:"matched_provider"`
+}
+
+type domesticPricingBatchResponse struct {
+	ExchangeRate    float64                             `json:"exchange_rate"`
+	MatchedCount    int                                 `json:"matched_count"`
+	UnmatchedModels []string                            `json:"unmatched_models"`
+	Entries         []domesticPricingBatchEntryResponse `json:"entries"`
+}
+
+// RespondChannelDomesticPricingBatch handles read-only batch domestic CNY pricing
+// draft generation for both main-site admin and subsite self-operated channels.
+func RespondChannelDomesticPricingBatch(
+	c *gin.Context,
+	channelService *service.ChannelService,
+	subsiteID *int64,
+) {
+	middleware.SkipAudit(c)
+	if channelService == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	var req domesticPricingBatchRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.ErrorFrom(c, infraerrors.BadRequest("INVALID_REQUEST", "group_ids is required (1-50)"))
+		return
+	}
+	res, err := channelService.PreviewDomesticOfficialPricingBatch(
+		c.Request.Context(),
+		subsiteID,
+		req.GroupIDs,
+		req.CNYExchangeRate,
+	)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	entries := make([]domesticPricingBatchEntryResponse, 0, len(res.Entries))
+	for i := range res.Entries {
+		item := res.Entries[i]
+		entries = append(entries, domesticPricingBatchEntryResponse{
+			channelModelPricingResponse: pricingToResponse(&item.Pricing),
+			SourceModel:                 item.SourceModel,
+			MatchedProvider:             item.MatchedProvider,
+		})
+	}
+	unmatched := res.UnmatchedModels
+	if unmatched == nil {
+		unmatched = []string{}
+	}
+	response.Success(c, domesticPricingBatchResponse{
+		ExchangeRate:    res.ExchangeRate,
+		MatchedCount:    res.MatchedCount,
+		UnmatchedModels: unmatched,
+		Entries:         entries,
+	})
+}
+
+// DomesticPricingBatch 一键按官方人民币定价批量生成关联分组国产模型定价草稿（只读不落库）
+// POST /api/v1/admin/channels/domestic-pricing-batch
+func (h *ChannelHandler) DomesticPricingBatch(c *gin.Context) {
+	RespondChannelDomesticPricingBatch(c, h.channelService, nil)
 }

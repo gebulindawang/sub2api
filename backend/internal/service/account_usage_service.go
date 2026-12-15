@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	httppool "github.com/Wei-Shaw/sub2api/internal/pkg/httpclient"
 	openaipkg "github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -88,6 +89,10 @@ type UsageLogRepository interface {
 
 type accountWindowStatsBatchReader interface {
 	GetAccountWindowStatsBatch(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*usagestats.AccountStats, error)
+}
+
+type accountRecentCacheStatsBatchReader interface {
+	GetAccountRecentCacheStatsBatch(ctx context.Context, accountIDs []int64, groupID int64, startTime time.Time) (map[int64]*usagestats.AccountCacheStats, error)
 }
 
 // apiUsageCache 缓存从 Anthropic API 获取的使用率数据（utilization, resets_at）
@@ -325,6 +330,41 @@ type AccountUsageService struct {
 	tlsFPProfileService     *TLSFingerprintProfileService
 	agentIdentityTaskMu     sync.Mutex
 	agentIdentityWS         agentIdentityWSConnectionInvalidator
+	cfg                     *config.Config
+}
+
+// SetConfig injects config for allow_private_hosts policy checks in probeOpenAICodexSnapshot.
+func (s *AccountUsageService) SetConfig(cfg *config.Config) {
+	if s != nil {
+		s.cfg = cfg
+	}
+}
+
+func (s *AccountUsageService) allowPrivateHostsForProbe(account *Account) bool {
+	if account != nil && account.SubsiteID != nil {
+		return false
+	}
+	var cfg *config.Config
+	if s != nil {
+		cfg = s.cfg
+		if cfg == nil && s.antigravityQuotaFetcher != nil {
+			cfg = s.antigravityQuotaFetcher.cfg
+		}
+	}
+	return cfg != nil && cfg.Security.URLAllowlist.AllowPrivateHosts
+}
+
+func (s *AccountUsageService) probeProxyRepo() ProxyRepository {
+	if s == nil {
+		return nil
+	}
+	if s.openAIQuotaService != nil && s.openAIQuotaService.proxyRepo != nil {
+		return s.openAIQuotaService.proxyRepo
+	}
+	if s.antigravityQuotaFetcher != nil && s.antigravityQuotaFetcher.proxyRepo != nil {
+		return s.antigravityQuotaFetcher.proxyRepo
+	}
+	return nil
 }
 
 // NewAccountUsageService 创建AccountUsageService实例
@@ -953,7 +993,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	req.Host = "chatgpt.com"
 	req.Header.Set("Content-Type", "application/json")
 	if account.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, account)
+		authHeaders, authErr := buildAgentIdentityAuthenticationHeadersWithProxyRepo(ctx, s.accountRepo, s.probeProxyRepo(), s.agentIdentityWS, &s.agentIdentityTaskMu, account)
 		if authErr != nil {
 			return nil, fmt.Errorf("build Agent Identity authentication: %w", authErr)
 		}
@@ -982,18 +1022,21 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	enforceCodexIdentityHeadersWithUA(req.Header, account.GetOpenAIUserAgent())
 	setOpenAIChatGPTAccountHeaders(req.Header, account)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := ResolveAccountProxyURL(reqCtx, account, s.probeProxyRepo())
+	if err != nil {
+		return nil, fmt.Errorf("resolve account proxy for openai probe: %w", err)
 	}
 	client, err := httppool.GetClient(httppool.Options{
 		ProxyURL:              proxyURL,
 		Timeout:               15 * time.Second,
 		ResponseHeaderTimeout: 10 * time.Second,
+		ValidateResolvedIP:    true,
+		AllowPrivateHosts:     s.allowPrivateHostsForProbe(account),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("build openai probe client: %w", err)
 	}
+	client = cloneHTTPClientWithoutRedirects(client)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("openai codex probe request failed: %w", err)
@@ -1192,7 +1235,16 @@ func (s *AccountUsageService) getAntigravityUsage(ctx context.Context, account *
 		fetchCtx, fetchCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer fetchCancel()
 
-		proxyURL := s.antigravityQuotaFetcher.GetProxyURL(fetchCtx, account)
+		proxyURL, proxyErr := s.antigravityQuotaFetcher.GetProxyURL(fetchCtx, account)
+		if proxyErr != nil {
+			degraded := buildAntigravityDegradedUsage(fmt.Errorf("resolve account proxy: %w", proxyErr))
+			s.cache.antigravityCache.Store(account.ID, &antigravityUsageCache{
+				accessTokenHash: accessTokenHash,
+				usageInfo:       degraded,
+				timestamp:       time.Now(),
+			})
+			return degraded, nil
+		}
 		fetchResult, err := s.antigravityQuotaFetcher.FetchQuota(fetchCtx, account, proxyURL)
 		if err != nil {
 			degraded := buildAntigravityDegradedUsage(err)
@@ -1615,6 +1667,78 @@ func windowStatsFromAccountStats(stats *usagestats.AccountStats) *WindowStats {
 		StandardCost: stats.StandardCost,
 		UserCost:     stats.UserCost,
 	}
+}
+
+// NormalizeAccountCacheWindowMinutes constrains the rolling cache-rate window
+// to the supported fast indexed intervals {5, 15, 60} minutes (default 5).
+func NormalizeAccountCacheWindowMinutes(minutes int) int {
+	switch minutes {
+	case 5, 15, 60:
+		return minutes
+	default:
+		return 5
+	}
+}
+
+// GetRecentCacheStatsBatch returns rolling-window prompt-cache statistics for a
+// batch of accounts, optionally restricted to a specific groupID (> 0).
+func (s *AccountUsageService) GetRecentCacheStatsBatch(
+	ctx context.Context,
+	accountIDs []int64,
+	groupID int64,
+	windowMinutes int,
+) (map[int64]*usagestats.AccountCacheStats, error) {
+	uniqueIDs := make([]int64, 0, len(accountIDs))
+	seen := make(map[int64]struct{}, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if accountID <= 0 {
+			continue
+		}
+		if _, exists := seen[accountID]; exists {
+			continue
+		}
+		seen[accountID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, accountID)
+	}
+
+	result := make(map[int64]*usagestats.AccountCacheStats, len(uniqueIDs))
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	windowMinutes = NormalizeAccountCacheWindowMinutes(windowMinutes)
+	startTime := time.Now().UTC().Add(-time.Duration(windowMinutes) * time.Minute)
+	if groupID < 0 {
+		groupID = 0
+	}
+
+	if s == nil || s.usageLogRepo == nil {
+		for _, id := range uniqueIDs {
+			result[id] = &usagestats.AccountCacheStats{}
+		}
+		return result, nil
+	}
+
+	batchReader, ok := s.usageLogRepo.(accountRecentCacheStatsBatchReader)
+	if !ok {
+		for _, id := range uniqueIDs {
+			result[id] = &usagestats.AccountCacheStats{}
+		}
+		return result, nil
+	}
+
+	loaded, err := batchReader.GetAccountRecentCacheStatsBatch(ctx, uniqueIDs, groupID, startTime)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range uniqueIDs {
+		if stats := loaded[id]; stats != nil {
+			result[id] = stats
+		} else {
+			result[id] = &usagestats.AccountCacheStats{}
+		}
+	}
+	return result, nil
 }
 
 func buildCodexUsageProgressFromExtra(extra map[string]any, window string, now time.Time) *UsageProgress {

@@ -254,6 +254,8 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.openaiExperimentalScheduler.description": "默认关闭。开启后仅影响本网关在 OpenAI 账号间的实验性调度选择逻辑，不代表上游 OpenAI 官方能力。",
     "admin.settings.openaiExperimentalScheduler.lowRatePriorityTitle": "低倍率优先",
     "admin.settings.openaiExperimentalScheduler.lowRatePriorityDescription": "开启后优先选择计费倍率较低的账号；倍率相同时，再比较账号优先级和当前负载等。启用实验调度策略后，此开关不生效。",
+    "admin.settings.openaiExperimentalScheduler.capabilityAutoDetectTitle": "上游能力自动探测与分流",
+    "admin.settings.openaiExperimentalScheduler.capabilityAutoDetectDescription": "默认开启。当上游返回 Codex/订阅共享能力不支持错误时自动缓存受限能力，后续匹配请求自动跳过该上游并切换用户会话粘性。",
     "admin.settings.openaiExperimentalScheduler.oauthRateTitle": "OAuth 调度参考倍率",
     "admin.settings.openaiExperimentalScheduler.oauthRatePriorityDescription": "同一分组同时包含 API Key 和 OAuth 账号时，OAuth 账号按此倍率与已探测的 API Key 计费倍率一起排序。",
     "admin.settings.openaiExperimentalScheduler.oauthRateWeightedDescription": "同一分组同时包含 API Key 和 OAuth 账号时，计算“计费倍率”得分时，OAuth 账号按此倍率参与计算。",
@@ -432,6 +434,11 @@ const baseSettingsResponse = {
   registration_enabled: true,
   email_verify_enabled: false,
   registration_email_suffix_whitelist: [],
+  registration_email_domain_quota_enabled: false,
+  registration_email_alias_block_enabled: false,
+  registration_ip_limit_enabled: false,
+  registration_ip_limit_count: 3,
+  registration_ip_limit_window_hours: 24,
   promo_code_enabled: true,
   invitation_code_enabled: false,
   password_reset_enabled: false,
@@ -570,6 +577,7 @@ const baseSettingsResponse = {
   openai_advanced_scheduler_enabled: false,
   openai_advanced_scheduler_sticky_weighted_enabled: false,
   openai_advanced_scheduler_subscription_priority_enabled: false,
+  openai_capability_auto_detect_enabled: true,
   openai_advanced_scheduler_lb_top_k: "",
   openai_advanced_scheduler_weight_priority: "",
   openai_advanced_scheduler_weight_load: "",
@@ -783,18 +791,22 @@ describe("admin SettingsView email domain quota copy", () => {
     expect(enCommon.auth.emailDomainRegistrationLimit).toContain("mainstream email");
     expect(enCommon.auth.emailDomainRegistrationLimit).toContain("contact support");
 
-    // 白名单 hint 描述严格默认语义；额度语义移入独立开关的 hint。
+    // 白名单 hint 描述严格默认语义（含关闭邮箱验证也严格生效）；额度语义移入独立开关的 hint。
     const zhWhitelistHint = zhSettings.settings.registration.emailSuffixWhitelistHint;
     const enWhitelistHint = enSettings.settings.registration.emailSuffixWhitelistHint;
     expect(zhWhitelistHint).toContain("留空则不限制");
+    expect(zhWhitelistHint).toContain("关闭邮箱验证");
     expect(enWhitelistHint).toContain("leave empty for no restriction");
+    expect(enWhitelistHint).toContain("email verification is disabled");
 
     const zhQuotaHint = zhSettings.settings.registration.emailDomainQuotaHint;
     const enQuotaHint = enSettings.settings.registration.emailDomainQuotaHint;
     expect(zhQuotaHint).toContain("其他可注册主域名各限注册一个账户");
     expect(zhQuotaHint).toContain("关闭时非白名单域名直接拒绝");
+    expect(zhQuotaHint).toContain("关闭邮箱验证");
     expect(enQuotaHint).toContain("one account");
     expect(enQuotaHint).toContain("When disabled");
+    expect(enQuotaHint).toContain("email verification is off");
   });
 });
 
@@ -2452,6 +2464,8 @@ describe("admin SettingsView command-palette deep links", () => {
 
     expect((wrapper.vm as unknown as { activeTab: string }).activeTab).toBe("security");
     const section = wrapper.get("#settings-linuxdo");
+    expect(wrapper.get('[data-testid="security-advanced-engineering-toggle"]').attributes("aria-expanded")).toBe("true");
+    expect(wrapper.get('[data-testid="security-advanced-engineering-content"]').isVisible()).toBe(true);
     expect(section.classes()).toContain("settings-section-highlight");
     expect(section.text()).toContain("admin.settings.linuxdo.title");
     wrapper.unmount();
@@ -3324,6 +3338,190 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
         wecom_notify_enabled: false,
       }),
     );
+    wrapper.unmount();
+  });
+
+  it("collapses unused 4 OAuth providers on security tab and high-risk engineering knobs on gateway tab by default without affecting save payload", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      site_name: "Sub2API",
+      billing_balance_preauthorization_enabled: true,
+      enable_fingerprint_unification: true,
+      enable_cch_signing: true,
+      wechat_connect_enabled: true,
+      oidc_connect_enabled: true,
+      openai_advanced_scheduler_enabled: true,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+
+    // 1. Security tab: GitHub/Google OAuth visible at top; 4 unused OAuth folded by default
+    await openSecurityTab(wrapper);
+    expect(wrapper.get("#settings-email-oauth").isVisible()).toBe(true);
+    const secToggle = wrapper.get('[data-testid="security-advanced-engineering-toggle"]');
+    const secContent = wrapper.get('[data-testid="security-advanced-engineering-content"]');
+    expect(secToggle.attributes("aria-expanded")).toBe("false");
+    expect(secContent.isVisible()).toBe(false);
+    // All 4 unused OAuth sections stay mounted in DOM for bindings & deep links
+    expect(wrapper.find("#settings-linuxdo").exists()).toBe(true);
+    expect(wrapper.find("#settings-wechat").exists()).toBe(true);
+    expect(wrapper.find("#settings-dingtalk").exists()).toBe(true);
+    expect(wrapper.find("#settings-oidc").exists()).toBe(true);
+
+    // Expanding reveals them and shows warning
+    await secToggle.trigger("click");
+    await flushPromises();
+    expect(secToggle.attributes("aria-expanded")).toBe("true");
+    expect(secContent.isVisible()).toBe(true);
+    expect(secContent.text()).toContain("admin.settings.advancedEngineering.warning");
+    // Collapse back before save check
+    await secToggle.trigger("click");
+    await flushPromises();
+    expect(secContent.isVisible()).toBe(false);
+
+    // 2. Gateway tab: daily controls visible; high-risk engineering panel collapsed by default
+    await openGatewayTab(wrapper);
+    expect(wrapper.get("#settings-gateway-forwarding").isVisible()).toBe(true);
+    const gwToggle = wrapper.get('[data-testid="gateway-advanced-engineering-toggle"]');
+    const gwContent = wrapper.get('[data-testid="gateway-advanced-engineering-content"]');
+    expect(gwToggle.attributes("aria-expanded")).toBe("false");
+    expect(gwContent.isVisible()).toBe(false);
+    // High-risk sections remain mounted inside v-show
+    expect(wrapper.find("#settings-gateway-redline-billing").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-experimental-scheduler").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-protocol-fingerprint").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-rectifier").exists()).toBe(true);
+    expect(wrapper.find("#settings-gateway-beta-policy").exists()).toBe(true);
+
+    // Expanding reveals them
+    await gwToggle.trigger("click");
+    await flushPromises();
+    expect(gwToggle.attributes("aria-expanded")).toBe("true");
+    expect(gwContent.isVisible()).toBe(true);
+    await gwToggle.trigger("click");
+    await flushPromises();
+    expect(gwContent.isVisible()).toBe(false);
+
+    // 3. Editing an unrelated field while both panels are collapsed preserves all folded values
+    formOf(wrapper).site_name = "Sub2API Updated";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const payload = settingsPayload();
+    expect(payload).toMatchObject({ site_name: "Sub2API Updated" });
+    expect(payload).not.toHaveProperty("billing_balance_preauthorization_enabled");
+    expect(payload).not.toHaveProperty("enable_fingerprint_unification");
+    expect(payload).not.toHaveProperty("enable_cch_signing");
+    expect(payload).not.toHaveProperty("wechat_connect_enabled");
+    expect(payload).not.toHaveProperty("oidc_connect_enabled");
+    expect(payload).not.toHaveProperty("openai_advanced_scheduler_enabled");
+    expect(formOf(wrapper).billing_balance_preauthorization_enabled).toBe(true);
+    expect(formOf(wrapper).enable_fingerprint_unification).toBe(true);
+    expect(formOf(wrapper).enable_cch_signing).toBe(true);
+    expect(formOf(wrapper).wechat_connect_enabled).toBe(true);
+    expect(formOf(wrapper).oidc_connect_enabled).toBe(true);
+    expect(formOf(wrapper).openai_advanced_scheduler_enabled).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("auto-commits uncommitted email suffix whitelist draft on save, renders blacklist editor as sibling, and saves same-IP registration limit settings", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      email_verify_enabled: false,
+      registration_email_suffix_whitelist: [],
+      registration_ip_limit_enabled: false,
+      registration_ip_limit_count: 3,
+      registration_ip_limit_window_hours: 24,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    // RegistrationEmailBlacklistEditor must NOT be nested inside any SettingRow hint.
+    const blacklistEditor = wrapper.find('[data-testid="email-blacklist-editor"]');
+    expect(blacklistEditor.exists()).toBe(true);
+    expect(blacklistEditor.element.closest(".setting-row__hint")).toBeNull();
+
+    // Same-IP limit numeric inputs are hidden while disabled, then appear when enabled.
+    expect(wrapper.find('[data-testid="registration-ip-limit-toggle"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="registration-ip-limit-count-input"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="registration-ip-limit-window-hours-input"]').exists()).toBe(false);
+
+    formOf(wrapper).registration_ip_limit_enabled = true;
+    formOf(wrapper).registration_ip_limit_count = 5;
+    formOf(wrapper).registration_ip_limit_window_hours = 0;
+
+    // Type "@qq.com" into whitelist draft input WITHOUT pressing Enter or blur, then immediately save.
+    const draftInput = wrapper.get(
+      'input[placeholder="admin.settings.registration.emailSuffixWhitelistPlaceholder"]',
+    );
+    await draftInput.setValue("@qq.com");
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="registration-ip-limit-count-input"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="registration-ip-limit-window-hours-input"]').exists()).toBe(true);
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(settingsPayload()).toMatchObject({
+      registration_email_suffix_whitelist: ["@qq.com"],
+      registration_ip_limit_enabled: true,
+      registration_ip_limit_count: 5,
+      registration_ip_limit_window_hours: 0,
+    });
+    wrapper.unmount();
+  });
+
+  it("rejects empty IP limit numeric strings and invalid email whitelist drafts without wiping invalid input", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      registration_email_suffix_whitelist: [],
+      registration_ip_limit_enabled: true,
+      registration_ip_limit_count: 3,
+      registration_ip_limit_window_hours: 24,
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+
+    const wrapper = mountView({ attachTo: document.body });
+    await flushPromises();
+    await openSecurityTab(wrapper);
+
+    // Clearing window_hours to empty string must be rejected instead of passing Number("") === 0.
+    (formOf(wrapper) as unknown as Record<string, unknown>).registration_ip_limit_window_hours = "";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).not.toHaveBeenCalled();
+
+    // Restore valid window_hours, enter an invalid whitelist draft "qq", and submit.
+    formOf(wrapper).registration_ip_limit_window_hours = 24;
+    const draftInput = wrapper.get(
+      'input[placeholder="admin.settings.registration.emailSuffixWhitelistPlaceholder"]',
+    );
+    await draftInput.setValue("qq");
+    await flushPromises();
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect((draftInput.element as HTMLInputElement).value).toBe("qq");
     wrapper.unmount();
   });
 });

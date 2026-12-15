@@ -8,7 +8,9 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
@@ -445,10 +447,13 @@ type BillingService struct {
 	pricingService *PricingService
 	fallbackPrices map[string]*ModelPricing // 硬编码回退价格
 
-	// fallbackWarnSeen 记录已打过 fallback 警告日志的(已小写化)模型名,
+	// fallbackWarnSeen 记录已打过 fallback 警告日志的(已小写化并截断至 <=128B 的)模型名,
 	// 让 "[Billing] Using fallback pricing" 每个模型每进程最多打一条,
 	// 避免热路径上每请求刷屏(issue #3394)。零值即可用,无需在构造函数初始化。
-	fallbackWarnSeen sync.Map
+	// 受 maxFallbackWarnSeen 原子条数上限保护，防止恶意超长/海量未知模型名导致进程 OOM。
+	fallbackWarnSeen      sync.Map
+	fallbackWarnSeenCount atomic.Int64
+	fallbackWarnCapLogged atomic.Bool
 
 	// now 是计费侧的可注入时间源；nil 时回退到 timezone.Now。时间敏感的定价
 	// 规则（如 GPT-6.2 Ultra Fast 促销/常规倍率切换）通过它取当前时刻，单测可
@@ -773,6 +778,23 @@ func (s *BillingService) initFallbackPricing() {
 	// $10/$20, cache read $0.4/$0.8). Ultra Fast tier pricing is applied by the
 	// service-tier policy layer, not here.
 	s.fallbackPrices["gpt-6.2-astra"] = &ModelPricing{
+		InputPricePerToken:                 8e-6,
+		InputPricePerTokenPriority:         16e-6,
+		OutputPricePerToken:                40e-6,
+		OutputPricePerTokenPriority:        80e-6,
+		CacheCreationPricePerToken:         10e-6,
+		CacheCreationPricePerTokenPriority: 20e-6,
+		CacheReadPricePerToken:             0.4e-6,
+		CacheReadPricePerTokenPriority:     0.8e-6,
+		CacheCreationPriceExplicit:         true,
+		LongContextInputThreshold:          272_000,
+		LongContextInputMultiplier:         2,
+		LongContextOutputMultiplier:        1.5,
+	}
+	// GPT-6.3 Astra official rates ($8/$40, priority 2x, cache write $10/$20,
+	// cache read $0.40/$0.80, long-context >272k 2x/1.5x). Kept separate from
+	// GPT-6.2 promotional ultrafast windows.
+	s.fallbackPrices["gpt-6.3-astra"] = &ModelPricing{
 		InputPricePerToken:                 8e-6,
 		InputPricePerTokenPriority:         16e-6,
 		OutputPricePerToken:                40e-6,
@@ -1538,7 +1560,7 @@ func (s *BillingService) getFallbackPricing(model string) *ModelPricing {
 	// OpenAI（GPT-5 / Codex 族）：仅匹配已知型号，避免未知 OpenAI 型号误计价。
 	if normalized := normalizeKnownOpenAICodexModel(modelLower); normalized != "" {
 		switch normalized {
-		case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
+		case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
 			return s.fallbackPrices[normalized]
 		case "gpt-6-astra":
 			return s.fallbackPrices["gpt-6-astra"]
@@ -1666,6 +1688,92 @@ func (s *BillingService) HasIdentifiedTokenPricing(model string) bool {
 	return ok && pricing != nil
 }
 
+// hasPositiveExactModelPricing reports whether pricing carries at least one
+// positive token/image rate so auto-sync and batch official-pricing previews
+// never emit zero-cost placeholder rows.
+func hasPositiveExactModelPricing(p *ModelPricing) bool {
+	if p == nil {
+		return false
+	}
+	return p.InputPricePerToken > 0 ||
+		p.OutputPricePerToken > 0 ||
+		p.CacheCreationPricePerToken > 0 ||
+		p.CacheReadPricePerToken > 0 ||
+		p.ImageInputPricePerToken > 0 ||
+		p.ImageOutputPricePerToken > 0
+}
+
+func (s *BillingService) modelPricingFromLiteLLM(model string, litellmPricing *LiteLLMModelPricing) *ModelPricing {
+	price5m := litellmPricing.CacheCreationInputTokenCost
+	price1h := litellmPricing.CacheCreationInputTokenCostAbove1hr
+	enableBreakdown := price1h > 0 && price1h > price5m
+	return s.applyModelSpecificPricingPolicy(model, &ModelPricing{
+		priceOverrides:                     litellmPricing.priceOverrides,
+		InputPricePerToken:                 litellmPricing.InputCostPerToken,
+		InputPricePerTokenPriority:         litellmPricing.InputCostPerTokenPriority,
+		OutputPricePerToken:                litellmPricing.OutputCostPerToken,
+		OutputPricePerTokenPriority:        litellmPricing.OutputCostPerTokenPriority,
+		CacheCreationPriceExplicit:         (openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model) || openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != "") && litellmPricing.CacheCreationInputTokenCostExplicit,
+		CacheCreationPricePerToken:         litellmPricing.CacheCreationInputTokenCost,
+		CacheCreationPricePerTokenPriority: litellmPricing.CacheCreationInputTokenCostPriority,
+		CacheReadPricePerToken:             litellmPricing.CacheReadInputTokenCost,
+		CacheReadPricePerTokenPriority:     litellmPricing.CacheReadInputTokenCostPriority,
+		CacheCreation5mPrice:               price5m,
+		CacheCreation1hPrice:               price1h,
+		SupportsCacheBreakdown:             enableBreakdown,
+		LongContextInputThreshold:          litellmPricing.LongContextInputTokenThreshold,
+		// xAI 的长上下文阈值语义为"达到即进高档"（LiteLLM 同口径），其余提供商为严格大于。
+		LongContextThresholdInclusive: strings.EqualFold(litellmPricing.LiteLLMProvider, "xai"),
+		LongContextInputMultiplier:    litellmPricing.LongContextInputCostMultiplier,
+		LongContextOutputMultiplier:   litellmPricing.LongContextOutputCostMultiplier,
+		ImageInputPricePerToken:       litellmPricing.InputCostPerImageToken,
+		ImageCacheReadPricePerToken:   litellmPricing.CacheReadInputImageTokenCost,
+		ImageOutputPricePerToken:      litellmPricing.OutputCostPerImageToken,
+	})
+}
+
+// GetModelPricingExact resolves official USD pricing ONLY from exact/identified
+// pricing entries (PricingService.GetIdentifiedModelPricing or an exact key in
+// fallbackPrices), strictly rejecting fuzzy family substring guesses and empty/
+// zero-rate rows.
+func (s *BillingService) GetModelPricingExact(model string) (*ModelPricing, error) {
+	pricing, _, ok := s.getModelPricingExactWithProvider(model)
+	if !ok {
+		return nil, fmt.Errorf("%w for model: %s", ErrModelPricingUnavailable, strings.TrimSpace(model))
+	}
+	return pricing, nil
+}
+
+func (s *BillingService) getModelPricingExactWithProvider(model string) (*ModelPricing, string, bool) {
+	if s == nil {
+		return nil, "", false
+	}
+	normalized := strings.ToLower(strings.TrimSpace(model))
+	if normalized == "" {
+		return nil, "", false
+	}
+	if s.pricingService != nil {
+		if litellmPricing := s.pricingService.GetIdentifiedModelPricing(normalized); litellmPricing != nil && !litellmPricing.TokenPricingAbsent {
+			resolved := s.modelPricingFromLiteLLM(normalized, litellmPricing)
+			if hasPositiveExactModelPricing(resolved) {
+				provider := strings.ToLower(strings.TrimSpace(litellmPricing.LiteLLMProvider))
+				if provider == "" {
+					provider = "official_usd"
+				}
+				return resolved, provider, true
+			}
+		}
+	}
+	if exactFallback, ok := s.fallbackPrices[normalized]; ok && exactFallback != nil {
+		cloned := *exactFallback
+		resolved := s.applyModelSpecificPricingPolicy(normalized, &cloned)
+		if hasPositiveExactModelPricing(resolved) {
+			return resolved, "official_usd", true
+		}
+	}
+	return nil, "", false
+}
+
 // GetModelPricing 获取模型价格配置
 func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 	// 标准化模型名称（转小写）
@@ -1695,7 +1803,7 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 				InputPricePerTokenPriority:         litellmPricing.InputCostPerTokenPriority,
 				OutputPricePerToken:                litellmPricing.OutputCostPerToken,
 				OutputPricePerTokenPriority:        litellmPricing.OutputCostPerTokenPriority,
-				CacheCreationPriceExplicit:         (openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model)) && litellmPricing.CacheCreationInputTokenCostExplicit,
+				CacheCreationPriceExplicit:         (openai.IsGPT6SolOrLunaModelSpelling(model) || openai.IsGPT61SolModelSpelling(model) || openai.IsGPT61TerraModelSpelling(model) || openai.GPT62ModelID(model) != "" || openai.GPT63ModelID(model) != "") && litellmPricing.CacheCreationInputTokenCostExplicit,
 				CacheCreationPricePerToken:         litellmPricing.CacheCreationInputTokenCost,
 				CacheCreationPricePerTokenPriority: litellmPricing.CacheCreationInputTokenCostPriority,
 				CacheReadPricePerToken:             litellmPricing.CacheReadInputTokenCost,
@@ -1720,13 +1828,46 @@ func (s *BillingService) GetModelPricing(model string) (*ModelPricing, error) {
 	if fallback != nil {
 		// 按模型名去重:每个模型每进程最多打一条 warn,避免热路径每请求刷屏（issue #3394）。
 		// model 在函数入口已 ToLower,故 GLM-5.2 / glm-5.2 视为同一条目。
-		if _, seen := s.fallbackWarnSeen.LoadOrStore(model, struct{}{}); !seen {
-			log.Printf("[Billing] Using fallback pricing for model: %s", model)
-		}
+		s.logFallbackPricingOnce(model)
 		return s.applyModelSpecificPricingPolicy(model, fallback), nil
 	}
 
 	return nil, fmt.Errorf("%w for model: %s", ErrModelPricingUnavailable, model)
+}
+
+const (
+	maxFallbackWarnSeen      = 2048
+	maxFallbackWarnKeyLength = 128
+)
+
+func truncateFallbackWarnKey(model string) string {
+	if len(model) <= maxFallbackWarnKeyLength {
+		return strings.Clone(model)
+	}
+	cut := maxFallbackWarnKeyLength
+	for cut > 0 && !utf8.RuneStart(model[cut]) {
+		cut--
+	}
+	return strings.Clone(model[:cut])
+}
+
+func (s *BillingService) logFallbackPricingOnce(model string) {
+	key := truncateFallbackWarnKey(model)
+	if _, exists := s.fallbackWarnSeen.Load(key); exists {
+		return
+	}
+	if s.fallbackWarnSeenCount.Add(1) > maxFallbackWarnSeen {
+		s.fallbackWarnSeenCount.Add(-1)
+		if s.fallbackWarnCapLogged.CompareAndSwap(false, true) {
+			log.Printf("[Billing] Fallback pricing warn cache reached cap (%d); suppressing further distinct model warnings (latest: %q)", maxFallbackWarnSeen, key)
+		}
+		return
+	}
+	if _, loaded := s.fallbackWarnSeen.LoadOrStore(key, struct{}{}); loaded {
+		s.fallbackWarnSeenCount.Add(-1)
+		return
+	}
+	log.Printf("[Billing] Using fallback pricing for model: %q", key)
 }
 
 // GetModelPricingWithChannel 获取模型定价，渠道配置的价格覆盖默认值
@@ -1958,6 +2099,19 @@ func (s *BillingService) calculateTokenCost(resolved *ResolvedPricing, input Cos
 	applyLongCtx := len(resolved.Intervals) == 0 && contextTierPricingEnabled
 
 	breakdown := s.computeTokenBreakdownWithCacheTTL(pricing, input.Tokens, input.RateMultiplier, input.ServiceTier, applyLongCtx, input.CacheCreationTTLHint)
+	// 渠道自定义区间定价跳过官方目录阶梯（避免二次叠乘），仍需把实际触发的高档加价
+	// 反映到 LongContextBillingApplied，否则后台用量表会漏挂 x2 标识。
+	// 仅当请求命中了不同于第一档（1 token）的区间时才计算第一档基线，保持热路径零开销。
+	if !breakdown.LongContextBillingApplied && len(resolved.Intervals) > 0 && contextTierPricingEnabled && pricingContext > 1 &&
+		FindMatchingInterval(resolved.Intervals, pricingContext) != FindMatchingInterval(resolved.Intervals, 1) {
+		if basePricing := input.Resolver.GetIntervalPricing(resolved, 1); basePricing != nil {
+			basePricing = s.applyModelSpecificPricingPolicyEx(input.Model, basePricing, resolved.Source == PricingSourceLiteLLM, input.PricingAt)
+			baseBreakdown := s.computeTokenBreakdownWithCacheTTL(basePricing, input.Tokens, input.RateMultiplier, input.ServiceTier, false, input.CacheCreationTTLHint)
+			if breakdown.ActualCost > baseBreakdown.ActualCost {
+				breakdown.LongContextBillingApplied = true
+			}
+		}
+	}
 	applyCostBreakdownMultiplier(breakdown, resolvedChannelTimeMultiplier(resolved, input.PricingAt))
 	applyCostBreakdownMultiplier(breakdown, reasoningEffortBillingMultiplier(input.ReasoningEffort, pricing.ReasoningEffortMultipliers))
 	return breakdown, nil
@@ -2294,13 +2448,16 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 	normalized := normalizeKnownOpenAICodexModel(model)
 	// GPT-6.2 的型号归一化由 normalizeKnownOpenAICodexModel 统一处理；这里再取一次
 	// 基础 id，供 Fast 倍率与 Ultra Fast 判定使用（对 effort/compact 变体也成立）。
+	isGPT63Astra := openai.GPT63ModelID(model) != ""
 	gpt62Base := openai.GPT62ModelID(model)
-	if gpt62Base != "" {
+	if isGPT63Astra {
+		normalized = "gpt-6.3-astra"
+	} else if gpt62Base != "" {
 		normalized = gpt62Base
 	}
 	usesCacheWritePremium := isOpenAIGPT56Model(normalized) || isOpenAIGPT6AstraModel(normalized) ||
 		(openai.IsGPT6SolOrLunaModelSpelling(normalized) || openai.IsGPT61SolModelSpelling(normalized) ||
-			openai.IsGPT61TerraModelSpelling(normalized)) || gpt62Base != ""
+			openai.IsGPT61TerraModelSpelling(normalized)) || gpt62Base != "" || isGPT63Astra
 	needsCacheCreationPolicy := usesCacheWritePremium && !pricing.CacheCreationPriceExplicit && (pricing.CacheCreationPricePerToken <= 0 ||
 		(pricing.InputPricePerTokenPriority > 0 && pricing.CacheCreationPricePerTokenPriority <= 0))
 	// GPT-5.6 / GPT-6 系列未配置 12h 价时需要补默认 2.5 倍输入价；
@@ -2344,7 +2501,7 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 	}
 	if fastRatio > 0 {
 		enforceOpenAIFastPricingRatio(&cloned, fastRatio)
-		if (openai.IsGPT6SolOrLunaModelSpelling(normalized) || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized) || gpt62Base != "") && cloned.CacheCreationPriceExplicit {
+		if (openai.IsGPT6SolOrLunaModelSpelling(normalized) || openai.IsGPT61SolModelSpelling(normalized) || openai.IsGPT61TerraModelSpelling(normalized) || gpt62Base != "" || isGPT63Astra) && cloned.CacheCreationPriceExplicit {
 			cloned.CacheCreationPricePerTokenPriority = cloned.CacheCreationPricePerToken * fastRatio
 		}
 	}
@@ -2352,11 +2509,11 @@ func (s *BillingService) applyModelSpecificPricingPolicyEx(model string, pricing
 }
 
 // openAIModelFastPricingRatio 返回业务口径下 OpenAI GPT 模型 Fast/priority
-// 的标准价倍率：gpt-5.6 / gpt-6-astra / gpt-6.2 / gpt-5.4 为 2x，gpt-5.5 为 2.5x。
+// 的标准价倍率：gpt-5.6 / gpt-6-astra / gpt-6.2 / gpt-6.3-astra / gpt-5.4 为 2x，gpt-5.5 为 2.5x。
 // 未定义 Fast 档的模型（如 gpt-5.5-pro、gpt-5.4-mini/nano）返回 0。
 func openAIModelFastPricingRatio(normalized string) float64 {
 	switch normalized {
-	case "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
+	case "gpt-5.4", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-6-astra", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna":
 		return 2.0
 	case "gpt-5.5":
 		return 2.5
@@ -2555,35 +2712,6 @@ func (s *BillingService) CalculateWebSearchCost(callCount int, groupPrice *float
 	return &CostBreakdown{
 		TotalCost:   totalCost,
 		ActualCost:  totalCost * rateMultiplier,
-		BillingMode: string(BillingModePerRequest),
-	}
-}
-
-// CalculateOCRCost bills document parsing / OCR by page count, per 1,000 pages.
-// groupPricePer1kPages: nil -> defaultOCRPricePer1kPages; explicit 0 -> free;
-// >0 -> that rate. Negative values are treated as free rather than as a credit.
-func (s *BillingService) CalculateOCRCost(pages int, groupPricePer1kPages *float64, rateMultiplier float64) *CostBreakdown {
-	if pages <= 0 {
-		return &CostBreakdown{}
-	}
-	pricePer1k := defaultOCRPricePer1kPages
-	if groupPricePer1kPages != nil {
-		if *groupPricePer1kPages < 0 {
-			return &CostBreakdown{}
-		}
-		pricePer1k = *groupPricePer1kPages
-	}
-	if pricePer1k == 0 {
-		return &CostBreakdown{}
-	}
-	if rateMultiplier < 0 {
-		rateMultiplier = 0
-	}
-	unit := pricePer1k / 1000.0
-	total := unit * float64(pages)
-	return &CostBreakdown{
-		TotalCost:   total,
-		ActualCost:  total * rateMultiplier,
 		BillingMode: string(BillingModePerRequest),
 	}
 }
@@ -2884,4 +3012,53 @@ func getDefaultGrokImagineVideoPrice(model string, resolution string) (float64, 
 	default:
 		return 0, false
 	}
+}
+
+// IsCatalogDegraded reports whether the underlying dynamic pricing catalog is
+// empty or failed its latest refresh. Callers such as the missing-price guard
+// fail-open when this returns true.
+func (s *BillingService) IsCatalogDegraded() bool {
+	if s == nil {
+		return true
+	}
+	if s.pricingService == nil {
+		return false
+	}
+	return s.pricingService.IsCatalogDegraded()
+}
+
+// HasDefaultImagePricing reports whether the model has a known built-in or
+// catalog image price (OutputCostPerImage or Grok imagine defaults).
+func (s *BillingService) HasDefaultImagePricing(model string) bool {
+	if s == nil {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if _, ok := getDefaultGrokImagineImagePrice(model, ImageBillingSize2K); ok {
+		return true
+	}
+	if s.pricingService != nil {
+		if p := s.pricingService.GetModelPricing(strings.ToLower(model)); p != nil && (p.OutputCostPerImage > 0 || p.OutputCostPerImageToken > 0) {
+			return true
+		}
+	}
+	return false
+}
+
+// HasDefaultVideoPricing reports whether the model has a known built-in video price.
+func (s *BillingService) HasDefaultVideoPricing(model string) bool {
+	if s == nil {
+		return false
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if _, ok := getDefaultGrokImagineVideoPrice(model, VideoBillingResolution480P); ok {
+		return true
+	}
+	return false
 }

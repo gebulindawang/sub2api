@@ -103,6 +103,20 @@ const channelsSubsiteNameUniqueIndex = "idx_channels_subsite_name_unique"
 const channelsSubsiteIDIndex = "idx_channels_subsite_id"
 const usageLogsAccountCreatedIndexMigration = "433_usage_logs_account_created_index_notx.sql"
 const usageLogsAccountCreatedIndex = "idx_usage_logs_account_created_at"
+const cmv2HistRollupUserBucketSlimIndexMigration = "471_cmv2_hist_rollup_user_bucket_slim_index_notx.sql"
+const cmv2HistRollupUserBucketSlimIndex = "idx_cmv2_hist_rollup_user_bucket_slim"
+const cmv2HistRollupGlobalBucketCoveringIndexMigration = "473_cmv2_hist_rollup_global_bucket_covering_index_notx.sql"
+const billingSettlementsUserUnsettledV2IndexMigration = "475_billing_settlements_user_unsettled_v2_index_notx.sql"
+const billingSettlementsUserUnsettledV2Index = "idx_billing_balance_settlements_user_unsettled_v2"
+const mediaBillingJobsRecoveryIndexMigration = "477_media_billing_jobs_recovery_index_notx.sql"
+const mediaBillingJobsRecoveryIndex = "idx_media_billing_jobs_recovery_available_at"
+const opsErrorLogsUserSubsiteTimeIndexMigration = "479_ops_error_logs_user_subsite_time_index_notx.sql"
+const opsErrorLogsUserSubsiteTimeIndex = "idx_ops_error_logs_user_subsite_time"
+const scheduledTestPlansSubsiteIndexesMigration = "481_scheduled_test_plans_subsite_indexes_notx.sql"
+const scheduledTestPlansSubsiteEnabledNextRunIndex = "idx_stp_subsite_enabled_next_run"
+const scheduledTestPlansSubsiteAccountQualityUniqueIndex = "uq_stp_subsite_account_quality"
+const proxiesSubsiteIDIndexMigration = "483_proxies_subsite_id_index_notx.sql"
+const proxiesSubsiteActiveIndex = "idx_proxies_subsite_active"
 
 type migrationChecksumCompatibilityRule struct {
 	fileChecksum       string
@@ -161,15 +175,17 @@ func (r renamedMigration) histories() []migrationHistory {
 }
 
 var renamedMigrations = map[string]renamedMigration{
-	// Upstream uses 448 for usage dashboard dirty buckets and 445 for subsite
-	// image config. Keep the observer-role migration after the upstream range
-	// while recognizing every previously shipped name, including the 448 name
-	// used by the 2.4.50 Menghuan branch.
-	"468_explicit_observer_role.sql": {
-		previousName: "448_explicit_observer_role.sql",
+	// Upstream 468 drops unused usage indexes. Only the exact deployed observer
+	// filenames and checksums can suppress the 489 role conversion.
+	"489_explicit_observer_role.sql": {
+		previousName: "468_explicit_observer_role.sql",
 		checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
 		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
 		additionalHistory: []migrationHistory{
+			{
+				previousName: "448_explicit_observer_role.sql",
+				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
+			},
 			{
 				previousName: "431_explicit_observer_role.sql",
 				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
@@ -606,7 +622,7 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 		return nil
 	case billingSettlementsUserUnsettledIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, billingSettlementsUserUnsettledIndex)
-	case cmv2HistRollupGlobalBucketIndexMigration:
+	case cmv2HistRollupGlobalBucketIndexMigration, cmv2HistRollupGlobalBucketCoveringIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, cmv2HistRollupGlobalBucketIndex)
 	case apiKeysTeamIDIndexMigration:
 		return dropInvalidIndexIfPresent(ctx, db, apiKeysTeamIDIndex)
@@ -644,6 +660,26 @@ func prepareNonTransactionalMigration(ctx context.Context, db migrationConnectio
 			return nil
 		}
 		return dropInvalidIndexIfPresent(ctx, db, usageLogsAccountCreatedIndex)
+	case cmv2HistRollupUserBucketSlimIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, cmv2HistRollupUserBucketSlimIndex)
+	case billingSettlementsUserUnsettledV2IndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, billingSettlementsUserUnsettledV2Index)
+	case mediaBillingJobsRecoveryIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, mediaBillingJobsRecoveryIndex)
+	case opsErrorLogsUserSubsiteTimeIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, opsErrorLogsUserSubsiteTimeIndex)
+	case scheduledTestPlansSubsiteIndexesMigration:
+		for _, indexName := range []string{
+			scheduledTestPlansSubsiteEnabledNextRunIndex,
+			scheduledTestPlansSubsiteAccountQualityUniqueIndex,
+		} {
+			if err := dropInvalidIndexIfPresent(ctx, db, indexName); err != nil {
+				return err
+			}
+		}
+		return nil
+	case proxiesSubsiteIDIndexMigration:
+		return dropInvalidIndexIfPresent(ctx, db, proxiesSubsiteActiveIndex)
 	default:
 		return nil
 	}
@@ -1023,8 +1059,13 @@ func validateMigrationExecutionMode(name, content string) (bool, error) {
 		}
 
 		if strings.Contains(normalizedStmt, "CONCURRENTLY") {
-			isCreateIndex := strings.Contains(normalizedStmt, "CREATE") && strings.Contains(normalizedStmt, "INDEX")
-			isDropIndex := strings.Contains(normalizedStmt, "DROP") && strings.Contains(normalizedStmt, "INDEX")
+			fields := strings.Fields(normalizedStmt)
+			verb := ""
+			if len(fields) > 0 {
+				verb = fields[0]
+			}
+			isCreateIndex := verb == "CREATE" && strings.Contains(normalizedStmt, "INDEX")
+			isDropIndex := verb == "DROP" && strings.Contains(normalizedStmt, "INDEX")
 			if !isCreateIndex && !isDropIndex {
 				return false, errors.New("*_notx.sql currently only supports CREATE/DROP INDEX CONCURRENTLY statements")
 			}

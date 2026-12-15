@@ -42,6 +42,19 @@ type InflightBalanceFence interface {
 	ReleaseInflightBalanceFence(ctx context.Context, userID int64, token string) error
 }
 
+// InflightBalanceFenceRenewer 可选：按持有者 token 原子续期钱包变更互斥栅栏 TTL，
+// 防止长事务或锁等待超过初始 TTL 后提前放行并发网关请求。
+type InflightBalanceFenceRenewer interface {
+	RenewInflightBalanceFence(ctx context.Context, userID int64, token string, ttl time.Duration) (bool, error)
+}
+
+// InflightBalanceFenceChecker 可选：检查用户是否存在活跃的钱包变更互斥栅栏。
+// 即使 BILLING_BALANCE_PREAUTHORIZATION_ENABLED=false，网关准入检查也通过该接口
+// 在钱包扣款栅栏期间阻断新请求进入，与 AcquireUserSlot 形成无竞态双向互斥。
+type InflightBalanceFenceChecker interface {
+	HasActiveInflightBalanceFence(ctx context.Context, userID int64) (bool, error)
+}
+
 const (
 	defaultInflightReservationTTL      = 15 * time.Minute
 	defaultInflightDefaultMaxTokens    = 8192
@@ -558,13 +571,17 @@ func inflightBillingModelCandidates(ctx context.Context, deps inflightEstimateDe
 	}
 	if deps.resolveMapping != nil {
 		m := deps.resolveMapping(ctx, *apiKey.GroupID, model)
-		if mapped := m.MappedModel; mapped != "" && mapped != model {
+		resolvedPrimary := ResolveBillingModelForPreauth(model, m)
+		if mapped := strings.TrimSpace(m.MappedModel); mapped != "" && mapped != model {
 			upstreamInput = mapped
 			if m.BillingModelSource == BillingModelSourceRequested {
+				primary = []string{resolvedPrimary}
 				fallbacks = append(fallbacks, mapped)
 			} else {
 				primary = []string{mapped, model}
 			}
+		} else if resolvedPrimary != "" && resolvedPrimary != model {
+			primary = []string{resolvedPrimary, model}
 		}
 	}
 	return primary, fallbacks, upstreamInput

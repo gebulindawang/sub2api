@@ -69,6 +69,34 @@ FROM ops_traffic_metrics_1m
 WHERE scope = 0
   AND platform = ''
   AND group_id = 0`
+
+	opsTraffic1mMissingRangesSQL = `
+WITH expected AS (
+  SELECT generate_series(
+    $1::timestamptz,
+    ($2::timestamptz - interval '1 minute'),
+    interval '1 minute'
+  ) AS bucket_start
+),
+missing AS (
+  SELECT
+    e.bucket_start,
+    e.bucket_start - (ROW_NUMBER() OVER (ORDER BY e.bucket_start) * interval '1 minute') AS grp
+  FROM expected e
+  LEFT JOIN ops_traffic_metrics_1m m
+    ON m.scope = 0
+   AND m.platform = ''
+   AND m.group_id = 0
+   AND m.bucket_start = e.bucket_start
+  WHERE m.bucket_start IS NULL
+)
+SELECT
+  MIN(bucket_start) AS range_start,
+  MAX(bucket_start) + interval '1 minute' AS range_end
+FROM missing
+GROUP BY grp
+ORDER BY range_start DESC
+LIMIT $3`
 )
 
 func buildOpsTraffic1mHistSelectExpr(column string) string {
@@ -106,6 +134,10 @@ usage_base AS (
     COALESCE(ul.group_id, 0)::bigint AS group_id,
     (ul.input_tokens::bigint + ul.output_tokens::bigint + ul.cache_creation_tokens::bigint + ul.cache_read_tokens::bigint) AS tokens,
     ul.actual_cost AS actual_cost,
+    ul.total_cost AS total_cost,
+    ul.billing_type AS billing_type,
+    ul.rate_multiplier AS rate_multiplier,
+    ul.diag_flags AS diag_flags,
     ul.duration_ms AS duration_ms,
     ul.first_token_ms AS first_token_ms
   FROM usage_logs ul
@@ -125,7 +157,7 @@ usage_agg AS (
     CASE WHEN GROUPING(group_id) = 1 THEN 0::bigint ELSE group_id END AS group_id,
     COUNT(*)::bigint AS success_count,
     COUNT(*) FILTER (WHERE tokens > 0)::bigint AS metered_requests,
-    COUNT(*) FILTER (WHERE tokens > 0 AND actual_cost = 0)::bigint AS zero_cost_requests,
+    COUNT(*) FILTER (WHERE tokens > 0 AND actual_cost = 0 AND total_cost = 0 AND billing_type = 0 AND COALESCE(rate_multiplier, 1) > 0 AND (COALESCE(diag_flags, 0) & 514) = 0)::bigint AS zero_cost_requests,
     COALESCE(SUM(tokens), 0)::bigint AS token_consumed,
     COALESCE(SUM(actual_cost), 0)::numeric(20, 10) AS actual_cost_sum,
     COUNT(duration_ms)::bigint AS duration_sample_count,
@@ -464,6 +496,69 @@ func (r *opsRepository) GetLatestMinuteBucketStart(ctx context.Context) (time.Ti
 		return time.Time{}, false, nil
 	}
 	return value.Time.UTC(), true, nil
+}
+
+// FindMissingMinuteBucketRanges detects contiguous gaps in scope=0 minute
+// buckets over [start, end) and returns up to maxRanges ranges ordered most
+// recent first. When covered_minutes == expected_minutes (the common healthy
+// case), only the lightweight PK range COUNT(*) executes.
+func (r *opsRepository) FindMissingMinuteBucketRanges(
+	ctx context.Context,
+	start, end time.Time,
+	maxRanges int,
+) ([]service.OpsMinuteBucketRange, error) {
+	if r == nil || r.db == nil {
+		return nil, fmt.Errorf("nil ops repository")
+	}
+	s := utcFloorToMinute(start)
+	e := utcFloorToMinute(end)
+	if !e.After(s) {
+		return nil, nil
+	}
+	if maxRanges <= 0 {
+		maxRanges = 8
+	}
+	expectedMinutes := int64(e.Sub(s) / time.Minute)
+	if expectedMinutes <= 0 {
+		return nil, nil
+	}
+
+	var coveredMinutes int64
+	var maxBucket sql.NullTime
+	if err := r.db.QueryRowContext(ctx, opsTraffic1mCoverageSQL, s, e).Scan(&coveredMinutes, &maxBucket); err != nil {
+		if isOpsTraffic1mMissingTableErr(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if coveredMinutes >= expectedMinutes {
+		return nil, nil
+	}
+
+	rows, err := r.db.QueryContext(ctx, opsTraffic1mMissingRangesSQL, s, e, maxRanges)
+	if err != nil {
+		if isOpsTraffic1mMissingTableErr(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	ranges := make([]service.OpsMinuteBucketRange, 0, maxRanges)
+	for rows.Next() {
+		var rs, re time.Time
+		if err := rows.Scan(&rs, &re); err != nil {
+			return nil, err
+		}
+		ranges = append(ranges, service.OpsMinuteBucketRange{
+			Start: rs.UTC(),
+			End:   re.UTC(),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ranges, nil
 }
 
 type opsTraffic1mWindow struct {

@@ -39,6 +39,22 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 ) (*OpenAIForwardResult, error) {
 	startTime := time.Now()
 
+	preConversionPolicyApplied := false
+	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()), "disabled") {
+		policyBody, changed, policyErr := ApplyAnthropicReasoningEffortPolicyFromContext(ctx, body)
+		if policyErr != nil {
+			if IsReasoningEffortPolicyDenied(policyErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			}
+			return nil, policyErr
+		}
+		if changed {
+			body = policyBody
+			preConversionPolicyApplied = true
+		}
+	}
+
 	// 1. Parse Anthropic request
 	var anthropicReq apicompat.AnthropicRequest
 	if err := json.Unmarshal(body, &anthropicReq); err != nil {
@@ -93,6 +109,10 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	}
 
 	chatReq.Model = upstreamModel
+	if openai.IsGPT61SolModelSpelling(upstreamModel) || openai.GPT62ModelID(upstreamModel) != "" || openai.GPT63ModelID(upstreamModel) != "" {
+		chatReq.Temperature = nil
+		chatReq.TopP = nil
+	}
 	chatReq.ReasoningEffort = openAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, chatReq.ReasoningEffort)
 	if account.Platform == PlatformDeepseek && anthropicReq.Thinking != nil {
 		chatReq.Thinking = &apicompat.AnthropicThinking{Type: anthropicReq.Thinking.Type}
@@ -117,7 +137,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
 		chatBody = normalizedBody
 	}
-	if account.Platform == PlatformOpenAI {
+	if !preConversionPolicyApplied && (account.Platform == PlatformOpenAI || account.IsCNProvider()) {
 		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
@@ -299,6 +319,8 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 ) (*OpenAIForwardResult, error) {
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
+	directOutcome := newDirectStreamOutcome(context.Background(), c, resp)
+	defer directOutcome.Finish()
 
 	anthropicState := apicompat.NewChatCompletionsToAnthropicStreamState(originalModel)
 	clientDisconnected := false
@@ -323,10 +345,18 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sealingTerminal := aEvt.Type == "message_stop" && !watch.TerminalDelivered() && watch.BeginTerminalDelivery(clientDisconnected)
 			writeStreamHeaders()
+			directOutcome.Enable()
+			directOutcome.MarkOutputCommitted()
+			directOutcome.ObserveAnthropicEvent(&aEvt)
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
-				watch.Disconnect()
+				if sealingTerminal {
+					watch.AbortTerminalDelivery()
+				} else {
+					watch.Disconnect()
+				}
 				break
 			}
 		}
@@ -344,6 +374,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	// A mid-stream balance abort already delivered output and must never be waived
 	// as a non-billable upstream error.
 	if scan.NonBillableUpstreamError && !errors.Is(scan.Err, errOpenAIUpstreamWaitLimit) && !isBalanceHoldTopUpError(scan.Err) {
+		directOutcome.MarkFailed()
 		upstreamErr = writeCompatUpstreamStreamError(c, "messages", originalModel, scan.UpstreamError)
 	}
 	if gone := isGinClientStreamDisconnect(c, clientDisconnected, watch.Gone()); upstreamErr != nil || scan.Err != nil || (gone && !scan.SawDone) {
@@ -407,10 +438,18 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 			if err != nil {
 				continue
 			}
+			sealingTerminal := aEvt.Type == "message_stop" && !watch.TerminalDelivered() && watch.BeginTerminalDelivery(clientDisconnected)
 			writeStreamHeaders()
+			directOutcome.Enable()
+			directOutcome.MarkOutputCommitted()
+			directOutcome.ObserveAnthropicEvent(&aEvt)
 			if _, err := fmt.Fprint(c.Writer, sse); err != nil {
 				clientDisconnected = true
-				watch.Disconnect()
+				if sealingTerminal {
+					watch.AbortTerminalDelivery()
+				} else {
+					watch.Disconnect()
+				}
 				break
 			}
 		}

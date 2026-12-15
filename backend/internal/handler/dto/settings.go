@@ -97,6 +97,9 @@ type SystemSettings struct {
 	RegistrationEmailSuffixWhitelist    []string                 `json:"registration_email_suffix_whitelist"`
 	RegistrationEmailDomainQuotaEnabled bool                     `json:"registration_email_domain_quota_enabled"`
 	RegistrationEmailAliasBlockEnabled  bool                     `json:"registration_email_alias_block_enabled"`
+	RegistrationIPLimitEnabled          bool                     `json:"registration_ip_limit_enabled"`
+	RegistrationIPLimitCount            int                      `json:"registration_ip_limit_count"`
+	RegistrationIPLimitWindowHours      int                      `json:"registration_ip_limit_window_hours"`
 	PromoCodeEnabled                    bool                     `json:"promo_code_enabled"`
 	PasswordResetEnabled                bool                     `json:"password_reset_enabled"`
 	FrontendURL                         string                   `json:"frontend_url"`
@@ -281,18 +284,19 @@ type SystemSettings struct {
 	ClaudeOAuthSystemPromptBlocks          string `json:"claude_oauth_system_prompt_blocks"`
 	EnableAnthropicCacheTTL1hInjection     bool   `json:"enable_anthropic_cache_ttl_1h_injection"`
 	// 两套预扣费系统的运行时开关（默认都关）。
-	BalancePreauthorizationEnabled          bool   `json:"billing_balance_preauthorization_enabled"`
-	InflightReservationEnabled              bool   `json:"billing_inflight_reservation_enabled"`
-	RewriteMessageCacheControl              bool   `json:"rewrite_message_cache_control"`
-	EnableClientDatelineNormalization       bool   `json:"enable_client_dateline_normalization"`
-	AntigravityUserAgentVersion             string `json:"antigravity_user_agent_version"`
-	OpenAICodexUserAgent                    string `json:"openai_codex_user_agent"`
-	OpenAICodexClientVersion                string `json:"openai_codex_client_version"`
-	OpenAICodexClientVersionSynced          string `json:"openai_codex_client_version_synced"`
-	OpenAICodexVersionAutoSyncEnabled       bool   `json:"openai_codex_version_auto_sync_enabled"`
-	OpenAICodexTicketEnabled                bool   `json:"openai_codex_ticket_enabled"`
-	OpenAICodexTicketHarvestProxyURL        string `json:"openai_codex_ticket_harvest_proxy_url"`
-	OpenAICodexTicketHarvestProxyConfigured bool   `json:"openai_codex_ticket_harvest_proxy_configured"`
+	BalancePreauthorizationEnabled          bool                                `json:"billing_balance_preauthorization_enabled"`
+	InflightReservationEnabled              bool                                `json:"billing_inflight_reservation_enabled"`
+	BillingPricingGuardSettings             service.BillingPricingGuardSettings `json:"billing_pricing_guard_settings"`
+	RewriteMessageCacheControl              bool                                `json:"rewrite_message_cache_control"`
+	EnableClientDatelineNormalization       bool                                `json:"enable_client_dateline_normalization"`
+	AntigravityUserAgentVersion             string                              `json:"antigravity_user_agent_version"`
+	OpenAICodexUserAgent                    string                              `json:"openai_codex_user_agent"`
+	OpenAICodexClientVersion                string                              `json:"openai_codex_client_version"`
+	OpenAICodexClientVersionSynced          string                              `json:"openai_codex_client_version_synced"`
+	OpenAICodexVersionAutoSyncEnabled       bool                                `json:"openai_codex_version_auto_sync_enabled"`
+	OpenAICodexTicketEnabled                bool                                `json:"openai_codex_ticket_enabled"`
+	OpenAICodexTicketHarvestProxyURL        string                              `json:"openai_codex_ticket_harvest_proxy_url"`
+	OpenAICodexTicketHarvestProxyConfigured bool                                `json:"openai_codex_ticket_harvest_proxy_configured"`
 
 	// codex_cli_only 加固
 	MinCodexVersion                      string `json:"min_codex_version"`
@@ -319,6 +323,7 @@ type SystemSettings struct {
 	OpenAIAdvancedSchedulerEnabled                         bool    `json:"openai_advanced_scheduler_enabled"`
 	OpenAIAdvancedSchedulerStickyWeightedEnabled           bool    `json:"openai_advanced_scheduler_sticky_weighted_enabled"`
 	OpenAIAdvancedSchedulerSubscriptionPriorityEnabled     bool    `json:"openai_advanced_scheduler_subscription_priority_enabled"`
+	OpenAICapabilityAutoDetectEnabled                      bool    `json:"openai_capability_auto_detect_enabled"`
 	OpenAIAdvancedSchedulerLBTopK                          string  `json:"openai_advanced_scheduler_lb_top_k"`
 	OpenAIAdvancedSchedulerWeightPriority                  string  `json:"openai_advanced_scheduler_weight_priority"`
 	OpenAIAdvancedSchedulerWeightLoad                      string  `json:"openai_advanced_scheduler_weight_load"`
@@ -393,12 +398,9 @@ type SystemSettings struct {
 	AccountQuotaNotifyEmails        []NotifyEmailEntry `json:"account_quota_notify_emails"`
 
 	// Channel Monitor feature switch
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	// Grok model mapping policy (admin settings; empty account mapping falls back to these).
 	GrokDefaultTextModel           string `json:"grok_default_text_model"`
@@ -409,10 +411,9 @@ type SystemSettings struct {
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
 	// Model Plaza feature (public group/model pricing showcase)
-	ModelPlazaEnabled       bool   `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool   `json:"model_plaza_require_auth"`
-	ModelPlazaDescription   string `json:"model_plaza_description"`
-	PluginManagementEnabled bool   `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool   `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool   `json:"model_plaza_require_auth"`
+	ModelPlazaDescription string `json:"model_plaza_description"`
 
 	// 风控中心功能开关
 	RiskControlEnabled bool `json:"risk_control_enabled"`
@@ -468,6 +469,13 @@ type SystemSettings struct {
 	ZeroOutputCancelGuardEnabled         bool    `json:"zero_output_cancel_guard_enabled"`
 	ZeroOutputCancelGuardHourlyThreshold int     `json:"zero_output_cancel_guard_hourly_threshold"`
 	ZeroOutputCancelGuardRatioThreshold  float64 `json:"zero_output_cancel_guard_ratio_threshold"`
+
+	// 出站 max_output_tokens 自动钳制保护
+	MaxOutputTokensCapEnabled bool `json:"max_output_tokens_cap_enabled"`
+	MaxOutputTokensGlobalCap  int  `json:"max_output_tokens_global_cap"`
+
+	// 脱敏版应用内版本更新日志 JSON（可选管理员覆写，空则回退内置摘要）
+	ReleaseChangelog string `json:"release_changelog"`
 }
 
 type DefaultSubscriptionSetting struct {
@@ -531,6 +539,7 @@ type PublicSettings struct {
 	InvoiceEnabled                      bool                     `json:"invoice_enabled"`
 	CryptoEnabled                       bool                     `json:"crypto_enabled"`
 	Version                             string                   `json:"version,omitempty"`
+	CodexClientVersion                  string                   `json:"codex_client_version"`
 	// 服务器全局时区（IANA 名称与当前 UTC 偏移，如 "Asia/Shanghai" / "+08:00"）。
 	// 高峰时段等按服务器本地时间判定的窗口，前端展示时据此标注，避免用户按浏览器本地时间误读。
 	ServerTimezone              string  `json:"server_timezone"`
@@ -540,18 +549,14 @@ type PublicSettings struct {
 	BalanceLowNotifyThreshold   float64 `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL string  `json:"balance_low_notify_recharge_url"`
 
-	ChannelMonitorEnabled                bool   `json:"channel_monitor_enabled"`
-	ChannelMonitorMode                   string `json:"channel_monitor_mode"`
-	ChannelMonitorDefaultIntervalSeconds int    `json:"channel_monitor_default_interval_seconds"`
-	ChannelMonitorHideThroughput         bool   `json:"channel_monitor_hide_throughput"`
-	ChannelMonitorShowQuota              bool   `json:"channel_monitor_show_quota"`
-	ChannelMonitorHideUserRanking        bool   `json:"channel_monitor_hide_user_ranking"`
+	ChannelMonitorEnabled         bool `json:"channel_monitor_enabled"`
+	ChannelMonitorHideThroughput  bool `json:"channel_monitor_hide_throughput"`
+	ChannelMonitorHideUserRanking bool `json:"channel_monitor_hide_user_ranking"`
 
 	AvailableChannelsEnabled bool `json:"available_channels_enabled"`
 
-	ModelPlazaEnabled       bool `json:"model_plaza_enabled"`
-	ModelPlazaRequireAuth   bool `json:"model_plaza_require_auth"`
-	PluginManagementEnabled bool `json:"plugin_management_enabled"`
+	ModelPlazaEnabled     bool `json:"model_plaza_enabled"`
+	ModelPlazaRequireAuth bool `json:"model_plaza_require_auth"`
 
 	AffiliateEnabled bool `json:"affiliate_enabled"`
 

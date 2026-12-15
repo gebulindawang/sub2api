@@ -106,11 +106,45 @@ type TestEvent struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// AccountTestOptions carries optional media for admin connectivity tests.
+// AccountTestOptions carries optional media and policy-group context for
+// manual and scheduled account connectivity tests.
 // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
 type AccountTestOptions struct {
+	GroupID      *int64
 	ImageDataURL string
 	AudioDataURL string
+}
+
+type accountTestPolicyGroupContextKey struct{}
+type accountTestRequestedModelContextKey struct{}
+
+func withAccountTestPolicyContext(ctx context.Context, group *Group, requestedModel string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if group != nil {
+		ctx = context.WithValue(ctx, accountTestPolicyGroupContextKey{}, group)
+	}
+	if trimmed := strings.TrimSpace(requestedModel); trimmed != "" {
+		ctx = context.WithValue(ctx, accountTestRequestedModelContextKey{}, trimmed)
+	}
+	return ctx
+}
+
+func accountTestPolicyGroupFromContext(ctx context.Context) *Group {
+	if ctx == nil {
+		return nil
+	}
+	group, _ := ctx.Value(accountTestPolicyGroupContextKey{}).(*Group)
+	return group
+}
+
+func accountTestRequestedModelFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	model, _ := ctx.Value(accountTestRequestedModelContextKey{}).(string)
+	return strings.TrimSpace(model)
 }
 
 func firstAccountTestOptions(opts []AccountTestOptions) AccountTestOptions {
@@ -180,6 +214,7 @@ func normalizeGrokAccountTestMode(mode string) string {
 // AccountTestService handles account testing operations
 type AccountTestService struct {
 	accountRepo                      AccountRepository
+	groupRepo                        GroupRepository
 	geminiTokenProvider              *GeminiTokenProvider
 	claudeTokenProvider              *ClaudeTokenProvider
 	grokTokenProvider                *GrokTokenProvider
@@ -193,7 +228,7 @@ type AccountTestService struct {
 	modelMetadataRegistryAt          time.Time
 	modelMetadataRegistryLastAttempt time.Time
 	modelMetadataRegistryFetchOnce   singleflight.Group
-	pluginManager                    *PluginManager
+	multimodalProbeGroup             singleflight.Group
 	openaiGatewayService             *OpenAIGatewayService
 	agentIdentityTaskMu              sync.Mutex
 	agentIdentityWS                  agentIdentityWSConnectionInvalidator
@@ -209,10 +244,120 @@ func (s *AccountTestService) SetSettingService(settingService *SettingService) {
 	}
 }
 
-func (s *AccountTestService) SetPluginManager(pluginManager *PluginManager) {
+func (s *AccountTestService) SetGroupRepository(groupRepo GroupRepository) {
 	if s != nil {
-		s.pluginManager = pluginManager
+		s.groupRepo = groupRepo
 	}
+}
+
+func (s *AccountTestService) proxyRepository() ProxyRepository {
+	if s == nil {
+		return nil
+	}
+	if s.openaiGatewayService != nil {
+		if repo := s.openaiGatewayService.proxyRepository(); repo != nil {
+			return repo
+		}
+	}
+	if s.claudeTokenProvider != nil && s.claudeTokenProvider.oauthService != nil && s.claudeTokenProvider.oauthService.proxyRepo != nil {
+		return s.claudeTokenProvider.oauthService.proxyRepo
+	}
+	if s.geminiTokenProvider != nil && s.geminiTokenProvider.geminiOAuthService != nil && s.geminiTokenProvider.geminiOAuthService.proxyRepo != nil {
+		return s.geminiTokenProvider.geminiOAuthService.proxyRepo
+	}
+	return nil
+}
+
+func (s *AccountTestService) resolveTestPolicyGroup(ctx context.Context, account *Account, explicitGroupID *int64) *Group {
+	if account == nil {
+		return nil
+	}
+	var targetGroupID int64
+	if explicitGroupID != nil && *explicitGroupID > 0 {
+		targetGroupID = *explicitGroupID
+	} else if len(account.Groups) == 1 && account.Groups[0] != nil && account.Groups[0].ID > 0 {
+		if account.SubsiteID != nil && (account.Groups[0].SubsiteID == nil || *account.Groups[0].SubsiteID != *account.SubsiteID) {
+			return nil
+		}
+		if s.groupRepo != nil {
+			if fetched, err := s.groupRepo.GetByID(ctx, account.Groups[0].ID); err == nil && fetched != nil {
+				if account.SubsiteID == nil || (fetched.SubsiteID != nil && *fetched.SubsiteID == *account.SubsiteID) {
+					return fetched
+				}
+				return nil
+			}
+		}
+		return account.Groups[0]
+	} else if len(account.GroupIDs) == 1 && account.GroupIDs[0] > 0 {
+		targetGroupID = account.GroupIDs[0]
+	} else {
+		return nil
+	}
+
+	var group *Group
+	if s.groupRepo != nil {
+		if fetched, err := s.groupRepo.GetByID(ctx, targetGroupID); err == nil && fetched != nil {
+			group = fetched
+		}
+	}
+	if group == nil {
+		for _, candidate := range account.Groups {
+			if candidate != nil && candidate.ID == targetGroupID {
+				group = candidate
+				break
+			}
+		}
+	}
+	if group == nil {
+		return nil
+	}
+	// Fail-closed subsite tenant isolation: a subsite account may only apply
+	// policies from a group owned by the same subsite.
+	if account.SubsiteID != nil {
+		if group.SubsiteID == nil || *group.SubsiteID != *account.SubsiteID {
+			return nil
+		}
+	}
+	return group
+}
+
+func (s *AccountTestService) applyAccountTestReasoningEffortPolicy(
+	ctx context.Context,
+	body []byte,
+	protocol reasoningEffortProtocol,
+	fallbackModel string,
+) ([]byte, error) {
+	group := accountTestPolicyGroupFromContext(ctx)
+	if group == nil || len(body) == 0 {
+		return body, nil
+	}
+	if group.Platform != PlatformAnthropic && group.Platform != PlatformOpenAI && group.Platform != PlatformComposite {
+		return body, nil
+	}
+	maxEffort := group.MaxReasoningEffort
+	mappings := group.ReasoningEffortMappings
+	if protocol == reasoningEffortProtocolAnthropic && NormalizeMaxReasoningEffort(maxEffort) == "minimal" {
+		maxEffort = "low"
+	}
+	requestedModel := accountTestRequestedModelFromContext(ctx)
+	if requestedModel == "" {
+		requestedModel = fallbackModel
+	}
+	updated, changed, err := ApplyProbeReasoningEffortPolicy(
+		body,
+		protocol,
+		requestedModel,
+		maxEffort,
+		mappings,
+		group.MaxReasoningEffortOverLimit,
+	)
+	if err != nil {
+		return body, err
+	}
+	if changed {
+		return updated, nil
+	}
+	return body, nil
 }
 
 func (s *AccountTestService) SetOpenAIGatewayService(gateway *OpenAIGatewayService) {
@@ -484,6 +629,15 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return nil
 	}
 
+	// Bind optional policy group (explicit GroupID or unambiguous single-group
+	// primary fallback) so probe requests honor the same reasoning_effort_mappings
+	// and max_reasoning_effort rules as live traffic.
+	policyGroup := s.resolveTestPolicyGroup(ctx, account, testOpts.GroupID)
+	if policyGroup != nil || strings.TrimSpace(modelID) != "" {
+		ctx = withAccountTestPolicyContext(ctx, policyGroup, modelID)
+		c.Request = c.Request.WithContext(ctx)
+	}
+
 	// Route to platform-specific test method
 	if account.IsCNProvider() {
 		switch account.GetAPIProtocol() {
@@ -607,6 +761,10 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
 	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err = s.applyAccountTestReasoningEffortPolicy(ctx, payloadBytes, reasoningEffortProtocolAnthropic, testModelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	// Send test_start event
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
@@ -639,10 +797,10 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	// Get proxy URL (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	req = s.guardTestOutboundRequest(req, account)
@@ -686,6 +844,10 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
 	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err = s.applyAccountTestReasoningEffortPolicy(ctx, payloadBytes, reasoningEffortProtocolAnthropic, testModelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 	vertexBody, err := buildVertexAnthropicRequestBody(payloadBytes)
 	if err != nil {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to create Vertex request body: %s", err.Error()))
@@ -713,9 +875,9 @@ func (s *AccountTestService) testClaudeVertexServiceAccountConnection(c *gin.Con
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	req = s.guardTestOutboundRequest(req, account)
@@ -781,6 +943,10 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 		"temperature": 1,
 	}
 	bedrockBody, _ := json.Marshal(bedrockPayload)
+	bedrockBody, err = s.applyAccountTestReasoningEffortPolicy(ctx, bedrockBody, reasoningEffortProtocolAnthropic, testModelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	// Use non-streaming endpoint (response is standard Claude JSON)
 	apiURL, err := BuildBedrockURLSafe(region, testModelID, false)
@@ -813,9 +979,9 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 		}
 	}
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	resp, err := s.doTestRequest(req, proxyURL, account)
@@ -973,6 +1139,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	}
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth, prompt)
 	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, policyErr := s.applyAccountTestReasoningEffortPolicy(ctx, payloadBytes, reasoningEffortProtocolOpenAIResponses, upstreamTestModelID)
+	if policyErr != nil {
+		return s.sendErrorAndEnd(c, policyErr.Error())
+	}
 	ctx, payloadBytes, overdraftInjected := s.prepareCodexQuotaOverdraftTestRequest(ctx, account, payloadBytes)
 
 	// Send test_start event once. A task-invalid Agent Identity response may
@@ -993,7 +1163,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		applyOpenAICodexProbeHeaders(req.Header)
 	}
 	if credentialAccount.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
+		authHeaders, authErr := buildAgentIdentityAuthenticationHeadersWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
 			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 		}
@@ -1027,10 +1197,10 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	credentialAccount.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	// Get proxy URL
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	// Get proxy URL (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
@@ -1051,7 +1221,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 		body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 		if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 			expectedTaskID := credentialAccount.GetCredential("task_id")
-			if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
+			if err := ensureAgentIdentityTaskForAccountWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
 				return s.sendErrorAndEnd(c, fmt.Sprintf("Agent Identity task recovery failed: %s", err.Error()))
 			}
 			c.Request = c.Request.WithContext(markAgentIdentityTaskRecoveryTried(ctx))
@@ -1229,15 +1399,16 @@ func (s *AccountTestService) doTestRequest(req *http.Request, proxyURL string, a
 	return s.httpUpstream.DoWithTLS(req, proxyURL, account.ID, account.Concurrency, s.resolveTestTLSProfile(account))
 }
 
-func (s *AccountTestService) grokTestDo(req *http.Request, account *Account) (*http.Response, error) {
-	return s.doTestRequest(req, s.grokTestProxyURL(account), account)
+func (s *AccountTestService) resolveTestProxyURL(ctx context.Context, account *Account) (string, error) {
+	return ResolveAccountProxyURL(ctx, account, s.proxyRepository())
 }
 
-func (s *AccountTestService) grokTestProxyURL(account *Account) string {
-	if account.ProxyID != nil && account.Proxy != nil {
-		return account.Proxy.URL()
+func (s *AccountTestService) grokTestDo(req *http.Request, account *Account) (*http.Response, error) {
+	proxyURL, err := s.resolveTestProxyURL(req.Context(), account)
+	if err != nil {
+		return nil, fmt.Errorf("resolve account proxy: %w", err)
 	}
-	return ""
+	return s.doTestRequest(req, proxyURL, account)
 }
 
 func (s *AccountTestService) prepareGrokTestSSE(c *gin.Context) {
@@ -2009,7 +2180,12 @@ func (s *AccountTestService) testGrokRealtime(c *gin.Context, ctx context.Contex
 	dialCtx, cancel := context.WithTimeout(s.guardTestOutboundContext(ctx, account), grokRealtimeProbeTimeout)
 	defer cancel()
 
-	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, s.grokTestProxyURL(account))
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
+	}
+
+	conn, status, _, dialErr := dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 	if dialErr != nil {
 		detail := dialErr.Error()
 		var hs *openAIWSHandshakeError
@@ -2273,6 +2449,10 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
 	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes, err := s.applyAccountTestReasoningEffortPolicy(ctx, payloadBytes, reasoningEffortProtocolOpenAIChat, testModelID)
+	if err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 	s.sendEvent(c, TestEvent{Type: "status", Text: "正在通过 /v1/chat/completions 测试连接"})
@@ -2289,9 +2469,9 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	req = s.guardTestOutboundRequest(req, account)
@@ -2402,7 +2582,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	req.Header.Set("Accept", "text/event-stream")
 	ensureOpenAIRemoteCompactionV2BetaFeature(req.Header)
 	if credentialAccount.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
+		authHeaders, authErr := buildAgentIdentityAuthenticationHeadersWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
 			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 		}
@@ -2436,9 +2616,9 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, true)
@@ -2456,7 +2636,7 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	body = redactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 	if !agentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && isAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 		expectedTaskID := credentialAccount.GetCredential("task_id")
-		if err := ensureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
+		if err := ensureAgentIdentityTaskForAccountWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID); err != nil {
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Agent Identity task recovery failed: %s", err.Error()))
 		}
 		c.Request = c.Request.WithContext(markAgentIdentityTaskRecoveryTried(ctx))
@@ -2579,10 +2759,10 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 	// Send test_start event
 	s.sendEvent(c, TestEvent{Type: "test_start", Model: testModelID})
 
-	// Get proxy and execute request
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	// Get proxy and execute request (fail-closed)
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	req = s.guardTestOutboundRequest(req, account)
@@ -3257,9 +3437,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
 	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 
 	req = s.guardTestOutboundRequest(req, account)
@@ -3365,7 +3545,7 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	req = req.WithContext(WithHTTPUpstreamProfile(req.Context(), HTTPUpstreamProfileOpenAI))
 	req.Host = "chatgpt.com"
 	if credentialAccount.IsOpenAIAgentIdentity() {
-		authHeaders, authErr := buildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
+		authHeaders, authErr := buildAgentIdentityAuthenticationHeadersWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
 			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 		}
@@ -3396,9 +3576,9 @@ func (s *AccountTestService) testOpenAIImageOAuth(c *gin.Context, ctx context.Co
 	// 与该账号真实出站的身份不是同一个（issue #3901 的配对不变式由收口保证）。
 	enforceCodexIdentityHeadersWithUA(req.Header, credentialAccount.GetOpenAIUserAgent())
 
-	proxyURL := ""
-	if account.ProxyID != nil && account.Proxy != nil {
-		proxyURL = account.Proxy.URL()
+	proxyURL, err := s.resolveTestProxyURL(ctx, account)
+	if err != nil {
+		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to resolve account proxy: %s", err.Error()))
 	}
 	resp, err := s.doOpenAIAccountTestUpstream(req, proxyURL, account, false)
 	if err != nil {
@@ -3489,17 +3669,27 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string, prompts ...string) (*ScheduledTestResult, error) {
+	prompt := ""
+	if len(prompts) > 0 {
+		prompt = prompts[0]
+	}
+	return s.RunTestBackgroundWithOptions(ctx, accountID, modelID, prompt, AccountTestOptions{})
+}
+
+// RunTestBackgroundWithOptions executes an account test in-memory with explicit
+// AccountTestOptions (such as a scheduled plan's bound policy GroupID).
+func (s *AccountTestService) RunTestBackgroundWithOptions(ctx context.Context, accountID int64, modelID string, prompt string, opts AccountTestOptions) (*ScheduledTestResult, error) {
 	startedAt := time.Now()
 
 	w := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(w)
 	ginCtx.Request = (&http.Request{}).WithContext(ctx)
 
-	prompt := DefaultScheduledTestPrompt
-	if len(prompts) > 0 && strings.TrimSpace(prompts[0]) != "" {
-		prompt = strings.TrimSpace(prompts[0])
+	effectivePrompt := strings.TrimSpace(prompt)
+	if effectivePrompt == "" {
+		effectivePrompt = DefaultScheduledTestPrompt
 	}
-	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, prompt, AccountTestModeDefault)
+	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, effectivePrompt, AccountTestModeDefault, opts)
 
 	finishedAt := time.Now()
 	body := w.Body.String()

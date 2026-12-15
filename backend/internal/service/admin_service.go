@@ -538,13 +538,14 @@ type BulkUpdateAccountsInput struct {
 }
 
 type BulkUpdateAccountFilters struct {
-	Platform     string
-	Type         string
-	Status       string
-	Group        string
-	Search       string
-	PrivacyMode  string
-	UpstreamHost string
+	Platform           string
+	Type               string
+	Status             string
+	Group              string
+	Search             string
+	PrivacyMode        string
+	UpstreamHost       string
+	HasUpstreamBalance bool
 }
 
 // BulkUpdateAccountResult captures the result for a single account update.
@@ -615,6 +616,7 @@ type UpdateProxyInput struct {
 	Port           int
 	Username       string
 	Password       string
+	ClearPassword  bool
 	Status         string
 	ExpiresAt      *time.Time
 	ClearExpiresAt bool
@@ -695,6 +697,14 @@ type ProxyExitInfo struct {
 // ProxyExitInfoProber tests proxy connectivity and retrieves exit information
 type ProxyExitInfoProber interface {
 	ProbeProxy(ctx context.Context, proxyURL string) (*ProxyExitInfo, int64, error)
+}
+
+// PublicProxyExitInfoProber probes a proxy strictly under public-hosts-only
+// SSRF policy (ValidateResolvedIP=true, AllowPrivateHosts=false,
+// InsecureSkipVerify=false, fixed built-in HTTPS probe URLs only, redirect guard,
+// and sanitized errors with zero internal IP/DNS leakage).
+type PublicProxyExitInfoProber interface {
+	ProbeProxyPublicOnly(ctx context.Context, proxyURL string) (*ProxyExitInfo, int64, error)
 }
 
 type groupExistenceBatchReader interface {

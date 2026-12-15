@@ -13,20 +13,25 @@
       content: 'console-sidebar-drawer w-[80vw] max-w-[18.5rem] sm:w-80 sm:max-w-80'
     }"
   >
-    <!-- Header (TeamsMenu in the template): logo, site name and version. -->
+    <!-- Header: site name and version (no top-left console logo). -->
     <template #header="{ collapsed }">
       <div class="sidebar-brand" :class="{ 'sidebar-brand--collapsed': collapsed }">
-        <router-link :to="homePath" class="sidebar-brand-link" :title="siteName" @click="closeMobile">
-          <span class="sidebar-logo">
-            <img v-if="settingsLoaded" :src="siteLogo || '/logo.svg'" alt="Logo" class="size-full object-contain" />
-          </span>
-        </router-link>
         <div v-if="!collapsed" class="sidebar-brand-meta">
-          <router-link :to="homePath" class="sidebar-brand-title-link" :title="siteName" @click="closeMobile">
+          <router-link :to="homePath" class="sidebar-brand-link sidebar-brand-title-link" :title="siteName" @click="closeMobile">
             <span class="sidebar-brand-title">{{ siteName }}</span>
           </router-link>
           <VersionBadge v-if="showVersionBadge" class="sidebar-version" :version="siteVersion" />
         </div>
+        <router-link
+          v-else
+          :to="homePath"
+          class="sidebar-brand-link sidebar-brand-home-link"
+          :title="siteName"
+          :aria-label="siteName"
+          @click="closeMobile"
+        >
+          <UIcon name="i-lucide-home" class="size-5" aria-hidden="true" />
+        </router-link>
       </div>
     </template>
 
@@ -115,7 +120,7 @@
             :data-active="String(isActive('/usage'))"
             class="flex min-h-9 min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
             :class="isActive('/usage')
-              ? 'border-accented bg-elevated text-highlighted'
+              ? 'border-accented bg-white font-semibold text-highlighted shadow-xs dark:bg-elevated dark:shadow-none'
               : 'border-default bg-default/70 text-toned hover:border-accented hover:bg-elevated/80 hover:text-highlighted'"
             @click="closeMobile"
           >
@@ -140,11 +145,18 @@
           <!-- Leading icon: custom admin SVG, real monochrome brand SVG, or lucide icon. -->
           <template #item-leading="{ item, active, ui }">
             <span
-              v-if="item.iconSvg"
+              v-if="item.iconSvg && svgSanitizer"
               data-slot="linkLeadingIcon"
               class="sidebar-svg-icon"
               :class="ui.linkLeadingIcon({ active })"
-              v-html="sanitizeSvg(String(item.iconSvg))"
+              v-html="renderSanitizedSvg(item.iconSvg)"
+            ></span>
+            <span
+              v-else-if="item.iconSvg"
+              data-slot="linkLeadingIcon"
+              class="sidebar-svg-icon"
+              :class="ui.linkLeadingIcon({ active })"
+              aria-hidden="true"
             ></span>
             <AgentBrandIcon
               v-else-if="item.brandIcon"
@@ -178,11 +190,18 @@
                     @click="onFlyoutSelect(row.path, close)"
                   >
                     <span
-                      v-if="row.iconSvg"
+                      v-if="row.iconSvg && svgSanitizer"
                       data-slot="childLinkIcon"
                       class="sidebar-svg-icon"
                       :class="ui.childLinkIcon({ active: row.active })"
-                      v-html="sanitizeSvg(row.iconSvg)"
+                      v-html="renderSanitizedSvg(row.iconSvg)"
+                    ></span>
+                    <span
+                      v-else-if="row.iconSvg"
+                      data-slot="childLinkIcon"
+                      class="sidebar-svg-icon"
+                      :class="ui.childLinkIcon({ active: row.active })"
+                      aria-hidden="true"
                     ></span>
                     <AgentBrandIcon
                       v-else-if="row.brandIcon"
@@ -245,7 +264,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import type { NavigationMenuItem } from '@nuxt/ui'
@@ -254,8 +273,6 @@ import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useTicketNotificationStore, type TicketScope } from '@/stores/ticketNotifications'
 import SubscriptionProgressMini from '@/components/common/SubscriptionProgressMini.vue'
 import AgentBrandIcon from '@/components/docs/AgentBrandIcon.vue'
-import { sanitizeSvg } from '@/utils/sanitize'
-import { sanitizeUrl } from '@/utils/url'
 import { isExternalDocsUrl, INTERNAL_DOCS_URL, resolveDocsUrl } from '@/utils/docsUrl'
 import { resolveSiteDisplayName } from '@/utils/siteBrand'
 import { LEGACY_RECHARGE_CENTER_MENU_ID } from '@/utils/rechargeCenter'
@@ -353,13 +370,6 @@ const siteName = computed(() => {
     },
   )
 })
-const siteLogo = computed(() => {
-  const rawLogo =
-    !isSubsite.value && authStore.isSubsiteUser
-      ? (authStore.user?.tenant_profile?.site_logo ?? appStore.effectiveSiteLogo ?? '')
-      : (appStore.effectiveSiteLogo ?? appStore.siteLogo ?? '')
-  return sanitizeUrl(rawLogo, { allowRelative: true, allowDataUrl: true, forbidSvg: true })
-})
 const siteVersion = computed(() => appStore.siteVersion)
 const settingsLoaded = computed(() => appStore.publicSettingsLoaded)
 const showVersionBadge = computed(() => settingsLoaded.value && !isTenantIsolated.value)
@@ -390,7 +400,6 @@ const flagTeams = makeSidebarFlag(FeatureFlags.teams)
 const flagSubsite = makeSidebarFlag(FeatureFlags.subsite)
 const flagAITools = makeSidebarFlag(FeatureFlags.aiTools)
 const flagRiskControl = makeSidebarFlag(FeatureFlags.riskControl)
-const flagPluginManagement = makeSidebarFlag(FeatureFlags.pluginManagement)
 const operationsNavigation = useOperationsNavigation()
 const flagAdminPayment = () => authStore.isDelegatedAdmin ? flagPayment() : adminSettingsStore.paymentEnabled
 const flagInvoice = () => !isTenantIsolated.value && isFeatureFlagEnabled(FeatureFlags.invoice)
@@ -414,15 +423,26 @@ const sidebarFormattedTodayUsed = computed(() => {
   }
   return formatSidebarMoney(todayCost.value ?? 0)
 })
-const sidebarRechargePath = computed(() => {
-  if (authStore.isSimpleMode) return ''
-  if (isFeatureFlagEnabled(FeatureFlags.payment)) return '/purchase'
-  if (isFeatureFlagEnabled(FeatureFlags.crypto)) return '/deposit'
-  return '/redeem'
+const unifiedRechargePath = computed(() => {
+  if (!authStore.isSimpleMode && flagPayment()) return '/purchase'
+  if (flagCrypto()) return '/deposit'
+  if (!authStore.isSimpleMode) return '/redeem'
+  return ''
 })
+const sidebarRechargePath = computed(() => (authStore.isSimpleMode ? '' : unifiedRechargePath.value))
 const isRechargeRouteActive = computed(
   () => isActive('/purchase') || isActive('/deposit') || isActive('/redeem'),
 )
+
+function buildRechargeNavItem(): NavItem[] {
+  if (!unifiedRechargePath.value) return []
+  return [{
+    path: unifiedRechargePath.value,
+    label: t('billing.rechargeChannels.onlineTitle'),
+    icon: 'i-lucide-credit-card',
+    active: isRechargeRouteActive.value,
+  }]
+}
 const showSidebarBalanceCard = computed(
   () => Boolean(authStore.user) && !isAdmin.value && !authStore.isSimpleMode && !appStore.backendModeEnabled,
 )
@@ -446,7 +466,7 @@ const customUserNavItems = computed<NavItem[]>(() =>
     path: `/custom/${item.id}`,
     label: item.label,
     icon: 'i-lucide-file-text',
-    iconSvg: item.icon_svg,
+    iconSvg: item.icon_svg?.trim() || undefined,
   })),
 )
 
@@ -498,9 +518,7 @@ const userNavItems = computed<NavItem[]>(() => sectionNavItems([
   },
   {
     id: '#user-billing', label: t('nav.sectionRechargeBilling'), items: [
-      { path: '/purchase', label: t('billing.rechargeChannels.onlineTitle'), icon: 'i-lucide-credit-card', hideInSimpleMode: true, featureFlag: flagPayment },
-      { path: '/deposit', label: t('billing.rechargeChannels.usdtTitle'), icon: 'i-lucide-wallet', featureFlag: flagCrypto },
-      { path: '/redeem', label: t('billing.rechargeChannels.redeemTitle'), icon: 'i-lucide-gift', hideInSimpleMode: true },
+      ...buildRechargeNavItem(),
       { path: '/billing', label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'), icon: 'i-lucide-receipt', hideInSimpleMode: true, active: isActive('/billing') || isActive('/orders') },
     ],
   },
@@ -508,14 +526,7 @@ const userNavItems = computed<NavItem[]>(() => sectionNavItems([
     id: '#user-tools', label: t('nav.sectionTools'), items: [
       { path: '/infinite-canvas', label: t('nav.infiniteCanvas'), icon: 'i-lucide-frame', featureFlag: flagAITools },
       { path: '/teams', label: t('nav.teams'), icon: 'i-lucide-users-round', hideInSimpleMode: true, featureFlag: flagTeams },
-      { path: '#group-connect', label: t('nav.connectGuide'), icon: 'i-lucide-plug', expandOnly: true, children: [
-        { path: '/connect/cc-switch', label: t('nav.connectCcSwitch'), brandIcon: 'ccswitch', featureFlag: flagCcsImportVisible },
-        { path: '/connect/magpie', label: t('nav.connectMagpie'), brandIcon: 'magpie' },
-        { path: '/connect/claude-code', label: t('nav.connectClaudeCode'), brandIcon: 'claude-code' },
-        { path: '/connect/codex', label: t('nav.connectCodex'), brandIcon: 'codex' },
-        { path: '/connect/deepseek-harness', label: t('nav.connectDeepSeekHarness'), brandIcon: 'deepseek-harness' },
-        { path: '/connect/pi', label: t('nav.connectPi'), brandIcon: 'pi' },
-      ] },
+      { path: '#group-connect', label: t('nav.connectGuide'), icon: 'i-lucide-plug', expandOnly: true, children: connectGuideItems.value },
       { path: '/batch-image', label: t('nav.batchImage'), icon: 'i-lucide-images', hideInSimpleMode: true, featureFlag: flagBatchImageAccess },
       { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', hideInSimpleMode: true, featureFlag: flagAvailableChannels },
       ...customUserNavItems.value,
@@ -547,9 +558,7 @@ function buildPersonalNavItems(): NavItem[] {
       id: '#section-billing',
       label: t('nav.sectionBilling'),
       items: [
-        { path: '/purchase', label: t('billing.rechargeChannels.onlineTitle'), icon: 'i-lucide-credit-card', hideInSimpleMode: true, featureFlag: flagPayment },
-        { path: '/deposit', label: t('billing.rechargeChannels.usdtTitle'), icon: 'i-lucide-wallet', featureFlag: flagCrypto },
-        { path: '/redeem', label: t('billing.rechargeChannels.redeemTitle'), icon: 'i-lucide-gift', hideInSimpleMode: true },
+        ...buildRechargeNavItem(),
         {
           path: '/billing',
           label: flagInvoice() ? t('connectHub.sidebar.viewBillingInvoices') : t('nav.billing'),
@@ -607,9 +616,44 @@ const customAdminNavItems = computed<NavItem[]>(() =>
     path: `/custom/${cm.id}`,
     label: cm.label,
     icon: 'i-lucide-file-text',
-    iconSvg: cm.icon_svg,
+    iconSvg: cm.icon_svg?.trim() || undefined,
   })),
 )
+
+// Lazy-load DOMPurify SVG sanitizer only when at least one visible custom menu item actually
+// carries a non-empty icon_svg; v-html stays strictly gated until the sanitizer finishes loading.
+const svgSanitizer = shallowRef<((svg: string) => string) | null>(null)
+let svgSanitizerLoadPromise: Promise<void> | null = null
+
+function ensureSvgSanitizer() {
+  if (svgSanitizer.value || svgSanitizerLoadPromise) return
+  svgSanitizerLoadPromise = import('@/utils/sanitize')
+    .then(({ sanitizeSvg }) => {
+      svgSanitizer.value = sanitizeSvg
+    })
+    .catch(() => {
+      svgSanitizerLoadPromise = null
+    })
+}
+
+const hasCustomSvgIcon = computed(() =>
+  customUserNavItems.value.some((item) => Boolean(item.iconSvg)) ||
+  (isAdmin.value && customAdminNavItems.value.some((item) => Boolean(item.iconSvg))),
+)
+
+watch(
+  hasCustomSvgIcon,
+  (needed) => {
+    if (needed) ensureSvgSanitizer()
+  },
+  { immediate: true },
+)
+
+function renderSanitizedSvg(rawSvg: unknown): string {
+  const sanitizer = svgSanitizer.value
+  if (!sanitizer || typeof rawSvg !== 'string' || !rawSvg.trim()) return ''
+  return sanitizer(rawSvg)
+}
 
 function flattenNavSections(sections: NavSection[]): NavItem[] {
   return sections.flatMap((section) => {
@@ -647,7 +691,6 @@ const adminOpsSubPanelItems = computed<NavItem[]>(() => {
   }
   const infra = finalizeNav([
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
-    { path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', featureFlag: flagPluginManagement },
   ])
   if (infra.length > 0) {
     items.push({ path: '#ops-infra', label: t('nav.adminSubPanelOpsInfra'), section: true }, ...infra)
@@ -731,7 +774,6 @@ function buildSimpleAdminNavItems(): NavItem[] {
     },
     { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
     { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
-    { path: '/admin/plugins', label: t('nav.plugins'), icon: 'i-lucide-box', featureFlag: flagPluginManagement },
     { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone' },
     { path: '/admin/tickets', label: t('tickets.adminTitle'), icon: 'i-lucide-message-circle' },
     { path: '/admin/proxies', label: t('nav.proxies'), icon: 'i-lucide-server' },
@@ -1192,45 +1234,17 @@ onBeforeUnmount(() => {
 </script>
 
 <style>
-/* Brand lockup in the sidebar header: fixed logo on the left, stacked brand title + compact
-   version metadata on the right so long version labels never squeeze or clip the site name. */
+/* Brand lockup in the sidebar header: stacked site title + quiet version metadata
+   (no top-left logo box), keeping overflow visible so the VersionBadge popover never clips. */
 .sidebar-brand {
   display: flex;
   min-width: 0;
   flex: 1 1 auto;
   align-items: center;
-  gap: 10px;
 }
 
 .sidebar-brand--collapsed {
   justify-content: center;
-}
-
-.sidebar-brand-link {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  padding: 2px;
-  border-radius: calc(var(--ui-radius) * 1.5);
-  color: var(--ui-text-highlighted);
-  transition: transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), background-color 150ms ease;
-}
-
-.sidebar-brand-link:active {
-  transform: scale(0.96);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .sidebar-brand-link:hover {
-    background: color-mix(in oklab, var(--ui-bg-elevated) 55%, transparent);
-  }
-}
-
-.sidebar-brand-link:focus-visible,
-.sidebar-brand-title-link:focus-visible {
-  outline: 2px solid var(--ui-border-inverted);
-  outline-offset: 1px;
 }
 
 .sidebar-brand-meta {
@@ -1239,30 +1253,58 @@ onBeforeUnmount(() => {
   flex: 1 1 auto;
   flex-direction: column;
   align-items: flex-start;
-  gap: 1px;
+  gap: 3px;
+}
+
+.sidebar-brand-link {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  border-radius: calc(var(--ui-radius) * 1.5);
+  color: var(--ui-text-highlighted);
+  transition: transform 140ms var(--ease-out, cubic-bezier(0.23, 1, 0.32, 1)), background-color 150ms ease, color 150ms ease;
+}
+
+.sidebar-brand-link:active {
+  transform: scale(0.96);
+}
+
+.sidebar-brand-link:focus-visible {
+  outline: 2px solid var(--ui-border-inverted);
+  outline-offset: 2px;
 }
 
 .sidebar-brand-title-link {
-  display: block;
-  max-width: 100%;
   border-radius: 4px;
-  color: var(--ui-text-highlighted);
-  transition: color 150ms ease;
 }
 
-.sidebar-logo {
-  display: flex;
-  width: 28px;
-  height: 28px;
-  flex: 0 0 28px;
-  overflow: hidden;
-  border-radius: calc(var(--ui-radius) * 1.5);
-  border: 1px solid var(--ui-border-muted);
-  background: var(--ui-bg);
+.sidebar-brand-title-link:focus-visible {
+  outline-offset: 1px;
+}
+
+.sidebar-brand-home-link {
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  color: var(--ui-text-muted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sidebar-brand-title-link:hover {
+    color: var(--ui-text);
+  }
+
+  .sidebar-brand-home-link:hover {
+    background: color-mix(in oklab, var(--ui-bg-elevated) 70%, transparent);
+    color: var(--ui-text-highlighted);
+  }
 }
 
 .sidebar-brand-title {
   display: block;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1516,8 +1558,10 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   }
 }
 
-/* Nav density & Studio quiet active pill (aiforui / Antigravity style):
-   clean neutral active surface + hairline edge + crisp highlighted text + primary leading icon.
+/* Nav density & three-step depth hierarchy:
+   - Light mode: recessed sidebar rail -> clear hover tint -> elevated #ffffff active pill
+     with crisp border + soft drop shadow + 3px theme-primary accent bar + primary leading icon.
+   - Dark mode: calm matte-carbon #1e1e21 raised pill with subtle top light rim on #0c0c0c rail.
    Mirror every rule onto `.console-sidebar-drawer` because UDashboardSidebar teleports the
    mobile slideover outside `.console-sidebar`. */
 .console-sidebar:not([data-collapsed='true']) [data-slot='link'],
@@ -1528,7 +1572,7 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   border-radius: 0.625rem;
   font-size: 0.875rem;
   font-weight: 500;
-  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
+  transition: background-color 140ms cubic-bezier(0.23, 1, 0.32, 1), color 140ms cubic-bezier(0.23, 1, 0.32, 1), box-shadow 140ms cubic-bezier(0.23, 1, 0.32, 1), transform 120ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 .console-sidebar [data-slot='link']:active,
@@ -1538,22 +1582,73 @@ html:not(.dark) .sidebar-version > button:not([class*='bg-amber']) {
   transform: scale(0.985);
 }
 
-.console-sidebar [data-slot='link'][aria-current='page'],
-.console-sidebar [data-slot='link'][data-active],
-.console-sidebar-drawer [data-slot='link'][aria-current='page'],
-.console-sidebar-drawer [data-slot='link'][data-active] {
-  background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
-  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  box-shadow: inset 0 0 0 1px var(--ui-border-muted);
+/* Middle depth layer: clear hover feedback on unselected rows (mouse pointers only). */
+@media (hover: hover) and (pointer: fine) {
+  html:not(.dark) .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html:not(.dark) .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover {
+    background-color: var(--signal-nav-hover, color-mix(in oklab, var(--ui-color-neutral-200) 70%, transparent)) !important;
+    color: var(--ui-text-highlighted);
+  }
+
+  html.dark .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover,
+  html.dark .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover {
+    background-color: var(--signal-nav-hover, #17171a) !important;
+    color: var(--ui-text-highlighted);
+  }
+
+  .console-sidebar [data-slot='link']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar-drawer [data-slot='link']:not([aria-current='page']):not([data-active]):hover::before,
+  .console-sidebar-drawer [data-slot='childLink']:not([aria-current='page']):not([data-active]):hover::before {
+    background-color: transparent !important;
+  }
 }
 
+/* Top depth layer (Light): crisp lifted white capsule + hairline border + subtle shadow + primary accent. */
+html:not(.dark) .console-sidebar [data-slot='link'][aria-current='page'],
+html:not(.dark) .console-sidebar [data-slot='link'][data-active],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active] {
+  position: relative;
+  background-color: var(--signal-nav-active, #ffffff) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 0.08),
+    0 1px 1px rgb(15 23 42 / 0.04),
+    0 0 0 1px color-mix(in oklab, var(--ui-border-accented) 90%, transparent);
+}
+
+html:not(.dark) .console-sidebar:not([data-collapsed='true']) [data-slot='link'][aria-current='page']::after,
+html:not(.dark) .console-sidebar:not([data-collapsed='true']) [data-slot='link'][data-active]::after,
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page']::after,
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active]::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 3px;
+  height: 18px;
+  transform: translateY(-50%);
+  border-radius: 0 9999px 9999px 0;
+  corner-shape: round;
+  background-color: var(--ui-primary);
+  pointer-events: none;
+}
+
+/* Top depth layer (Dark): preserve matte-carbon #1e1e21 raised capsule + top hairline rim. */
 html.dark .console-sidebar [data-slot='link'][aria-current='page'],
 html.dark .console-sidebar [data-slot='link'][data-active],
 html.dark .console-sidebar-drawer [data-slot='link'][aria-current='page'],
 html.dark .console-sidebar-drawer [data-slot='link'][data-active] {
   background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
   color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.045), inset 0 0 0 1px rgb(255 255 255 / 0.04);
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.05);
 }
 
 .console-sidebar [data-slot='link'][aria-current='page']::before,
@@ -1563,18 +1658,48 @@ html.dark .console-sidebar-drawer [data-slot='link'][data-active] {
   background-color: transparent !important;
 }
 
-.console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
-.console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
-.console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
-.console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'] {
+html:not(.dark) .console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][data-active] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][data-active] [data-slot='childLinkIcon'] {
+  color: var(--ui-primary) !important;
+}
+
+html.dark .console-sidebar [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar-drawer [data-slot='link'][aria-current='page'] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar-drawer [data-slot='link'][data-active] [data-slot='linkLeadingIcon'],
+html.dark .console-sidebar [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html.dark .console-sidebar [data-slot='childLink'][data-active] [data-slot='childLinkIcon'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][aria-current='page'] [data-slot='childLinkIcon'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][data-active] [data-slot='childLinkIcon'] {
   color: var(--ui-text-highlighted) !important;
 }
 
-.console-sidebar [data-slot='childLink'][aria-current='page'],
-.console-sidebar-drawer [data-slot='childLink'][aria-current='page'] {
+html:not(.dark) .console-sidebar [data-slot='childLink'][aria-current='page'],
+html:not(.dark) .console-sidebar [data-slot='childLink'][data-active],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][aria-current='page'],
+html:not(.dark) .console-sidebar-drawer [data-slot='childLink'][data-active] {
+  background-color: var(--signal-nav-active, #ffffff) !important;
+  color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
+  font-weight: 600;
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 0.08),
+    0 0 0 1px color-mix(in oklab, var(--ui-border-accented) 90%, transparent);
+}
+
+html.dark .console-sidebar [data-slot='childLink'][aria-current='page'],
+html.dark .console-sidebar [data-slot='childLink'][data-active],
+html.dark .console-sidebar-drawer [data-slot='childLink'][aria-current='page'],
+html.dark .console-sidebar-drawer [data-slot='childLink'][data-active] {
   background-color: var(--signal-nav-active, var(--ui-bg-elevated)) !important;
   color: var(--signal-nav-active-text, var(--ui-text-highlighted)) !important;
-  font-weight: 500;
+  font-weight: 600;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.05);
 }
 
 .console-sidebar:not([data-collapsed='true']) [data-slot='childLink'],

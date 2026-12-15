@@ -95,6 +95,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 	if sanitized, changed := sanitizeAnthropicFallbackFields(body, clientBeta); changed {
 		body = sanitized
 	}
+	body = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, nil, account, body, incompleteProtocolAnthropic, originalModel)
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -269,6 +270,7 @@ func (s *AntigravityGatewayService) ForwardUpstream(ctx context.Context, c *gin.
 
 	return &ForwardResult{
 		Model:                         originalModel,
+		UpstreamModel:                 originalModel,
 		ResponseMsgID:                 observedUpstreamResponseMessageID(c),
 		UpstreamResponseModel:         observedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),

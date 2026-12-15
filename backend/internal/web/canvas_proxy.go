@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -94,14 +93,6 @@ func InfiniteCanvasHandler(opts ...InfiniteCanvasOption) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		// Never expose main-site Infinite Canvas, X-Infinite-Canvas-Status, or
-		// canvas CSP hashes on an active subsite domain (zero-trace invariant).
-		if tenant, ok := service.SubsiteTenantFromContext(c.Request.Context()); ok && tenant != nil && tenant.IsActive() {
-			middleware.AppendVaryHeader(c, "Host")
-			c.Header("Cache-Control", "no-store")
-			c.AbortWithStatus(http.StatusNotFound)
-			return
-		}
 		if options.aiTools != nil {
 			enabled, err := options.aiTools.IsAIToolsEnabled(c.Request.Context())
 			if err != nil || !enabled {
@@ -178,7 +169,7 @@ func serveInfiniteCanvasFile(c *gin.Context, staticDir string, fileServer http.H
 	if err != nil {
 		return false
 	}
-	info, err := os.Stat(staticRoot)
+	info, err := os.Stat(staticRoot) //nolint:gosec // G703: staticRoot 仅来自启动环境变量 INFINITE_CANVAS_STATIC_DIR（运维配置），非请求输入
 	if err != nil || !info.IsDir() {
 		return false
 	}
@@ -193,7 +184,7 @@ func serveInfiniteCanvasFile(c *gin.Context, staticDir string, fileServer http.H
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 		return false
 	}
-	if st, err := os.Stat(full); err == nil && !st.IsDir() {
+	if st, err := os.Stat(full); err == nil && !st.IsDir() { //nolint:gosec // G703: staticRoot 为运维受信任静态目录，且 full 经 path.Clean 与 filepath.Rel 限定在该目录词法范围内
 		if strings.HasSuffix(clean, ".html") || clean == "/config.js" {
 			setCanvasPrivacyHeaders(c.Writer.Header())
 		}
@@ -202,7 +193,7 @@ func serveInfiniteCanvasFile(c *gin.Context, staticDir string, fileServer http.H
 		return true
 	}
 	index := filepath.Join(staticRoot, "index.html")
-	if _, err := os.Stat(index); err != nil {
+	if _, err := os.Stat(index); err != nil { //nolint:gosec // G703: index 为运维配置目录 staticRoot + 硬编码 index.html
 		return false
 	}
 	setCanvasPrivacyHeaders(c.Writer.Header())

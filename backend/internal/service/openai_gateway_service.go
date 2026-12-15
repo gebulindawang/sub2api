@@ -63,7 +63,7 @@ const (
 	// 陈旧版本会被优先丢弃（HTTP 200 + 流内 server_is_overloaded）；非官方客户端配不出
 	// 官方身份时整体回退到本常量，因此它必须跟随官方 CLI 的当前发布版本，
 	// 落后多个版本会让这些请求稳定落在被优先丢弃的一侧。
-	codexCLIVersion = "0.146.0"
+	codexCLIVersion = "0.177.3"
 	// Codex 限额快照仅用于后台展示/诊断，不需要每个成功请求都立即落库。
 	openAICodexSnapshotPersistMinInterval = 30 * time.Second
 	// 配额自动暂停时，超过该时长仍未刷新的 used% 快照视为陈旧，不再据此暂停账号。
@@ -308,6 +308,11 @@ type OpenAIForwardResult struct {
 	// returned after an upstream stream was opened. The provider may include
 	// input usage in response.failed, but this attempt must not charge the user.
 	NonBillableUpstreamError bool
+	// EvictStickySession requests the caller to clear session sticky affinity
+	// and skip clearing SIWC unsupported-capability state (e.g. when a Codex/SIWC
+	// upstream disguises an unsupported-input rejection as HTTP 200
+	// response.incomplete with reason="agent_task_unavailable").
+	EvictStickySession bool
 	// ForcedBillingCost replaces the computed usage cost when the provider
 	// rejected the request in a way that must still be charged once (e.g. Grok
 	// safety refusals). Zero means normal usage-based billing.
@@ -508,6 +513,7 @@ type OpenAIGatewayService struct {
 	cfg                     *config.Config
 	codexDetector           CodexClientRestrictionDetector
 	schedulerSnapshot       *SchedulerSnapshotService
+	routeHealth             *RouteGroupHealthTracker
 	concurrencyService      *ConcurrencyService
 	billingService          *BillingService
 	rateLimitService        *RateLimitService
@@ -516,7 +522,6 @@ type OpenAIGatewayService struct {
 	authCacheInvalidator    atomic.Pointer[APIKeyAuthCacheInvalidator]
 	userGroupRateResolver   *userGroupRateResolver
 	httpUpstream            HTTPUpstream
-	pluginManager           *PluginManager
 	deferredService         *DeferredService
 	openAITokenProvider     *OpenAITokenProvider
 	grokTokenProvider       *GrokTokenProvider
@@ -550,6 +555,9 @@ type OpenAIGatewayService struct {
 	openaiModelTransientFailOpenCount   atomic.Int64
 	openaiProxyStreamCircuit            *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt      atomic.Int64
+	openaiSIWCCapabilityCacheOnce       sync.Once
+	openaiSIWCCapabilityCache           *openAISIWCCapabilityCache
+	openaiSIWCCapabilityFailOpenLogAt   atomic.Int64
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator

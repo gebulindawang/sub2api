@@ -5,7 +5,6 @@ import (
 	"strings"
 	"testing"
 
-	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/atrest"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
@@ -38,12 +37,11 @@ func TestAccountCredentialsFromEntity_PrefersPlaintextOverCipher(t *testing.T) {
 	require.NoError(t, err)
 
 	// 双写行：两列都是完整副本，明文优先（这是 2026-11-22 事故的读取修复）。
-	entity := &dbent.Account{
-		ID:                1,
-		Credentials:       map[string]any{"api_key": "sk-plain", "base_url": "https://plain.example.com"},
-		CredentialsCipher: &ciphertext,
-	}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(
+		1,
+		map[string]any{"api_key": "sk-plain", "base_url": "https://plain.example.com"},
+		&ciphertext,
+	)
 	require.NoError(t, err)
 	require.Equal(t, "sk-plain", credentials["api_key"])
 	require.Equal(t, "https://plain.example.com", credentials["base_url"])
@@ -58,16 +56,14 @@ func TestAccountCredentialsFromEntity_UsesCipherForSealedRows(t *testing.T) {
 	require.NoError(t, err)
 
 	sealed := SealCredentials(map[string]any{"api_key": "sk-cipher", "base_url": "https://cipher.example.com"})
-	entity := &dbent.Account{ID: 5, Credentials: sealed, CredentialsCipher: &ciphertext}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(5, sealed, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "sk-cipher", credentials["api_key"])
 }
 
 func TestAccountCredentialsFromEntity_FallsBackToPlaintext(t *testing.T) {
 	configureRepositoryAtRest(t)
-	entity := &dbent.Account{ID: 2, Credentials: map[string]any{"api_key": "sk-legacy"}}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(2, map[string]any{"api_key": "sk-legacy"}, nil)
 	require.NoError(t, err)
 	require.Equal(t, "sk-legacy", credentials["api_key"])
 }
@@ -78,12 +74,7 @@ func TestAccountCredentialsFromEntity_DualWriteRowSurvivesMissingKey(t *testing.
 	atrest.Reset()
 	t.Cleanup(atrest.Reset)
 	ciphertext := "enc:v2:AAAA"
-	entity := &dbent.Account{
-		ID:                6,
-		Credentials:       map[string]any{"api_key": "sk-plain"},
-		CredentialsCipher: &ciphertext,
-	}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(6, map[string]any{"api_key": "sk-plain"}, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "sk-plain", credentials["api_key"], "plaintext must win over undecryptable cipher")
 }
@@ -93,12 +84,11 @@ func TestAccountCredentialsFromEntity_FailsClosedWhenKeyMissing(t *testing.T) {
 	t.Cleanup(atrest.Reset)
 	ciphertext := "enc:v2:AAAA"
 	// 封存行：明文列只剩结构键，敏感值只在密文里 → 无密钥必须 fail-closed。
-	entity := &dbent.Account{
-		ID:                3,
-		Credentials:       map[string]any{"_sealed": true, "base_url": "https://api.example.com"},
-		CredentialsCipher: &ciphertext,
-	}
-	_, err := accountCredentialsFromEntity(entity)
+	_, err := accountCredentialsFromStored(
+		3,
+		map[string]any{"_sealed": true, "base_url": "https://api.example.com"},
+		&ciphertext,
+	)
 	require.Error(t, err)
 	require.ErrorIs(t, err, atrest.ErrNoKey)
 }
@@ -108,8 +98,7 @@ func TestAccountCredentialsFromEntity_DecryptsHistoricalCipherWhenSealingDisable
 	ciphertext, err := atrest.Current().EncryptString(`{"api_key":"sk-historical"}`)
 	require.NoError(t, err)
 	sealed := SealCredentials(map[string]any{"api_key": "sk-historical"})
-	entity := &dbent.Account{ID: 7, Credentials: sealed, CredentialsCipher: &ciphertext}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(7, sealed, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "sk-historical", credentials["api_key"])
 }
@@ -125,8 +114,7 @@ func TestAccountCredentialsFromEntity_FailsClosedOnWrongKey(t *testing.T) {
 	atrest.Configure(other)
 	t.Cleanup(atrest.Reset)
 
-	entity := &dbent.Account{ID: 4, CredentialsCipher: &ciphertext}
-	credentials, err := accountCredentialsFromEntity(entity)
+	credentials, err := accountCredentialsFromStored(4, nil, &ciphertext)
 	require.Error(t, err)
 	require.Nil(t, credentials, "wrong key must never return ciphertext or partial credentials")
 	require.NotContains(t, err.Error(), "sk-secret")
@@ -281,33 +269,29 @@ func TestProxyPasswordFromEntity(t *testing.T) {
 	plaintextPassword := "legacy-pass"
 
 	// 双写行：明文优先，无密钥时也不会因为密文拖死读取。
-	dualWrite := &dbent.Proxy{ID: 1, PasswordCipher: &ciphertext, Password: &plaintextPassword}
-	password, err := proxyPasswordFromEntity(dualWrite)
+	password, err := proxyPasswordFromColumns(1, &plaintextPassword, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "legacy-pass", password, "plaintext column wins on dual-write rows")
 
 	// 封存行：明文列为空，走密文解密。
 	empty := ""
-	sealedRow := &dbent.Proxy{ID: 4, PasswordCipher: &ciphertext, Password: &empty}
-	password, err = proxyPasswordFromEntity(sealedRow)
+	password, err = proxyPasswordFromColumns(4, &empty, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "proxy-pass", password, "cipher is used when plaintext column is empty")
 
-	legacy := &dbent.Proxy{ID: 2, Password: &plaintextPassword}
-	password, err = proxyPasswordFromEntity(legacy)
+	password, err = proxyPasswordFromColumns(2, &plaintextPassword, nil)
 	require.NoError(t, err)
 	require.Equal(t, "legacy-pass", password)
 
-	managed := &dbent.Proxy{ID: 3, Password: atrestStringPtr("enc:managed:v1:abc")}
-	password, err = proxyPasswordFromEntity(managed)
+	password, err = proxyPasswordFromColumns(3, atrestStringPtr("enc:managed:v1:abc"), nil)
 	require.NoError(t, err)
 	require.Equal(t, "enc:managed:v1:abc", password, "managed ciphertext is decoded by the decorator")
 
 	atrest.Reset()
-	password, err = proxyPasswordFromEntity(dualWrite)
+	password, err = proxyPasswordFromColumns(1, &plaintextPassword, &ciphertext)
 	require.NoError(t, err)
 	require.Equal(t, "legacy-pass", password, "dual-write row must survive a missing key")
-	_, err = proxyPasswordFromEntity(sealedRow)
+	_, err = proxyPasswordFromColumns(4, &empty, &ciphertext)
 	require.Error(t, err)
 	require.ErrorIs(t, err, atrest.ErrNoKey)
 }
@@ -382,6 +366,45 @@ func TestSettingValueCodec(t *testing.T) {
 	// 密文无法解密时 fail-closed，绝不返回密文。
 	_, err = decodeSettingValue("smtp_password", "enc:v2:broken")
 	require.Error(t, err)
+}
+
+// E13 回归：
+//  1. 非白名单配置写入 enc:v2: 前缀文本不得触发解密，避免拖垮全局 GetAll()；
+//  2. 白名单敏感键在 sealing 开启时不因 enc:v2: 前缀跳过加密，往返完全无损；
+//  3. 白名单敏感键在 sealing 关闭时拒绝写入以 enc:v2: 开头的歧义明文。
+func TestSettingValueCodecEncV2PrefixEdgeCases(t *testing.T) {
+	const literalPrefixed = "enc:v2:not-a-real-ciphertext"
+
+	// 1. Non-sensitive setting key with enc:v2: prefix works regardless of at-rest state.
+	atrest.Reset()
+	t.Cleanup(atrest.Reset)
+	encNonSens, err := encodeSettingValue("site_announcement", literalPrefixed)
+	require.NoError(t, err)
+	require.Equal(t, literalPrefixed, encNonSens)
+	decNonSens, err := decodeSettingValue("site_announcement", literalPrefixed)
+	require.NoError(t, err)
+	require.Equal(t, literalPrefixed, decNonSens)
+
+	configureRepositoryAtRestSealing(t, false)
+	decNonSens, err = decodeSettingValue("site_announcement", literalPrefixed)
+	require.NoError(t, err)
+	require.Equal(t, literalPrefixed, decNonSens)
+
+	// 2. Sensitive key with enc:v2: prefix while sealing is disabled is rejected on write.
+	_, err = encodeSettingValue("smtp_password", literalPrefixed)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), atrest.Prefix)
+
+	// 3. Sensitive key with enc:v2: prefix while sealing is enabled is genuinely encrypted (no bypass)
+	//    and round-trips losslessly through decodeSettingValue.
+	configureRepositoryAtRest(t)
+	encrypted, err := encodeSettingValue("smtp_password", literalPrefixed)
+	require.NoError(t, err)
+	require.True(t, atrest.IsEncrypted(encrypted))
+	require.NotEqual(t, literalPrefixed, encrypted)
+	roundTripped, err := decodeSettingValue("smtp_password", encrypted)
+	require.NoError(t, err)
+	require.Equal(t, literalPrefixed, roundTripped)
 }
 
 // 总开关关闭但密钥仍在时，历史 enc:v2: 设置值必须仍能解密（读取路径与开关解耦）。

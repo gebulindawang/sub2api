@@ -81,6 +81,7 @@ import type { DropdownMenuItem } from '@nuxt/ui'
 import { useLocale } from '@nuxt/ui/composables/useLocale'
 import { useAppStore, useAuthStore, useOnboardingStore } from '@/stores'
 import { useSubsiteOwnerAccess } from '@/composables/useSubsiteOwnerAccess'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 import { THEME_MODE_OPTIONS, useSiteColorMode, type ThemeMode } from '@/composables/useSiteTheme'
 import { availableLocales, setLocale } from '@/i18n'
 import { sanitizeHttpsUrl } from '@/utils/url'
@@ -99,6 +100,7 @@ const authStore = useAuthStore()
 const onboardingStore = useOnboardingStore()
 const colorMode = useSiteColorMode()
 const { ownsSubsite } = useSubsiteOwnerAccess()
+const { openChangelog } = useReleaseChangelog()
 
 const user = computed(() => authStore.user)
 const displayName = computed(() => user.value?.username || user.value?.email?.split('@')[0] || '')
@@ -190,7 +192,15 @@ const items = computed<DropdownMenuItem[][]>(() => {
     }
   ]
 
-  const extras: DropdownMenuItem[] = []
+  const extras: DropdownMenuItem[] = [
+    {
+      label: t('appUpdate.whatsNew'),
+      icon: 'i-lucide-sparkles',
+      onSelect: () => {
+        void openChangelog()
+      }
+    }
+  ]
   if (contactUrl.value || contactInfo.value) extras.push({ type: 'label', slot: 'contact' })
   if (showOnboardingButton.value) {
     extras.push({ label: t('onboarding.restartTour'), icon: 'i-lucide-circle-help', onSelect: () => onboardingStore.replay() })

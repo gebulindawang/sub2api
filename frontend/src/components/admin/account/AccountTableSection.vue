@@ -131,7 +131,7 @@
               :subscription-expires-at="caps.allowOAuthCredActions ? (row.credentials?.subscription_expires_at || row.parent_subscription_expires_at) : undefined"
             />
             <div v-if="upstreamKindOf(row)" class="flex flex-wrap items-center gap-1">
-              <UpstreamKindBadge :kind="upstreamKindOf(row)!" />
+              <UpstreamKindBadge :kind="upstreamKindOf(row)!" :white-label="mode === 'subsite'" />
             </div>
           </div>
         </template>
@@ -246,20 +246,27 @@
           <div class="flex items-center gap-1">
             <span>{{ column.label }}</span>
             <span @click.stop>
-              <HelpTooltip :content="t('admin.accounts.upstreamBilling.trustWarning')" width-class="w-80" />
+              <HelpTooltip
+                :content="mode === 'subsite' ? t('subsiteAdmin.selfOperated.accounts.upstreamBillingTrustWarning') : t('admin.accounts.upstreamBilling.trustWarning')"
+                width-class="w-80"
+              />
             </span>
           </div>
         </template>
 
         <template #cell-upstream_billing_rate="{ row }">
-          <div class="max-w-[170px] space-y-1">
+          <div class="max-w-[176px] space-y-1">
             <UpstreamBillingRateCell
               :account="asAccount(row)"
               :global-probe-enabled="globalProbeEnabled"
               :now="upstreamBillingNow"
               :probing="probingUpstreamBillingIds?.has(row.id) ?? false"
               :read-only="readOnly"
+              :can-override-anomaly="caps.allowRateSyncAnomalyOverride && !readOnly"
+              :can-edit-account="!readOnly"
               @probe="emit('probe-upstream-billing', row)"
+              @override-anomaly="emit('override-rate-anomaly', row)"
+              @edit-account="emit('edit', row)"
             />
             <div
               v-if="caps.allowRateSyncAnomalyOverride && getRateSyncRejectedReason(row)"
@@ -285,9 +292,11 @@
         </template>
 
         <template #header-upstream_balance="{ column }">
-          <div class="flex w-36 items-center justify-end gap-1">
+          <div class="flex items-center gap-1">
             <span>{{ column.label }}</span>
-            <HelpTooltip :content="t('admin.accounts.upstreamBalance.refreshHint')" width-class="w-72" />
+            <span @click.stop>
+              <HelpTooltip :content="t('admin.accounts.upstreamBalance.refreshHint')" width-class="w-72" />
+            </span>
           </div>
         </template>
 
@@ -298,6 +307,7 @@
               :now="upstreamBillingNow"
               :probing="probingUpstreamBillingIds?.has(row.id) ?? false"
               :read-only="readOnly"
+              :white-label="mode === 'subsite'"
               @probe="emit('probe-upstream-billing', row)"
             />
             <template v-if="caps.allowBalanceAlertBadges">
@@ -507,7 +517,7 @@
                   {{ group.isDefault ? t('admin.accounts.upstreamGrouping.defaultHost') : group.host }}
                 </span>
               </button>
-              <UpstreamKindBadge v-if="group.upstreamKind" :kind="group.upstreamKind" class="shrink-0" />
+              <UpstreamKindBadge v-if="group.upstreamKind" :kind="group.upstreamKind" :white-label="mode === 'subsite'" class="shrink-0" />
               <a
                 v-if="group.origin"
                 :href="group.origin"
@@ -532,11 +542,31 @@
               <UBadge v-if="group.issueCount > 0" color="error" variant="subtle" size="sm" class="tabular-nums">
                 {{ t('admin.accounts.upstreamGrouping.issueCount', { count: group.issueCount }) }}
               </UBadge>
+              <UDropdownMenu
+                v-if="!readOnly && selectable && group.accounts.length > 0"
+                :items="getUpstreamGroupActionItems(group)"
+                :content="{ align: 'end' }"
+                :ui="{ content: 'w-44' }"
+                data-test="upstream-group-batch-dropdown"
+              >
+                <UButton
+                  size="xs"
+                  color="neutral"
+                  variant="outline"
+                  icon="i-lucide-sliders-horizontal"
+                  trailing-icon="i-lucide-chevron-down"
+                  class="rounded-xl"
+                  data-test="upstream-group-batch-trigger"
+                  :label="t('admin.accounts.upstreamGrouping.groupActions')"
+                  @click.stop
+                />
+              </UDropdownMenu>
               <UButton
                 size="xs"
                 :color="activeUpstreamHostFilter === group.key ? 'primary' : 'neutral'"
                 :variant="activeUpstreamHostFilter === group.key ? 'soft' : 'outline'"
                 :icon="activeUpstreamHostFilter === group.key ? 'i-lucide-filter-x' : 'i-lucide-filter'"
+                class="rounded-xl"
                 data-test="upstream-group-filter"
                 :label="
                   activeUpstreamHostFilter === group.key
@@ -651,6 +681,13 @@ const emit = defineEmits<{
   'toggle-select-all-visible': [checked: boolean]
   'toggle-upstream-host-filter': [hostKey: string]
   'clear-upstream-host-filter': []
+  'upstream-group-batch-action': [
+    payload: {
+      host: string
+      accountIds: number[]
+      action: 'enable' | 'disable' | 'enable_schedulable' | 'disable_schedulable'
+    },
+  ]
   'toggle-schedulable': [account: AccountRow, next: boolean]
   'toggle-status': [account: AccountRow, next: boolean]
   'probe-upstream-billing': [account: AccountRow]
@@ -673,12 +710,18 @@ const caps = computed(() => resolveAccountTableCapabilities(props.capabilities, 
 
 const visibleColumns = computed<Column[]>(() => {
   const hidden = props.hiddenColumns
-  return props.columns.filter((col) => {
-    if (col.key === 'select' && !props.selectable) return false
-    if (col.key === 'select' || col.key === 'name' || col.key === 'actions') return true
-    if (hidden && hidden.has(col.key)) return false
-    return true
-  })
+  return props.columns
+    .filter((col) => {
+      if (col.key === 'select' && !props.selectable) return false
+      if (col.key === 'select' || col.key === 'name' || col.key === 'actions') return true
+      if (hidden && hidden.has(col.key)) return false
+      return true
+    })
+    .map((col) =>
+      col.key === 'upstream_balance' && !col.class
+        ? { ...col, class: 'text-right' }
+        : col
+    )
 })
 
 const isIdColumnHidden = computed(() => {
@@ -736,6 +779,44 @@ function toggleCollapseAllUpstreamGroups() {
   for (const group of upstreamGroups.value) {
     collapsedUpstreamGroups.add(group.key)
   }
+}
+
+function getUpstreamGroupActionItems(group: {
+  key: string
+  host: string
+  isDefault: boolean
+  accounts: readonly AccountRow[]
+}) {
+  const host = group.isDefault ? t('admin.accounts.upstreamGrouping.defaultHost') : group.host
+  const accountIds = group.accounts.map((acc) => acc.id)
+  return [
+    [
+      {
+        label: t('admin.accounts.upstreamGrouping.enableAll'),
+        icon: 'i-lucide-circle-check',
+        onSelect: () => emit('upstream-group-batch-action', { host, accountIds, action: 'enable' }),
+      },
+      {
+        label: t('admin.accounts.upstreamGrouping.disableAll'),
+        icon: 'i-lucide-ban',
+        onSelect: () => emit('upstream-group-batch-action', { host, accountIds, action: 'disable' }),
+      },
+    ],
+    [
+      {
+        label: t('admin.accounts.upstreamGrouping.enableSchedulableAll'),
+        icon: 'i-lucide-play',
+        onSelect: () =>
+          emit('upstream-group-batch-action', { host, accountIds, action: 'enable_schedulable' }),
+      },
+      {
+        label: t('admin.accounts.upstreamGrouping.disableSchedulableAll'),
+        icon: 'i-lucide-pause',
+        onSelect: () =>
+          emit('upstream-group-batch-action', { host, accountIds, action: 'disable_schedulable' }),
+      },
+    ],
+  ]
 }
 
 function asAccount(row: AccountRow): Account {

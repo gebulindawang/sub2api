@@ -13,7 +13,8 @@ const {
   getBatchUsersUsage,
   listEnabledDefinitions,
   getBatchUserAttributes,
-  getPlatformQuotas
+  getPlatformQuotas,
+  routerPush
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
   deleteUser: vi.fn(),
@@ -23,7 +24,18 @@ const {
   getBatchUsersUsage: vi.fn(),
   listEnabledDefinitions: vi.fn(),
   getBatchUserAttributes: vi.fn(),
-  getPlatformQuotas: vi.fn()
+  getPlatformQuotas: vi.fn(),
+  routerPush: vi.fn()
+}))
+
+vi.mock('vue-router', () => ({
+  useRouter: () => ({
+    push: routerPush
+  }),
+  useRoute: () => ({
+    query: {},
+    path: '/admin/users'
+  })
 }))
 
 vi.mock('@/api/admin', () => ({
@@ -112,6 +124,8 @@ const DataTableStub = {
         <slot :name="'header-' + col.key" :column="col" />
       </template>
       <div v-for="row in data" :key="row.id">
+        <slot name="cell-username" :value="row.username" :row="row" />
+        <slot name="cell-balance" :value="row.balance" :row="row" />
         <slot name="cell-last_used_at" :value="row.last_used_at" :row="row" />
       </div>
     </div>
@@ -180,6 +194,7 @@ describe('admin UsersView', () => {
     listUsers.mockReset()
     deleteUser.mockReset()
     showError.mockReset()
+    routerPush.mockReset()
     showSuccess.mockReset()
     getAllGroups.mockReset()
     getBatchUsersUsage.mockReset()
@@ -617,6 +632,65 @@ describe('admin UsersView', () => {
     for (const label of ['admin.users.filterSettings', 'admin.users.displayColumns']) {
       expect(wrapper.get(`button[aria-label="${label}"]`).classes(), label).toContain('max-sm:px-1.5')
     }
+    wrapper.unmount()
+  })
+
+  it('navigates to admin usage by user_id when clicking username and to admin orders by search when clicking balance', async () => {
+    listUsers.mockResolvedValue({
+      items: [createAdminUser({ id: 77, username: 'alice', email: 'alice@example.com', balance: 18.5 })],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="user-usage-link-77"]').trigger('click')
+    expect(routerPush).toHaveBeenCalledWith({
+      path: '/admin/usage',
+      query: { user_id: '77' }
+    })
+
+    await wrapper.get('[data-testid="user-orders-link-77"]').trigger('click')
+    expect(routerPush).toHaveBeenCalledWith({
+      path: '/admin/orders',
+      query: { search: 'alice@example.com' }
+    })
+    wrapper.unmount()
+  })
+
+  it('toggles hide-disabled filter, passes exclude_disabled=true, and persists preference', async () => {
+    listUsers.mockResolvedValue({
+      items: [createAdminUser({ id: 1, email: 'active@example.com', status: 'active' })],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1
+    })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+
+    expect(listUsers).toHaveBeenLastCalledWith(
+      1,
+      20,
+      expect.not.objectContaining({ exclude_disabled: true }),
+      expect.any(Object)
+    )
+
+    const toggle = wrapper.get('[data-testid="admin-users-hide-disabled-toggle"]')
+    const switchBtn = toggle.find('button[role="switch"], input[type="checkbox"]')
+    expect(switchBtn.exists()).toBe(true)
+    await switchBtn.trigger('click')
+    await flushPromises()
+
+    expect(listUsers).toHaveBeenLastCalledWith(
+      1,
+      20,
+      expect.objectContaining({ exclude_disabled: true }),
+      expect.any(Object)
+    )
+    expect(localStorage.getItem('user-filter-values')).toContain('"hideDisabled":true')
     wrapper.unmount()
   })
 })

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 
-	entsql "entgo.io/ent/dialect/sql"
 	"github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -79,6 +78,11 @@ func ProvideSchedulerCache(rdb *redis.Client, cfg *config.Config) service.Schedu
 	return newSchedulerCacheWithChunkSizes(rdb, mgetChunkSize, writeChunkSize)
 }
 
+// ProvideGrokOAuthClient 创建 Grok OAuth 客户端，从配置读取主站私有代理放行策略。
+func ProvideGrokOAuthClient(cfg *config.Config) service.GrokOAuthClient {
+	return NewGrokOAuthClientWithConfig(cfg)
+}
+
 // ProviderSet is the Wire provider set for all repositories
 var ProviderSet = wire.NewSet(
 	NewUserRepository,
@@ -96,7 +100,6 @@ var ProviderSet = wire.NewSet(
 	NewGroupQualityCheckRepository,   // 分组降智检测仓储
 	ProvideManagedProxyRepository,
 	NewAccountOpsRepository,
-	NewMihomoBindingRepository,
 	NewCredentialGuardRepository,
 	NewOpsAutomationRepository,
 	NewExcelGrantRepository,
@@ -129,12 +132,9 @@ var ProviderSet = wire.NewSet(
 	NewUserGroupRateRepository,
 	NewErrorPassthroughRepository,
 	NewTLSFingerprintProfileRepository,
-	NewPluginRepository,
 	NewChannelRepository,
-	NewChannelMonitorRepository,
 	NewChannelMonitorV2Repository,
 	NewGroupWatchRepository,
-	NewChannelMonitorRequestTemplateRepository,
 	NewContentModerationRepository,
 	NewAffiliateRepository,
 	NewSubsiteRepository,
@@ -206,7 +206,7 @@ var ProviderSet = wire.NewSet(
 	NewClaudeOAuthClient,
 	NewHTTPUpstream,
 	NewOpenAIOAuthClient,
-	NewGrokOAuthClient,
+	ProvideGrokOAuthClient,
 	NewGeminiOAuthClient,
 	NewGeminiCliCodeAssistClient,
 	NewGeminiDriveClient,
@@ -253,13 +253,11 @@ func ProvideSQLDB(client *ent.Client) (*sql.DB, error) {
 	if client == nil {
 		return nil, errors.New("nil ent client")
 	}
-	// 从 Ent 客户端获取底层驱动
-	drv, ok := client.Driver().(*entsql.Driver)
-	if !ok {
+	sqlDB := client.DB()
+	if sqlDB == nil {
 		return nil, errors.New("ent driver does not expose *sql.DB")
 	}
-	// 返回驱动持有的 sql.DB 实例
-	return drv.DB(), nil
+	return sqlDB, nil
 }
 
 // ProvideRedis 为依赖注入提供 Redis 客户端。

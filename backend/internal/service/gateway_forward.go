@@ -301,6 +301,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	// 将 messages[*].content 裸字符串归一化为单元素文本块数组（跳过空串 ""，
+	// 不触碰已有数组与 cache_control），避免多轮滑动断点退化为字符串后触发上游前缀失配。
+	if err := replaceBody(normalizeMessageContentBlocks(body)); err != nil {
+		return nil, err
+	}
+
 	// 强制执行 cache_control 块数量限制（最多 4 个）
 	if err := replaceBody(enforceCacheControlLimit(body)); err != nil {
 		return nil, err
@@ -469,6 +475,8 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		// 记录本次实际发送的 wire body；只有请求成功后才写回 ParsedRequest，避免 400 retry 基于已签名 CCH 再改写。
 		lastWireBody = wireBody
 
+		// 发送请求前清理已过期的 BodyTop 缓存槽，避免等待上游 TTFB 期间钉住重写前的旧请求体。
+		EvictStaleBodyTopSlots(c, body)
 		// 发送请求
 		upstreamReq = applySelfOperatedAccountOutboundGuard(upstreamReq, account)
 		upstreamStart := time.Now()
@@ -486,6 +494,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 					gone = anthropicClientGoneResult(account, wireBody, originalModel, mappedModel, reqStream, startTime, nil)
 				}
 				return gone, newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			if upstream.drainEnded() {
+				return nil, err
 			}
 			// A transport failure has no upstream HTTP status. Return a typed
 			// failover error so the request handler can try the next account in
@@ -883,6 +894,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		if err := replaceBody(lastWireBody); err != nil {
 			return nil, err
 		}
+		EvictStaleBodyTopSlots(c, body)
 	}
 	lastWireBody = nil
 
@@ -973,7 +985,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// usage 与错误一起返回，handler 在错误处理完成后照常提交 usage 记录。
 			// 上游没有 usage 上报的部分按已产出内容和请求体估算，并按上限钳制防止异常狂吐。
 			applyIncompleteAnthropicStreamUsageWithCap(account, streamResult, body, estimatedInputTokens, hasEstimatedInputTokens, incompleteOutputCap, originalModel, resp.Header.Get("x-request-id"), err)
-			if partial := partialStreamUsageResult(c, resp, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
+			if partial := partialStreamUsageResultForAccount(c, resp, account, streamResult, originalModel, mappedModel, startTime, err); partial != nil {
 				return partial, err
 			}
 			return nil, err
@@ -989,6 +1001,9 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			// 上游已受理，客户端在最终 JSON 读完前离开：没有 usage 可读，输入按估算计费。
 			if upstream.departedClient(err) {
 				return anthropicClientGoneResult(account, body, originalModel, mappedModel, false, startTime, resp), newAnthropicClientGoneError(anthropicGoneRequest, err)
+			}
+			if upstream.drainEnded() {
+				return nil, err
 			}
 			return nil, normalizeAnthropicNonStreamingReadError(c, resp, err)
 		}
@@ -1015,7 +1030,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		ClientDisconnect:              clientDisconnect,
 		IncompleteStream:              incompleteStream,
 		NonBillableUpstreamError:      nonBillableUpstreamError,
-		SearchCount:                   usage.WebSearchRequests,
+		SearchCount:                   anthropicNativeSearchCount(account, usage.WebSearchRequests),
 	}, nil
 }
 
@@ -1161,23 +1176,10 @@ func (s *GatewayService) checkChannelPricingRestriction(ctx context.Context, gro
 	return s.channelService.IsModelRestricted(ctx, *groupID, billingModel)
 }
 
-// billingModelForRestriction 根据计费基准确定限制检查使用的模型。
+// billingModelForRestriction 根据计费基准确定限制检查使用的模型（委托统一解析器）。
 // upstream 返回空（需逐账号检查）。
 func billingModelForRestriction(source, requestedModel, channelMappedModel string) string {
-	switch source {
-	case BillingModelSourceRequested:
-		return requestedModel
-	case BillingModelSourceUpstream:
-		return ""
-	case BillingModelSourceResponse:
-		// The response is not available during dispatch; use mapped pricing
-		// for restriction prechecks and decide billing after the response.
-		return channelMappedModel
-	case BillingModelSourceChannelMapped:
-		return channelMappedModel
-	default:
-		return channelMappedModel
-	}
+	return ResolveBillingModelForRestriction(source, requestedModel, channelMappedModel)
 }
 
 // isUpstreamModelRestrictedByChannel 检查账号映射后的上游模型是否受渠道定价限制。

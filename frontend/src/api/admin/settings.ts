@@ -16,6 +16,21 @@ export interface DefaultSubscriptionSetting {
   validity_days: number;
 }
 
+export type BillingPricingGuardMode = 'legacy' | 'allow_warn' | 'reject';
+export type BillingFallbackPolicy = 'default' | 'strict' | 'mapping_chain';
+
+export interface BillingPricingGuardGroupOverride {
+  mode?: BillingPricingGuardMode | '';
+  fallback_policy?: BillingFallbackPolicy | '';
+}
+
+export interface BillingPricingGuardSettings {
+  mode: BillingPricingGuardMode;
+  fallback_policy: BillingFallbackPolicy;
+  free_models: string[];
+  group_overrides: Record<string, BillingPricingGuardGroupOverride>;
+}
+
 // ── 平台限额类型 ──────────────────────────────────────────────────
 export type PlatformType = "anthropic" | "openai" | "gemini" | "antigravity" | "grok"
 export type QuotaWindowType = "daily" | "weekly" | "monthly"
@@ -402,6 +417,9 @@ export interface SystemSettings {
   registration_email_suffix_whitelist: string[];
   registration_email_domain_quota_enabled: boolean;
   registration_email_alias_block_enabled: boolean;
+  registration_ip_limit_enabled: boolean;
+  registration_ip_limit_count: number;
+  registration_ip_limit_window_hours: number;
   promo_code_enabled: boolean;
   password_reset_enabled: boolean;
   frontend_url: string;
@@ -639,11 +657,15 @@ export interface SystemSettings {
   // 两套预扣费系统的运行时开关（默认都关）
   billing_balance_preauthorization_enabled: boolean;
   billing_inflight_reservation_enabled: boolean;
+  billing_pricing_guard_settings?: BillingPricingGuardSettings;
   // 零输出客户端撤单计费策略与防刷守卫
   zero_output_client_cancel_default_policy?: 'waive_always' | 'bill_after_accepted' | 'bill_always' | string;
   zero_output_cancel_guard_enabled?: boolean;
   zero_output_cancel_guard_hourly_threshold?: number;
   zero_output_cancel_guard_ratio_threshold?: number;
+  // 出站 max_output_tokens 自动钳制保护
+  max_output_tokens_cap_enabled?: boolean;
+  max_output_tokens_global_cap?: number;
   rewrite_message_cache_control: boolean;
   enable_client_dateline_normalization: boolean;
   antigravity_user_agent_version: string;
@@ -714,6 +736,7 @@ export interface SystemSettings {
   openai_advanced_scheduler_enabled?: boolean;
   openai_advanced_scheduler_sticky_weighted_enabled?: boolean;
   openai_advanced_scheduler_subscription_priority_enabled?: boolean;
+  openai_capability_auto_detect_enabled?: boolean;
   openai_advanced_scheduler_lb_top_k?: string;
   openai_advanced_scheduler_weight_priority?: string;
   openai_advanced_scheduler_weight_load?: string;
@@ -747,10 +770,7 @@ export interface SystemSettings {
 
   // Channel Monitor feature switch
   channel_monitor_enabled: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
-  channel_monitor_default_interval_seconds: number;
   channel_monitor_hide_throughput?: boolean;
-  channel_monitor_show_quota?: boolean;
   channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch
@@ -760,7 +780,6 @@ export interface SystemSettings {
   model_plaza_enabled: boolean;
   model_plaza_require_auth: boolean;
   model_plaza_description: string;
-  plugin_management_enabled: boolean;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled: boolean;
@@ -794,6 +813,9 @@ export interface UpdateSettingsRequest {
   registration_email_suffix_whitelist?: string[];
   registration_email_domain_quota_enabled?: boolean;
   registration_email_alias_block_enabled?: boolean;
+  registration_ip_limit_enabled?: boolean;
+  registration_ip_limit_count?: number;
+  registration_ip_limit_window_hours?: number;
   promo_code_enabled?: boolean;
   password_reset_enabled?: boolean;
   frontend_url?: string;
@@ -999,10 +1021,13 @@ export interface UpdateSettingsRequest {
   enable_anthropic_cache_ttl_1h_injection?: boolean;
   billing_balance_preauthorization_enabled?: boolean;
   billing_inflight_reservation_enabled?: boolean;
+  billing_pricing_guard_settings?: BillingPricingGuardSettings;
   zero_output_client_cancel_default_policy?: 'waive_always' | 'bill_after_accepted' | 'bill_always';
   zero_output_cancel_guard_enabled?: boolean;
   zero_output_cancel_guard_hourly_threshold?: number;
   zero_output_cancel_guard_ratio_threshold?: number;
+  max_output_tokens_cap_enabled?: boolean;
+  max_output_tokens_global_cap?: number;
   rewrite_message_cache_control?: boolean;
   enable_client_dateline_normalization?: boolean;
   antigravity_user_agent_version?: string;
@@ -1077,6 +1102,7 @@ export interface UpdateSettingsRequest {
   openai_advanced_scheduler_enabled?: boolean;
   openai_advanced_scheduler_sticky_weighted_enabled?: boolean;
   openai_advanced_scheduler_subscription_priority_enabled?: boolean;
+  openai_capability_auto_detect_enabled?: boolean;
   openai_advanced_scheduler_lb_top_k?: string;
   openai_advanced_scheduler_weight_priority?: string;
   openai_advanced_scheduler_weight_load?: string;
@@ -1098,10 +1124,7 @@ export interface UpdateSettingsRequest {
 
   // Channel Monitor feature switch
   channel_monitor_enabled?: boolean;
-  channel_monitor_mode?: 'v1' | 'v2';
-  channel_monitor_default_interval_seconds?: number;
   channel_monitor_hide_throughput?: boolean;
-  channel_monitor_show_quota?: boolean;
   channel_monitor_hide_user_ranking?: boolean;
 
   // Available Channels feature switch
@@ -1111,7 +1134,6 @@ export interface UpdateSettingsRequest {
   model_plaza_enabled?: boolean;
   model_plaza_require_auth?: boolean;
   model_plaza_description?: string;
-  plugin_management_enabled?: boolean;
 
   // Affiliate (邀请返利) feature switch
   affiliate_enabled?: boolean;

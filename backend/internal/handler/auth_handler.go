@@ -86,6 +86,14 @@ func (h *AuthHandler) PersonalAPIKeyRevoker() service.PersonalAPIKeyRevoker {
 	return h.authService.PersonalAPIKeyRevoker()
 }
 
+// ActiveSessionFamilyIDs 列举目标用户全部活跃会话族 ID，供路由层同步给 TotpHandler/TotpService。
+func (h *AuthHandler) ActiveSessionFamilyIDs(ctx context.Context, userID int64) []string {
+	if h == nil || h.authService == nil {
+		return nil
+	}
+	return h.authService.ActiveSessionFamilyIDs(ctx, userID)
+}
+
 // RegisterRequest represents the registration request payload
 type RegisterRequest struct {
 	Email                 string `json:"email" binding:"required,email"`
@@ -378,8 +386,9 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
+	regCtx := service.WithRegistrationClientIP(c.Request.Context(), ip.GetTrustedClientIP(c))
 	_, user, err := h.authService.RegisterWithVerification(
-		c.Request.Context(),
+		regCtx,
 		req.Email,
 		req.Password,
 		req.VerifyCode,
@@ -971,6 +980,9 @@ func (h *AuthHandler) finalizePendingOAuthBindOn2FAComplete(
 		response.ErrorFrom(c, err)
 		return nil, false
 	}
+	isExistingIdentityPostLoginSync := pendingOAuthRequiresPostLoginSyncAfter2FA(pendingSession) &&
+		!pendingOAuthRequiresBindAfter2FA(pendingSession)
+	applyFirstBindDefaults := !isExistingIdentityPostLoginSync
 	if err := applyPendingOAuthBindingAndConsumeSession(
 		c.Request.Context(),
 		h.entClient(),
@@ -980,13 +992,17 @@ func (h *AuthHandler) finalizePendingOAuthBindOn2FAComplete(
 		decision,
 		user.ID,
 		true,
-		true,
+		applyFirstBindDefaults,
 	); err != nil {
 		cleanupOnTerminalErr(err)
 		respondPendingOAuthBindingApplyError(c, err)
 		return nil, false
 	}
-	h.maybeSyncDingTalkAfterLogin(c.Request.Context(), pendingSession, user.ID)
+	syncCtx := c.Request.Context()
+	if pendingCtx, ctxErr := h.applyPendingOAuthSubsiteContext(syncCtx, pendingSession); ctxErr == nil {
+		syncCtx = pendingCtx
+	}
+	h.maybeSyncDingTalkAfterLogin(syncCtx, pendingSession, user.ID)
 
 	secureCookie := h.isRequestHTTPS(c)
 	clearOAuthPendingSessionCookie(c, secureCookie)
@@ -1303,12 +1319,15 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 	reqCtx := c.Request.Context()
 	isolatedHost := isActiveSubsiteHost(reqCtx)
 
-	if !shouldBypassCurrentUserCache(c) {
+	bypassCache := shouldBypassCurrentUserCache(c)
+	if !bypassCache {
 		if cached, ok := h.currentUserCache.get(subject.UserID); ok {
 			var freshBonus *float64
 			if cached.cachedSubsiteID > 0 && h.subsiteService != nil {
-				if bonusRepo := h.subsiteService.BonusRepository(); bonusRepo != nil {
-					if balDec, bErr := bonusRepo.GetBalance(reqCtx, cached.cachedSubsiteID, subject.UserID); bErr == nil {
+				if h.subsiteService.BonusRepository() != nil {
+					// Read from cluster-shared Redis short-TTL cache (never process-local L1)
+					// so mutations invalidate immediately across all gateway instances.
+					if balDec, bErr := h.subsiteService.GetBonusBalanceCached(reqCtx, cached.cachedSubsiteID, subject.UserID); bErr == nil {
 						bal, _ := balDec.Float64()
 						freshBonus = &bal
 					}
@@ -1352,7 +1371,7 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 
 	isSubsiteUser := user != nil && user.SubsiteID != nil && *user.SubsiteID > 0
 	if isSubsiteUser && h.subsiteService != nil {
-		if bonusRepo := h.subsiteService.BonusRepository(); bonusRepo != nil {
+		if h.subsiteService.BonusRepository() != nil {
 			sid := *user.SubsiteID
 			uid := user.ID
 			wg.Add(1)
@@ -1363,7 +1382,12 @@ func (h *AuthHandler) GetCurrentUser(c *gin.Context) {
 						slog.Error("auth.me_subsite_bonus_panic", "user_id", uid, "subsite_id", sid, "panic", recovered)
 					}
 				}()
-				if balDec, bErr := bonusRepo.GetBalance(reqCtx, sid, uid); bErr == nil {
+				if bypassCache {
+					if balDec, bErr := h.subsiteService.GetBonusBalanceFresh(reqCtx, sid, uid); bErr == nil {
+						bal, _ := balDec.Float64()
+						bonusBalance = &bal
+					}
+				} else if balDec, bErr := h.subsiteService.GetBonusBalanceCached(reqCtx, sid, uid); bErr == nil {
 					bal, _ := balDec.Float64()
 					bonusBalance = &bal
 				}

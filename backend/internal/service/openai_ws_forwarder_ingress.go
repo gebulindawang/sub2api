@@ -14,6 +14,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/streamengine"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/zerooutputdiag"
 	"github.com/Wei-Shaw/sub2api/internal/util/clientprivacy"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -31,7 +33,7 @@ type openAIWSRejectedFieldRetryError struct {
 // or billing-tier keys (which would split first-key-wins gjson checks from
 // last-key-wins JSON unmarshal / upstream parsers).
 func validateOpenAIWSFrameConflicts(frame []byte) error {
-	if !gjson.ValidBytes(frame) {
+	if !validJSON(frame) {
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", errors.New("invalid json"))
 	}
 	if field, conflict := requestmodel.ConflictingWSBillingField(frame); conflict {
@@ -42,6 +44,11 @@ func validateOpenAIWSFrameConflicts(frame []byte) error {
 			wrapped = ErrDuplicateModelField
 		}
 		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, reason, wrapped)
+	}
+	for _, path := range []string{"model", "response.model", "session.model"} {
+		if m := gjson.GetBytes(frame, path); m.Type == gjson.String && len(m.String()) > MaxGatewayModelNameLength {
+			return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, ErrModelNameTooLong.Error(), ErrModelNameTooLong)
+		}
 	}
 	return nil
 }
@@ -79,10 +86,7 @@ func newOpenAIWSDownstreamWriteContext(controlCtx context.Context, hooks *OpenAI
 	if hooks != nil && hooks.ClientLifecycleContext != nil {
 		writeParent = hooks.ClientLifecycleContext
 	}
-	if writeParent == nil {
-		writeParent = context.Background()
-	}
-	return context.WithTimeout(writeParent, timeout)
+	return streamengine.WithOptionalTimeout(writeParent, timeout)
 }
 
 func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
@@ -143,8 +147,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	}
 
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	forceHTTPBridge := account.Platform == PlatformGrok ||
-		(s.pluginManager != nil && s.pluginManager.ShouldRouteOpenAIOAuth(account))
+	forceHTTPBridge := account.Platform == PlatformGrok
 	modeRouterV2Enabled := s != nil && s.cfg != nil && s.cfg.Gateway.OpenAIWS.ModeRouterV2Enabled
 	ingressMode := OpenAIWSIngressModeCtxPool
 	if modeRouterV2Enabled && !forceHTTPBridge {
@@ -517,6 +520,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		}
 		normalized = policyApplied
 		normalized = s.prepareDeepSeekNativeReasoningReplay(c, account, normalized)
+		normalized = applyOutboundMaxOutputTokensCap(ctx, c, s.settingService, s.billingService, account, normalized, incompleteProtocolOpenAIResponses, upstreamModel, originalModel)
 		ingressSessionOriginalModel = originalModel
 
 		return openAIWSClientPayload{
@@ -723,8 +727,14 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					return fmt.Errorf("resolve Grok websocket cache identity: %w", err)
 				}
 			}
+			bridgeTurnCtx := upstreamCtx
+			if hooks != nil && hooks.TurnZeroOutputCapture != nil {
+				if turnCap := hooks.TurnZeroOutputCapture(turn); turnCap != nil {
+					bridgeTurnCtx = zerooutputdiag.WithCapture(bridgeTurnCtx, turnCap)
+				}
+			}
 			result, bridgeErr := s.proxyOpenAIWSHTTPBridgeTurn(
-				upstreamCtx,
+				bridgeTurnCtx,
 				c,
 				account,
 				token,
@@ -1043,6 +1053,15 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if lease == nil {
 			return nil, errors.New("upstream websocket lease is nil")
 		}
+		var turnCap *zerooutputdiag.Capture
+		if hooks != nil && hooks.TurnZeroOutputCapture != nil {
+			turnCap = hooks.TurnZeroOutputCapture(turn)
+		} else {
+			turnCap = zerooutputdiag.CaptureFrom(ctx)
+		}
+		if turnCap != nil {
+			turnCap.ResetNonHTTPAttempt(account.ID)
+		}
 		turnStart := time.Now()
 		wroteDownstream := false
 		upstreamPayload := payload
@@ -1068,6 +1087,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				fmt.Errorf("write upstream websocket request: %w", err),
 				false,
 			)
+		}
+		if turnCap != nil {
+			turnCap.MarkNonHTTPRequestWritten()
 		}
 		if debugEnabled {
 			logOpenAIWSModeDebug(
@@ -1209,6 +1231,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			turnOutput.ObserveEvent(eventType, upstreamMessage)
+			if turnCap != nil {
+				turnCap.ObserveNonHTTPPayload(eventType, upstreamMessage)
+			}
 			if responseID == "" && eventResponseID != "" {
 				responseID = eventResponseID
 			}
@@ -1387,7 +1412,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 					if stripped, changed := stripOpenAISafetyReviewMisalignmentDetails(clientMessage); changed {
 						clientMessage = stripped
 					}
-					if ContextShouldRedactUpstreamErrors(c) {
+					if ContextShouldRedactUpstreamErrors(c) || clientprivacy.HasVendorPromoBytes(clientMessage) {
 						clientMessage = clientprivacy.JSON(clientMessage)
 					}
 				}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
 	"strconv"
@@ -44,8 +46,15 @@ var (
 	ErrGroupNotAllowed = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
 	// ErrAPIKeyGroupRequired 用于「实例里已经有可分配分组，却要建一把无分组 key」。
 	// 无分组 key 在网关侧没有路由，等于废 key，因此在创建入口直接拒绝。
-	ErrAPIKeyGroupRequired  = infraerrors.BadRequest("API_KEY_GROUP_REQUIRED", "an API key must bind an available group")
-	ErrAPIKeyExists         = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
+	ErrAPIKeyGroupRequired = infraerrors.BadRequest("API_KEY_GROUP_REQUIRED", "an API key must bind an available group")
+	// ErrAPIKeyExists is internal only: it may describe a unique-constraint race
+	// or an existing key owned by another user. It must never reach API clients,
+	// otherwise key creation becomes an API key existence oracle.
+	ErrAPIKeyExists = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
+	// ErrAPIKeyUnavailable is the single client-facing rejection for custom keys.
+	// It intentionally does not distinguish a malformed key from a collision with
+	// an existing key, so callers cannot probe which keys exist.
+	ErrAPIKeyUnavailable    = infraerrors.BadRequest("API_KEY_UNAVAILABLE", "unable to use this key, please choose another")
 	ErrAPIKeyTooShort       = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
 	ErrAPIKeyTooLong        = infraerrors.BadRequest("API_KEY_TOO_LONG", fmt.Sprintf("api key must be at most %d characters", MaxAPIKeyCredentialBytes))
 	ErrAPIKeyTooPredictable = infraerrors.BadRequest("API_KEY_TOO_PREDICTABLE", "API Key 太容易猜到，请留空让系统随机生成，或使用密码管理器随机生成")
@@ -409,6 +418,8 @@ type APIKeyService struct {
 	userAuthMinEpoch          sync.Map // userID(int64) -> *atomic.Int64
 	userInvalidationSeq       atomic.Int64
 	lastUsedTouchL1           sync.Map // keyID -> nextAllowedAt(time.Time)
+	lastUsedTouchL1Ops        atomic.Uint64
+	lastUsedTouchL1Mu         sync.Mutex
 	lastUsedTouchSF           singleflight.Group
 	// lastUsedScheduler is installed by the production wiring after the shared
 	// DeferredService is constructed. Keeping it optional preserves the
@@ -574,6 +585,20 @@ func (s *APIKeyService) ApplySubsiteRuntimeGroupConstraints(ctx context.Context,
 		return
 	}
 	applySubsiteRuntimeGroupConstraints(ctx, s.subsiteService, apiKey)
+}
+
+// ResolveSelfOperatedSnapshot captures the request-start self-operated snapshot
+// for apiKey, honoring L2 per-user subsite_user_group_rates overrides.
+func (s *APIKeyService) ResolveSelfOperatedSnapshot(ctx context.Context, apiKey *APIKey) *SubsiteSelfOperatedSnapshot {
+	var subsiteSvc *SubsiteService
+	if s != nil {
+		subsiteSvc = s.subsiteService
+	}
+	var group *Group
+	if apiKey != nil {
+		group = apiKey.Group
+	}
+	return ResolveSubsiteSelfOperatedSnapshotForAPIKey(ctx, subsiteSvc, apiKey, group)
 }
 
 // OverlaySubsiteGroupForAPIKey overlays subsite DisplayName, Description, and
@@ -753,6 +778,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				if !subscribedIDs[pg.ID] || (pg.SubsiteID != nil && *pg.SubsiteID > 0) {
 					continue
 				}
+				pg.SortOrder = 0
 				out = append(out, pg)
 				continue
 			}
@@ -801,6 +827,11 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 						continue
 					}
 				}
+				if proj.HasSortOrder {
+					pg.SortOrder = proj.SortOrder
+				} else {
+					pg.SortOrder = 0
+				}
 				if proj.Applied {
 					pg.Name = proj.DisplayName
 					pg.Description = proj.Description
@@ -815,17 +846,15 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				} else if r, ok := userRates[pg.ID]; ok {
 					overlaidUserRates[pg.ID] = r
 				}
-			} else if r, ok := userRates[pg.ID]; ok {
-				overlaidUserRates[pg.ID] = r
+			} else {
+				pg.SortOrder = 0
+				if r, ok := userRates[pg.ID]; ok {
+					overlaidUserRates[pg.ID] = r
+				}
 			}
 			out = append(out, pg)
 		}
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].RateMultiplier != out[j].RateMultiplier {
-				return out[i].RateMultiplier < out[j].RateMultiplier
-			}
-			return out[i].Name < out[j].Name
-		})
+		applySubsitePlazaSort(out)
 		return out, overlaidUserRates
 	}
 
@@ -855,6 +884,7 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 				ImageRateMultiplier:     pg.ImageRateMultiplier,
 				SubsiteID:               pg.SubsiteID,
 				SelfOperatedFundingMode: pg.SelfOperatedFundingMode,
+				SortOrder:               pg.SortOrder,
 			})
 			if !allowed {
 				continue
@@ -870,19 +900,42 @@ func (s *APIKeyService) FilterAndOverlaySubsitePlazaGroups(
 			pg.RateMultiplier = overlaid.RateMultiplier
 			pg.ImageRateIndependent = overlaid.ImageRateIndependent
 			pg.ImageRateMultiplier = overlaid.ImageRateMultiplier
+			pg.SortOrder = overlaid.SortOrder
 			out = append(out, pg)
 		}
-		sort.SliceStable(out, func(i, j int) bool {
-			if out[i].RateMultiplier != out[j].RateMultiplier {
-				return out[i].RateMultiplier < out[j].RateMultiplier
-			}
-			return out[i].Name < out[j].Name
-		})
+		applySubsitePlazaSort(out)
 		return out, nil
 	}
 
 	_ = allowedGroups
 	return filterOutMainSiteHiddenPlazaGroups(groups), userRates
+}
+
+func applySubsitePlazaSort(out []PlazaGroup) {
+	if len(out) == 0 {
+		return
+	}
+	hasCustomSort := false
+	for i := range out {
+		if out[i].SortOrder != 0 {
+			hasCustomSort = true
+			break
+		}
+	}
+	if hasCustomSort {
+		for i := range out {
+			out[i].HasCustomSortOrder = true
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if hasCustomSort && out[i].SortOrder != out[j].SortOrder {
+			return out[i].SortOrder < out[j].SortOrder
+		}
+		if out[i].RateMultiplier != out[j].RateMultiplier {
+			return out[i].RateMultiplier < out[j].RateMultiplier
+		}
+		return out[i].Name < out[j].Name
+	})
 }
 
 // ResolveSubsitePlazaDescription returns the active subsite's custom Model Plaza
@@ -1174,17 +1227,21 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 	req.GroupID = primaryGroupID
 
 	var key string
+	isCustomKey := req.CustomKey != nil && *req.CustomKey != ""
 
 	// 判断是否使用自定义Key
-	if req.CustomKey != nil && *req.CustomKey != "" {
+	if isCustomKey {
 		// 检查限流（仅对自定义key进行限流）
 		if err := s.checkAPIKeyRateLimit(ctx, userID); err != nil {
 			return nil, err
 		}
 
-		// 验证自定义Key格式
+		// 验证自定义Key格式。具体的失败原因只写入服务端日志：
+		// 客户端错误必须与"Key 已被占用"完全一致，否则创建接口会变成
+		// API Key 存在性探测器。
 		if err := s.ValidateCustomKey(*req.CustomKey); err != nil {
-			return nil, err
+			slog.Info("custom_api_key_rejected", "user_id", userID, "reason", "invalid_format", "detail", err)
+			return nil, ErrAPIKeyUnavailable
 		}
 
 		// 检查Key是否已存在
@@ -1193,9 +1250,10 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 			return nil, fmt.Errorf("check key exists: %w", err)
 		}
 		if exists {
-			// Key已存在，增加错误计数
+			// Key已存在，增加错误计数；响应与格式错误保持一致，不暴露存在性。
 			s.incrementAPIKeyErrorCount(ctx, userID)
-			return nil, ErrAPIKeyExists
+			slog.Warn("custom_api_key_rejected", "user_id", userID, "reason", "already_exists")
+			return nil, ErrAPIKeyUnavailable
 		}
 
 		key = *req.CustomKey
@@ -1243,6 +1301,13 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 	// 能保证「交给仓库的对象一定带哈希」，也方便断言创建路径不依赖明文落库。
 	apiKey.EnsureKeyHash()
 	if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
+		// 并发创建可能在校验之后抢到同一个 Key（唯一约束冲突），
+		// 对外仍返回同一个通用错误，避免泄露存在性。
+		if isCustomKey && errors.Is(err, ErrAPIKeyExists) {
+			s.incrementAPIKeyErrorCount(ctx, userID)
+			slog.Warn("custom_api_key_rejected", "user_id", userID, "reason", "already_exists")
+			return nil, ErrAPIKeyUnavailable
+		}
 		return nil, fmt.Errorf("create api key: %w", err)
 	}
 	if err := s.replaceAPIKeyGroupRoutes(ctx, apiKey.ID, routeIDs); err != nil {
@@ -1527,19 +1592,34 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		type authLookupResult struct {
+			entry       *APIKeyAuthCacheEntry
+			resolvedKey string
+		}
 		resultCh := s.authGroup.DoChan(cacheKey, func() (any, error) {
-			if entry, _, ok := s.getAuthCacheEntryL1ForPlaintext(key, cacheKey); ok {
-				return entry, nil
+			if entry, resolvedKey, ok := s.getAuthCacheEntryL1ForPlaintext(key, cacheKey); ok {
+				return authLookupResult{entry: entry, resolvedKey: resolvedKey}, nil
 			}
 			// No caller owns the shared lookup; bound its lifetime independently.
 			lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apiKeyAuthSharedLookupTimeout)
 			defer cancel()
-			if entry, _, ok := s.getAuthCacheEntryL2ForPlaintext(lookupCtx, key, cacheKey); ok {
-				return entry, nil
+			if entry, resolvedKey, ok := s.getAuthCacheEntryL2ForPlaintext(lookupCtx, key, cacheKey); ok {
+				return authLookupResult{entry: entry, resolvedKey: resolvedKey}, nil
 			}
-			return s.loadAuthCacheEntry(lookupCtx, key, cacheKey)
+			entry, err := s.loadAuthCacheEntry(lookupCtx, key, cacheKey)
+			if err != nil {
+				return nil, err
+			}
+			resolvedKey := cacheKey
+			if entry != nil && entry.Snapshot != nil && entry.Snapshot.TeamID != nil && *entry.Snapshot.TeamID > 0 {
+				resolvedKey = s.authTeamCacheKey(key)
+			}
+			return authLookupResult{entry: entry, resolvedKey: resolvedKey}, nil
 		})
-		var entry *APIKeyAuthCacheEntry
+		var (
+			entry       *APIKeyAuthCacheEntry
+			resolvedKey string
+		)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -1547,11 +1627,15 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*APIKey, erro
 			if result.Err != nil {
 				return nil, result.Err
 			}
-			entry, _ = result.Val.(*APIKeyAuthCacheEntry)
-		}
-		var resolvedKey string
-		if entry != nil && entry.Snapshot != nil && (entry.Snapshot.TeamID == nil || *entry.Snapshot.TeamID <= 0) {
-			resolvedKey = cacheKey
+			if res, ok := result.Val.(authLookupResult); ok {
+				entry = res.entry
+				resolvedKey = res.resolvedKey
+			} else if rawEntry, ok := result.Val.(*APIKeyAuthCacheEntry); ok {
+				entry = rawEntry
+				if entry != nil && entry.Snapshot != nil && (entry.Snapshot.TeamID == nil || *entry.Snapshot.TeamID <= 0) {
+					resolvedKey = cacheKey
+				}
+			}
 		}
 		if apiKey, used, err := s.applyAuthCacheEntry(key, entry, resolvedKey); used {
 			if err != nil {
@@ -1952,31 +2036,33 @@ func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) erro
 	return nil
 }
 
-// ValidateKey 验证API Key是否有效（用于认证中间件）
-func (s *APIKeyService) ValidateKey(ctx context.Context, key string) (*APIKey, *User, error) {
-	// 获取API Key
-	apiKey, err := s.GetByKey(ctx, key)
-	if err != nil {
-		return nil, nil, err
-	}
+const apiKeyLastUsedTouchL1MaxEntries = 32768
 
-	// 检查API Key状态
-	if !apiKey.IsActive() {
-		return nil, nil, infraerrors.Unauthorized("API_KEY_INACTIVE", "api key is not active")
+func (s *APIKeyService) storeLastUsedTouchL1(keyID int64, nextAllowedAt, now time.Time) {
+	s.lastUsedTouchL1.Store(keyID, nextAllowedAt)
+	if s.lastUsedTouchL1Ops.Add(1)&1023 == 0 {
+		s.pruneLastUsedTouchL1(now)
 	}
+}
 
-	// 获取用户信息
-	user, err := s.userRepo.GetByID(ctx, apiKey.UserID)
-	if err != nil {
-		return nil, nil, fmt.Errorf("get user: %w", err)
+func (s *APIKeyService) pruneLastUsedTouchL1(now time.Time) {
+	if !s.lastUsedTouchL1Mu.TryLock() {
+		return
 	}
-
-	// 检查用户状态
-	if !user.IsActive() {
-		return nil, nil, ErrUserNotActive
-	}
-
-	return apiKey, user, nil
+	defer s.lastUsedTouchL1Mu.Unlock()
+	kept := 0
+	s.lastUsedTouchL1.Range(func(k, v any) bool {
+		exp, ok := v.(time.Time)
+		if !ok || !now.Before(exp) {
+			s.lastUsedTouchL1.Delete(k)
+			return true
+		}
+		kept++
+		if kept > apiKeyLastUsedTouchL1MaxEntries {
+			s.lastUsedTouchL1.Delete(k)
+		}
+		return true
+	})
 }
 
 // TouchLastUsed 通过防抖更新 api_keys.last_used_at，减少高频写放大。
@@ -2003,7 +2089,7 @@ func (s *APIKeyService) TouchLastUsed(ctx context.Context, keyID int64) error {
 					return nil, nil
 				}
 			}
-			s.lastUsedTouchL1.Store(keyID, latest.Add(apiKeyLastUsedMinTouch))
+			s.storeLastUsedTouchL1(keyID, latest.Add(apiKeyLastUsedMinTouch), latest)
 			s.lastUsedScheduler(keyID)
 			return nil, nil
 		})
@@ -2019,10 +2105,10 @@ func (s *APIKeyService) TouchLastUsed(ctx context.Context, keyID int64) error {
 		}
 
 		if err := s.apiKeyRepo.UpdateLastUsed(ctx, keyID, latest); err != nil {
-			s.lastUsedTouchL1.Store(keyID, latest.Add(apiKeyLastUsedFailBackoff))
+			s.storeLastUsedTouchL1(keyID, latest.Add(apiKeyLastUsedFailBackoff), latest)
 			return nil, fmt.Errorf("touch api key last used: %w", err)
 		}
-		s.lastUsedTouchL1.Store(keyID, latest.Add(apiKeyLastUsedMinTouch))
+		s.storeLastUsedTouchL1(keyID, latest.Add(apiKeyLastUsedMinTouch), latest)
 		return nil, nil
 	})
 	return err
@@ -2110,6 +2196,14 @@ func (s *APIKeyService) GetAvailableGroups(ctx context.Context, userID int64) ([
 			}
 			availableGroups = append(availableGroups, group)
 		}
+	}
+	if user.SubsiteID != nil && *user.SubsiteID > 0 && len(availableGroups) > 1 {
+		sort.SliceStable(availableGroups, func(i, j int) bool {
+			if availableGroups[i].SortOrder != availableGroups[j].SortOrder {
+				return availableGroups[i].SortOrder < availableGroups[j].SortOrder
+			}
+			return availableGroups[i].ID < availableGroups[j].ID
+		})
 	}
 
 	return availableGroups, nil

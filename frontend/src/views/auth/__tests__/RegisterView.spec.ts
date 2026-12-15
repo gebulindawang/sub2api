@@ -409,6 +409,49 @@ describe('RegisterView invitation layout', () => {
     expect(showErrorMock).toHaveBeenCalledWith('auth.emailFormatInvalid')
     expect(wrapper.get('#email').classes()).toContain('input-error')
   })
+
+  it('shows the localized whitelist error when backend rejects with EMAIL_SUFFIX_NOT_ALLOWED', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      email_verify_enabled: false,
+      turnstile_enabled: false,
+      registration_email_suffix_whitelist: []
+    })
+    registerMock.mockRejectedValueOnce({
+      reason: 'EMAIL_SUFFIX_NOT_ALLOWED',
+      message: 'email suffix is not allowed, allowed suffixes: @qq.com'
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+    await wrapper.get('#email').setValue('user@blocked.example')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.emailSuffixNotAllowed')
+  })
+
+  it('shows the localized IP limit error when backend rejects with REGISTRATION_IP_LIMIT_EXCEEDED', async () => {
+    getPublicSettingsMock.mockResolvedValueOnce({
+      ...publicSettings,
+      email_verify_enabled: false,
+      turnstile_enabled: false
+    })
+    registerMock.mockRejectedValueOnce({
+      reason: 'REGISTRATION_IP_LIMIT_EXCEEDED',
+      message: 'registration limit reached for this IP address'
+    })
+
+    const wrapper = mountRegister()
+    await flushPromises()
+    await wrapper.get('#email').setValue('user@example.com')
+    await wrapper.get('#password').setValue('secret-123')
+    await wrapper.get('form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(showErrorMock).toHaveBeenCalledWith('auth.registrationIpLimitExceeded')
+  })
 })
 
 describe('RegisterView login agreement gate', () => {
@@ -861,5 +904,38 @@ describe('RegisterView autofill contract', () => {
     await flushPromises()
     expect(pushMock).toHaveBeenCalledWith('/dashboard')
     unsafeWrapper.unmount()
+  })
+
+  it('renders inline email, password, invitation, and turnstile validation errors in the template', async () => {
+    getPublicSettingsMock.mockResolvedValue({
+      ...publicSettings,
+      invitation_code_enabled: true,
+      turnstile_enabled: true,
+      turnstile_site_key: 'site-key'
+    })
+    const wrapper = mountRegister()
+    await flushPromises()
+
+    await clickStepAction(wrapper)
+    expect(wrapper.get('[data-testid="register-email-error"]').text()).toContain('auth.emailRequired')
+    expect(wrapper.get('[data-testid="register-password-error"]').text()).toContain('auth.passwordRequired')
+    expect(wrapper.get('[data-testid="register-invitation-error"]').text()).toContain('auth.invitationCodeRequired')
+
+    await wrapper.get('#email').setValue('user@example.com')
+    await wrapper.get('#password').setValue('short')
+    await clickStepAction(wrapper)
+    expect(wrapper.find('[data-testid="register-email-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="register-password-error"]').text()).toContain('auth.passwordMinLength')
+
+    await wrapper.get('#password').setValue('valid-password-123')
+    await wrapper.get('#invitation_code').setValue('INVITE-123')
+    await clickStepAction(wrapper)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="turnstile-widget"]').exists()).toBe(true)
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="register-turnstile-error"]').text()).toContain('auth.completeVerification')
+    wrapper.unmount()
   })
 })

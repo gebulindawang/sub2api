@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -144,56 +145,228 @@ func (s *adminServiceImpl) validateSimpleModeGroupAccess(group *Group) error {
 	return nil
 }
 
-func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+type groupModelCandidate struct {
+	Model    string
+	Platform string
+}
+
+// groupAccountPlatformMatches reports whether an account's platform is
+// compatible with a group's target platform (aligned with subsite_console.go).
+func groupAccountPlatformMatches(groupPlatform, accountPlatform string) bool {
+	if groupPlatform == PlatformComposite {
+		return isConcreteRequestPlatform(accountPlatform)
+	}
+	switch groupPlatform {
+	case PlatformGemini:
+		return accountPlatform == PlatformGemini ||
+			accountPlatform == PlatformAntigravity ||
+			isOpenAICompatibleUpstreamPlatform(accountPlatform)
+	case PlatformAnthropic:
+		return accountPlatform == PlatformAnthropic ||
+			accountPlatform == PlatformAntigravity ||
+			isOpenAICompatibleUpstreamPlatform(accountPlatform)
+	default:
+		return accountPlatform == groupPlatform
+	}
+}
+
+// collectActiveGroupAccountModelCandidates returns the deduplicated union of
+// models declared across all active, same-tenant accounts bound to group
+// (unioning acc.GetModelMapping() keys and acc.GetUpstreamModelMetadataSnapshot().Models keys).
+// Unlike ListSchedulableByGroupID, this includes active accounts that are
+// temporarily rate-limited or overloaded so newly added models are not missed.
+func collectActiveGroupAccountModelCandidates(
+	ctx context.Context,
+	group *Group,
+	accountRepo AccountRepository,
+	platform string,
+) ([]groupModelCandidate, error) {
 	platform = strings.TrimSpace(platform)
-	if id > 0 {
-		group, err := s.groupRepo.GetByIDLite(ctx, id)
-		if err != nil {
-			return nil, err
-		}
+	var groupID int64
+	if group != nil {
+		groupID = group.ID
 		if platform == "" {
-			platform = group.Platform
+			platform = strings.TrimSpace(group.Platform)
 		}
 	}
 	if platform == "" {
 		platform = PlatformAnthropic
 	}
-
-	candidates := defaultModelsListCandidateIDs(platform)
-	if id <= 0 || s.accountRepo == nil {
-		return candidates, nil
+	if groupID <= 0 || accountRepo == nil {
+		return nil, nil
 	}
 
-	accounts, err := s.accountRepo.ListSchedulableByGroupID(ctx, id)
+	accounts, err := accountRepo.ListByGroup(ctx, groupID)
 	if err != nil {
 		return nil, err
 	}
 
-	seen := make(map[string]struct{}, len(candidates))
-	for _, model := range candidates {
-		seen[model] = struct{}{}
+	type dedupKey struct {
+		platform string
+		lower    string
 	}
-	for _, acc := range accounts {
-		if platform == PlatformComposite {
-			if !isConcreteRequestPlatform(acc.Platform) {
-				continue
-			}
-		} else if acc.Platform != platform {
+	seen := make(map[dedupKey]struct{})
+	candidates := make([]groupModelCandidate, 0)
+
+	for i := range accounts {
+		acc := &accounts[i]
+		if acc.Status != StatusActive {
 			continue
 		}
-		for model := range acc.GetModelMapping() {
-			model = strings.TrimSpace(model)
-			if model == "" {
+		if group != nil && !channelSubsiteIDEqual(group.SubsiteID, acc.SubsiteID) {
+			continue
+		}
+		if !groupAccountPlatformMatches(platform, acc.Platform) {
+			continue
+		}
+
+		candidatePlatform := platform
+		if platform == PlatformComposite {
+			candidatePlatform = acc.Platform
+		}
+
+		keySet := make(map[string]string)
+		addAccountModel := func(raw string) {
+			model := strings.TrimSpace(raw)
+			if model == "" || strings.Contains(model, "*") {
+				return
+			}
+			lower := strings.ToLower(model)
+			if _, exists := keySet[lower]; !exists {
+				keySet[lower] = model
+			}
+		}
+
+		if mapping := acc.GetModelMapping(); len(mapping) > 0 {
+			mappingKeys := make([]string, 0, len(mapping))
+			for model := range mapping {
+				mappingKeys = append(mappingKeys, model)
+			}
+			sort.Strings(mappingKeys)
+			for _, model := range mappingKeys {
+				addAccountModel(model)
+			}
+		}
+		if snapshot := acc.GetUpstreamModelMetadataSnapshot(); snapshot != nil && len(snapshot.Models) > 0 {
+			metaKeys := make([]string, 0, len(snapshot.Models))
+			for model := range snapshot.Models {
+				metaKeys = append(metaKeys, model)
+			}
+			sort.Strings(metaKeys)
+			for _, model := range metaKeys {
+				addAccountModel(model)
+			}
+		}
+
+		if len(keySet) == 0 {
+			continue
+		}
+		lowers := make([]string, 0, len(keySet))
+		for lower := range keySet {
+			lowers = append(lowers, lower)
+		}
+		sort.Strings(lowers)
+		for _, lower := range lowers {
+			dk := dedupKey{platform: candidatePlatform, lower: lower}
+			if _, dup := seen[dk]; dup {
 				continue
 			}
-			if _, ok := seen[model]; ok {
-				continue
-			}
-			seen[model] = struct{}{}
-			candidates = append(candidates, model)
+			seen[dk] = struct{}{}
+			candidates = append(candidates, groupModelCandidate{
+				Model:    keySet[lower],
+				Platform: candidatePlatform,
+			})
 		}
 	}
 	return candidates, nil
+}
+
+func collectGroupModelCandidates(
+	ctx context.Context,
+	group *Group,
+	accountRepo AccountRepository,
+	platform string,
+) ([]groupModelCandidate, error) {
+	platform = strings.TrimSpace(platform)
+	if group != nil && platform == "" {
+		platform = strings.TrimSpace(group.Platform)
+	}
+	if platform == "" {
+		platform = PlatformAnthropic
+	}
+
+	type dedupKey struct {
+		platform string
+		lower    string
+	}
+	seen := make(map[dedupKey]struct{})
+	candidates := make([]groupModelCandidate, 0)
+	addCandidate := func(candidatePlatform, rawModel string) {
+		model := strings.TrimSpace(rawModel)
+		if model == "" {
+			return
+		}
+		dk := dedupKey{platform: candidatePlatform, lower: strings.ToLower(model)}
+		if _, ok := seen[dk]; ok {
+			return
+		}
+		seen[dk] = struct{}{}
+		candidates = append(candidates, groupModelCandidate{
+			Model:    model,
+			Platform: candidatePlatform,
+		})
+	}
+
+	if platform == PlatformComposite {
+		for _, concretePlatform := range groupCatalogPlatforms() {
+			if concretePlatform == PlatformTypeSafe {
+				continue
+			}
+			for _, model := range defaultModelsListCandidateIDs(concretePlatform) {
+				addCandidate(concretePlatform, model)
+			}
+		}
+	} else {
+		for _, model := range defaultModelsListCandidateIDs(platform) {
+			addCandidate(platform, model)
+		}
+	}
+
+	accountCandidates, err := collectActiveGroupAccountModelCandidates(ctx, group, accountRepo, platform)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range accountCandidates {
+		addCandidate(item.Platform, item.Model)
+	}
+	return candidates, nil
+}
+
+func (s *adminServiceImpl) GetGroupModelsListCandidates(ctx context.Context, id int64, platform string) ([]string, error) {
+	platform = strings.TrimSpace(platform)
+	var group *Group
+	if id > 0 {
+		var err error
+		group, err = s.groupRepo.GetByIDLite(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
+	candidates, err := collectGroupModelCandidates(ctx, group, s.accountRepo, platform)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	models := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		lower := strings.ToLower(item.Model)
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		models = append(models, item.Model)
+	}
+	return models, nil
 }
 
 func (s *adminServiceImpl) ListCompositeRoutes(ctx context.Context, groupID int64) ([]CompositeModelRoute, error) {
@@ -389,12 +562,16 @@ func defaultModelsListCandidateIDs(platform string) []string {
 		return []string{typesafe.JevLatestModel}
 	case PlatformComposite:
 		return compositeDefaultModelsListCandidateIDs()
-	default:
+	case PlatformAnthropic:
 		ids := make([]string, 0, len(claude.DefaultModels))
 		for _, model := range claude.DefaultModels {
 			ids = append(ids, model.ID)
 		}
 		return ids
+	case PlatformDeepseek, PlatformZhipu, PlatformKimi, PlatformMiniMax:
+		return nil
+	default:
+		return nil
 	}
 }
 
@@ -2168,4 +2345,85 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 		return nil, routeCleanupErr
 	}
 	return &ReplaceUserGroupResult{MigratedKeys: migrated}, nil
+}
+
+func (s *adminServiceImpl) loadMainSiteGroupAccountsForAutoPriority(ctx context.Context, groupID int64) (*Group, []Account, error) {
+	if s == nil || s.groupRepo == nil || s.accountRepo == nil {
+		return nil, nil, ErrServiceUnavailable
+	}
+	group, err := s.GetGroup(ctx, groupID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, fullPool, scoped := AccountOwnerScopeDetail(ctx); scoped && !fullPool {
+		return nil, nil, infraerrors.Forbidden("ACCOUNT_OWNER_SCOPE_DENIED", "auto-configuring group priorities requires full account pool access")
+	}
+	allAccounts, err := s.accountRepo.ListAllWithFilters(ctx, "", "", "", "", group.ID, "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("list accounts for group auto-priority: %w", err)
+	}
+	owned := make([]Account, 0, len(allAccounts))
+	for i := range allAccounts {
+		if allAccounts[i].SubsiteID != nil && *allAccounts[i].SubsiteID > 0 {
+			continue
+		}
+		owned = append(owned, allAccounts[i])
+	}
+	return group, owned, nil
+}
+
+// PreviewGroupAutoPriorityByRate computes the deterministic 1..N priority plan
+// for a main-site group ordered by effective account rate multiplier ascending.
+func (s *adminServiceImpl) PreviewGroupAutoPriorityByRate(ctx context.Context, groupID int64) (*GroupAutoPriorityResult, error) {
+	group, accounts, err := s.loadMainSiteGroupAccountsForAutoPriority(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	return PlanGroupAccountPrioritiesByRate(group.ID, group.Name, accounts), nil
+}
+
+// AutoConfigureGroupPriorityByRate atomically sets deterministic 1..N priorities
+// (lowest effective rate multiplier = highest priority 1) for all accounts bound
+// to a main-site group and syncs scheduler_outbox.
+func (s *adminServiceImpl) AutoConfigureGroupPriorityByRate(ctx context.Context, groupID int64) (*GroupAutoPriorityResult, error) {
+	group, accounts, err := s.loadMainSiteGroupAccountsForAutoPriority(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	plan := PlanGroupAccountPrioritiesByRate(group.ID, group.Name, accounts)
+	updates := buildAccountPriorityUpdates(plan)
+	if len(updates) == 0 {
+		plan.Applied = true
+		plan.UpdatedCount = 0
+		return plan, nil
+	}
+	if updater, ok := s.accountRepo.(GroupAccountPriorityUpdater); ok && updater != nil {
+		updatedCount, err := updater.ApplyGroupAccountPriorities(ctx, group.ID, nil, updates)
+		if err != nil {
+			return nil, fmt.Errorf("apply group account priorities: %w", err)
+		}
+		plan.Applied = true
+		plan.UpdatedCount = updatedCount
+		return plan, nil
+	}
+	byID := make(map[int64]*Account, len(accounts))
+	for i := range accounts {
+		byID[accounts[i].ID] = &accounts[i]
+	}
+	updatedCount := 0
+	for _, u := range updates {
+		acc := byID[u.AccountID]
+		if acc == nil {
+			continue
+		}
+		cp := *acc
+		cp.Priority = u.NewPriority
+		if err := s.accountRepo.Update(ctx, &cp); err != nil {
+			return nil, fmt.Errorf("update account %d priority: %w", u.AccountID, err)
+		}
+		updatedCount++
+	}
+	plan.Applied = true
+	plan.UpdatedCount = updatedCount
+	return plan, nil
 }

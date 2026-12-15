@@ -14,6 +14,7 @@ import type {
   CreateAccountRequest,
   GrokMediaEligibilityMode,
   GrokMediaEligibilityState,
+  OpenAIMultimodalProbeResult,
   UpstreamBillingProbeResult,
 } from '@/types'
 
@@ -140,7 +141,7 @@ export const DEFAULT_ADMIN_ACCOUNT_CAPABILITIES: Readonly<AccountCapabilities> =
 
 export const DEFAULT_SUBSITE_FORM_CAPABILITIES: Readonly<AccountFormCapabilities> = Object.freeze({
   allowInteractiveOAuth: false,
-  allowProxy: false,
+  allowProxy: true,
   allowTLSFingerprint: false,
   allowWebSearchEmulation: false,
   allowMixedScheduling: false,
@@ -160,14 +161,14 @@ export const DEFAULT_SUBSITE_TABLE_CAPABILITIES: Readonly<AccountTableCapabiliti
   allowPrivacyFilter: false,
   allowUsageColumn: false,
   allowTodayStatsColumn: false,
-  allowProxyColumn: false,
+  allowProxyColumn: true,
   allowSchedulerScoreColumn: false,
   allowInlineStatusToggle: true,
   allowSchedulableTimer: false,
   allowRateSyncAnomalyOverride: true,
   allowBalanceAlertBadges: true,
   allowStats: false,
-  allowSchedule: false,
+  allowSchedule: true,
   allowCustomUsage: false,
   allowOAuthCredActions: false,
   allowSparkShadow: false,
@@ -198,8 +199,18 @@ export interface AccountFormAdapter {
   detectUpstreamRequestIdHeaderPreview?: (
     params: DetectUpstreamRequestIdHeaderPreviewParams,
   ) => Promise<DetectUpstreamRequestIdHeaderResult>
+  testProxy?: (proxyId: number) => Promise<{
+    success: boolean
+    message: string
+    latency_ms?: number
+    ip_address?: string
+    city?: string
+    region?: string
+    country?: string
+  }>
   getZeroOutputProfile?: (accountId: number, hours?: number) => Promise<AccountZeroOutputProfile>
   probeUpstreamBilling?: (accountId: number) => Promise<UpstreamBillingProbeResult | void>
+  probeOpenAIMultimodal?: (accountId: number) => Promise<OpenAIMultimodalProbeResult>
   checkMixedChannelRisk?: (req: CheckMixedChannelRequest) => Promise<CheckMixedChannelResponse>
   getAntigravityDefaultMappings?: () => Promise<{ from: string; to: string }[]>
   listTlsFingerprintProfiles?: () => Promise<{ id: number; name: string }[]>
@@ -222,6 +233,7 @@ export interface AccountsListFilters {
   search?: string
   privacy_mode?: string
   upstream_host?: string
+  has_upstream_balance?: boolean
   sort_by?: string
   sort_order?: 'asc' | 'desc'
 }
@@ -317,7 +329,7 @@ export function buildAccountTableColumns(
   columns.push(
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
     { key: 'upstream_billing_rate', label: t('admin.accounts.columns.upstreamBillingRate'), sortable: true },
-    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: false },
+    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: true },
     { key: 'last_used_at', label: t('admin.accounts.columns.lastUsed'), sortable: true },
     { key: 'created_at', label: t('admin.accounts.columns.createdAt'), sortable: true },
     { key: 'expires_at', label: t('admin.accounts.columns.expiresAt'), sortable: true },

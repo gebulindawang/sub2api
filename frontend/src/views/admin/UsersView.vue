@@ -52,9 +52,27 @@
                   { value: 'active', label: t('common.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
                   { value: 'disabled', label: t('admin.users.disabled'), icon: 'i-lucide-ban', iconClass: 'text-error' }
                 ]"
-                @change="applyFilter"
+                @change="handleStatusFilterChange"
               />
             </div>
+
+            <label
+              class="inline-flex min-h-9 cursor-pointer select-none items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-colors"
+              :class="
+                filters.hideDisabled
+                  ? 'border-primary/40 bg-primary/10 text-primary'
+                  : 'border-default bg-default text-default hover:bg-elevated/60'
+              "
+              data-testid="admin-users-hide-disabled-toggle"
+            >
+              <span>{{ t('admin.users.hideDisabled') }}</span>
+              <USwitch
+                :model-value="filters.hideDisabled"
+                size="sm"
+                :aria-label="t('admin.users.hideDisabled')"
+                @update:model-value="handleHideDisabledChange"
+              />
+            </label>
 
             <div v-if="visibleFilters.has('group')" class="w-44">
               <Select
@@ -206,8 +224,16 @@
             </div>
           </template>
 
-          <template #cell-username="{ value }">
-            <span class="block max-w-[160px] truncate text-default" :title="value || undefined">{{ value || '-' }}</span>
+          <template #cell-username="{ value, row }">
+            <button
+              type="button"
+              class="inline-flex max-w-[160px] cursor-pointer items-center truncate rounded px-1 py-0.5 text-left text-default transition-colors hover:bg-primary/8 hover:text-primary hover:underline max-md:min-h-9"
+              :title="t('admin.users.viewUsageTip')"
+              :data-testid="`user-usage-link-${row.id}`"
+              @click="handleNavigateToUserUsage(row)"
+            >
+              <span class="truncate">{{ value || '-' }}</span>
+            </button>
           </template>
 
           <template #cell-notes="{ value }">
@@ -306,11 +332,21 @@
                   color="neutral"
                   variant="link"
                   size="sm"
-                  class="-mx-2 font-medium tabular-nums text-highlighted"
+                  class="-mx-2 font-medium tabular-nums text-highlighted hover:text-primary max-md:min-h-9"
                   :label="`$${value.toFixed(2)}`"
                   @click="handleBalanceHistory(row)"
                 />
               </UTooltip>
+              <UButton
+                color="neutral"
+                variant="link"
+                size="sm"
+                icon="i-lucide-receipt"
+                :aria-label="t('admin.users.viewOrdersTip')"
+                :title="t('admin.users.viewOrdersTip')"
+                :data-testid="`user-orders-link-${row.id}`"
+                @click="handleNavigateToUserOrders(row)"
+              />
               <UButton
                 color="success"
                 variant="soft"
@@ -586,8 +622,10 @@ const idleUsersModalsPrewarm = useIdleModalPrewarm([
   userBalanceModal,
   userAllowedGroupsModal,
 ])
+import { useRouter } from 'vue-router'
 import { useStepUp, isStepUpRequired, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 
+const router = useRouter()
 const appStore = useAppStore()
 const authStore = useAuthStore()
 // 删号属不可逆敏感操作：后端要求 step-up 二次验证，这里负责弹码并重试一次。
@@ -936,6 +974,7 @@ const apiKeyGroupFilterOptions = computed(() =>
 const filters = reactive({
   role: '',
   status: '',
+  hideDisabled: false,
   group: '',  // group name for fuzzy match, '' = all
   apiKeyGroup: null as number | null  // group id bound to the user's API keys, null = all
 })
@@ -1000,6 +1039,8 @@ const loadSavedFilters = () => {
       const parsed = JSON.parse(savedValues)
       if (parsed.role) filters.role = parsed.role
       if (parsed.status) filters.status = parsed.status
+      if (typeof parsed.hideDisabled === 'boolean') filters.hideDisabled = parsed.hideDisabled
+      if (filters.status === 'disabled' && filters.hideDisabled) filters.hideDisabled = false
       if (parsed.group) filters.group = parsed.group
       if (typeof parsed.apiKeyGroup === 'number') filters.apiKeyGroup = parsed.apiKeyGroup
       if (parsed.attributes) {
@@ -1020,6 +1061,7 @@ const saveFiltersToStorage = () => {
     const values = {
       role: filters.role,
       status: filters.status,
+      hideDisabled: filters.hideDisabled,
       group: filters.group,
       apiKeyGroup: filters.apiKeyGroup,
       attributes: activeAttributeFilters
@@ -1390,6 +1432,7 @@ const isDefaultUsersQuery = (attrFilters: Record<number, string>) => (
   !searchQuery.value &&
   !filters.role &&
   !filters.status &&
+  !filters.hideDisabled &&
   !filters.group &&
   filters.apiKeyGroup == null &&
   Object.keys(attrFilters).length === 0
@@ -1425,6 +1468,7 @@ const fetchUsers = async (silent = false) => {
       {
         role: filters.role as any,
         status: filters.status as any,
+        ...(filters.hideDisabled ? { exclude_disabled: true } : {}),
         search: searchQuery.value || undefined,
         group_name: filters.group || undefined,
         api_key_group_id: filters.apiKeyGroup ?? undefined,
@@ -1584,6 +1628,23 @@ const updateAttributeFilter = (attrId: number, value: string) => {
 const applyFilter = () => {
   saveFiltersToStorage()
   loadUsers()
+}
+
+const handleHideDisabledChange = (val: boolean) => {
+  filters.hideDisabled = Boolean(val)
+  if (filters.hideDisabled && filters.status === 'disabled') {
+    filters.status = ''
+  }
+  pagination.page = 1
+  applyFilter()
+}
+
+const handleStatusFilterChange = () => {
+  if (filters.status === 'disabled' && filters.hideDisabled) {
+    filters.hideDisabled = false
+  }
+  pagination.page = 1
+  applyFilter()
 }
 
 const handleEdit = (user: AdminUser) => {
@@ -1761,6 +1822,17 @@ const handleWithdraw = (user: AdminUser) => {
 const closeBalanceModal = () => {
   showBalanceModal.value = false
   balanceUser.value = null
+}
+
+const handleNavigateToUserUsage = (user: AdminUser) => {
+  if (!user?.id) return
+  void router?.push({ path: '/admin/usage', query: { user_id: String(user.id) } })
+}
+
+const handleNavigateToUserOrders = (user: AdminUser) => {
+  if (!user?.id) return
+  const search = (user.email || '').trim() || String(user.id)
+  void router?.push({ path: '/admin/orders', query: { search } })
 }
 
 const handleBalanceHistory = (user: AdminUser) => {

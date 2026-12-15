@@ -80,14 +80,6 @@ vi.mock('@/composables/useNavigationLoading', () => ({
   }),
 }))
 
-vi.mock('@/composables/useRoutePrefetch', () => ({
-  useRoutePrefetch: () => ({
-    triggerPrefetch: vi.fn(),
-    cancelPendingPrefetch: vi.fn(),
-    resetPrefetchState: vi.fn(),
-  }),
-}))
-
 function createDeferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
   const promise = new Promise<T>((resolvePromise) => {
@@ -96,7 +88,7 @@ function createDeferred<T>() {
   return { promise, resolve }
 }
 
-function runGuard(meta: Record<string, unknown>, path: string) {
+function runGuard(meta: Record<string, unknown>, path: string, query: Record<string, string> = {}) {
   if (!routerHarness.guard) {
     throw new Error('router guard was not registered')
   }
@@ -108,6 +100,7 @@ function runGuard(meta: Record<string, unknown>, path: string) {
       fullPath: path,
       name: 'FeatureRoute',
       params: {},
+      query,
       meta: { requiresAuth: true, ...meta },
     },
     {},
@@ -202,6 +195,29 @@ describe('feature route guard', () => {
     expect(appStore.fetchPublicSettings).not.toHaveBeenCalled()
     expect(next).toHaveBeenCalledOnce()
     expect(next).toHaveBeenCalledWith(target)
+  })
+
+  it('redirects /purchase to the first available recharge tab (/deposit -> /redeem) when payment is disabled', async () => {
+    appStore.publicSettingsLoaded = true
+    appStore.cachedPublicSettings = { payment_enabled: false, crypto_enabled: true }
+
+    const toCrypto = runGuard({ requiresPayment: true }, '/purchase')
+    await toCrypto.navigation
+    expect(toCrypto.next).toHaveBeenCalledWith('/deposit')
+
+    const toRedeemQuery = runGuard({ requiresPayment: true }, '/purchase', { tab: 'redeem' })
+    await toRedeemQuery.navigation
+    expect(toRedeemQuery.next).toHaveBeenCalledWith('/redeem')
+
+    appStore.cachedPublicSettings = { payment_enabled: false, crypto_enabled: false }
+    const toRedeem = runGuard({ requiresPayment: true }, '/purchase')
+    await toRedeem.navigation
+    expect(toRedeem.next).toHaveBeenCalledWith('/redeem')
+
+    authStore.isSimpleMode = true
+    const simpleFallback = runGuard({ requiresPayment: true }, '/purchase')
+    await simpleFallback.navigation
+    expect(simpleFallback.next).toHaveBeenCalledWith('/dashboard')
   })
 
   // Regression: an instance rendered crypto_enabled=false into
@@ -437,6 +453,68 @@ describe('feature route guard', () => {
       appStore.publicSettingsLoaded = true
       appStore.cachedPublicSettings = {}
       const { navigation, next } = runGuard({ ...(canvasRecord()?.meta ?? {}) }, '/infinite-canvas')
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+  })
+
+  describe('#1047 first-paint guard non-blocking revalidation & fail-closed boundaries', () => {
+    it('does not block navigation when injected settings explicitly enable the required feature and revalidates in background', async () => {
+      const deferred = createDeferred<{ payment_enabled: boolean }>()
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = { payment_enabled: true }
+      appStore.fetchPublicSettings.mockReturnValueOnce(deferred.promise)
+
+      const { navigation, next } = runGuard({ requiresPayment: true }, '/purchase')
+      await navigation
+
+      // Navigation finishes immediately without waiting for the API promise to settle
+      expect(next).toHaveBeenCalledOnce()
+      expect(next).toHaveBeenCalledWith()
+      expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1)
+
+      deferred.resolve({ payment_enabled: true })
+    })
+
+    it('still blocks on revalidation for mainSiteOnly and requiresAdmin even when injected flags are true', async () => {
+      const deferred = createDeferred<{ subsite_enabled: boolean }>()
+      authStore.isAdmin = true
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = { subsite_enabled: true }
+      appStore.fetchPublicSettings.mockImplementationOnce(async () => {
+        const res = await deferred.promise
+        appStore.publicSettingsNeedsRevalidate = false
+        return res
+      })
+
+      const { navigation, next } = runGuard({ mainSiteOnly: true, requiresSubsite: true }, '/subsite-admin')
+      await vi.waitFor(() => expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1))
+      expect(next).not.toHaveBeenCalled()
+
+      deferred.resolve({ subsite_enabled: true })
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+
+    it('still blocks on revalidation when the required feature flag is missing in injected settings', async () => {
+      const deferred = createDeferred<{ subsite_enabled: boolean }>()
+      appStore.publicSettingsLoaded = true
+      appStore.publicSettingsNeedsRevalidate = true
+      appStore.cachedPublicSettings = {}
+      appStore.fetchPublicSettings.mockImplementationOnce(async () => {
+        const res = await deferred.promise
+        appStore.cachedPublicSettings = res
+        appStore.publicSettingsNeedsRevalidate = false
+        return res
+      })
+
+      const { navigation, next } = runGuard({ requiresSubsite: true }, '/subsite-admin')
+      await vi.waitFor(() => expect(appStore.fetchPublicSettings).toHaveBeenCalledTimes(1))
+      expect(next).not.toHaveBeenCalled()
+
+      deferred.resolve({ subsite_enabled: true })
       await navigation
       expect(next).toHaveBeenCalledWith()
     })

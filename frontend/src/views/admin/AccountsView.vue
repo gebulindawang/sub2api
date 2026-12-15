@@ -27,7 +27,7 @@
               v-on="bulkActionListeners"
             />
             <AccountTableActions
-              :loading="loading && !initialSilentRefresh"
+              :loading="loading && !initialSilentRefresh && !silentReconciling"
               @refresh="handleManualRefresh"
             >
               <template #after>
@@ -121,6 +121,20 @@
           class="mt-2"
           :description="t('admin.accounts.listPendingSyncHint')"
           :actions="[{ label: t('admin.accounts.listPendingSyncAction'), color: 'warning', variant: 'outline', size: 'xs', onClick: syncPendingListChanges }]"
+        />
+        <GroupUpstreamCacheStrip
+          v-if="selectedNumericGroupId > 0"
+          class="mt-2.5"
+          :data="groupCacheSummary"
+          :fallback-group-id="selectedNumericGroupId"
+          :fallback-group-name="selectedGroupMeta?.name ?? null"
+          :fallback-platform="selectedGroupMeta?.platform ?? null"
+          :window-minutes="cacheWindowMinutes"
+          :loading="groupCacheLoading"
+          :error="groupCacheError"
+          @update:window-minutes="handleCacheWindowChange"
+          @refresh="() => refreshCacheStats({ force: true })"
+          @select-account="handleSelectCacheSummaryAccount"
         />
       </template>
       <template #table>
@@ -309,6 +323,32 @@
           <template #cell-groups="{ row }">
             <AccountGroupsCell :groups="accountGroupsForRow(row)" :max-display="3" />
           </template>
+          <template #header-cache_rate>
+            <div class="flex min-w-[116px] items-center gap-1 whitespace-nowrap">
+              <span>{{ t('admin.accounts.columns.cacheRate') }}</span>
+              <button
+                type="button"
+                class="inline-flex h-5 cursor-pointer items-center rounded-md bg-elevated px-1.5 font-mono text-[10px] font-medium text-muted ring-1 ring-inset ring-default transition-colors hover:text-highlighted"
+                :title="t('admin.accounts.cacheRate.windowSelectorLabel')"
+                data-testid="cache-rate-header-window-cycle"
+                @click.stop="cycleCacheWindow"
+              >
+                {{ cacheWindowShortLabel }}
+              </button>
+              <span @click.stop>
+                <HelpTooltip :content="t('admin.accounts.cacheRate.columnHint')" width-class="w-72" />
+              </span>
+            </div>
+          </template>
+          <template #cell-cache_rate="{ row }">
+            <AccountCacheRateCell
+              :stats="cacheStatsByAccountId[String(row.id)] ?? null"
+              :window-minutes="cacheWindowMinutes"
+              :group-label="selectedGroupLabel"
+              :loading="cacheStatsLoading"
+              :error="cacheStatsError"
+            />
+          </template>
           <template #header-usage="{ column }">
             <div class="flex items-center">
               <span>{{ column.label }}</span>
@@ -383,13 +423,18 @@
               :global-probe-enabled="upstreamBillingProbeGloballyEnabled"
               :now="upstreamBillingNow"
               :probing="probingUpstreamBilling.has(row.id)"
+              :read-only="authStore.isAdminObserver"
+              :can-edit-account="authStore.isAdmin && !authStore.isAdminObserver"
               @probe="handleProbeUpstreamBilling(row)"
+              @edit-account="handleEdit(row)"
             />
           </template>
           <template #header-upstream_balance="{ column }">
-            <div class="flex w-36 items-center justify-end gap-1">
+            <div class="flex items-center gap-1">
               <span>{{ column.label }}</span>
-              <HelpTooltip :content="t('admin.accounts.upstreamBalance.refreshHint')" width-class="w-72" />
+              <span @click.stop>
+                <HelpTooltip :content="t('admin.accounts.upstreamBalance.refreshHint')" width-class="w-72" />
+              </span>
             </div>
           </template>
           <template #cell-upstream_balance="{ row }">
@@ -397,6 +442,7 @@
               :account="row"
               :now="upstreamBillingNow"
               :probing="probingUpstreamBilling.has(row.id)"
+              :read-only="authStore.isAdminObserver"
               @probe="handleProbeUpstreamBilling(row)"
             />
           </template>
@@ -616,11 +662,31 @@
                   <UBadge v-if="group.issueCount > 0" color="error" variant="subtle" size="sm" class="tabular-nums">
                     {{ t('admin.accounts.upstreamGrouping.issueCount', { count: group.issueCount }) }}
                   </UBadge>
+                  <UDropdownMenu
+                    v-if="authStore.isAdmin && !authStore.isAdminObserver && group.accounts.length > 0"
+                    :items="getUpstreamGroupActionItems(group)"
+                    :content="{ align: 'end' }"
+                    :ui="{ content: 'w-44' }"
+                    data-test="upstream-group-batch-dropdown"
+                  >
+                    <UButton
+                      size="xs"
+                      color="neutral"
+                      variant="outline"
+                      icon="i-lucide-sliders-horizontal"
+                      trailing-icon="i-lucide-chevron-down"
+                      class="rounded-xl"
+                      data-test="upstream-group-batch-trigger"
+                      :label="t('admin.accounts.upstreamGrouping.groupActions')"
+                      @click.stop
+                    />
+                  </UDropdownMenu>
                   <UButton
                     size="xs"
                     :color="activeUpstreamHostFilter === group.key ? 'primary' : 'neutral'"
                     :variant="activeUpstreamHostFilter === group.key ? 'soft' : 'outline'"
                     :icon="activeUpstreamHostFilter === group.key ? 'i-lucide-filter-x' : 'i-lucide-filter'"
+                    class="rounded-xl"
                     data-test="upstream-group-filter"
                     :label="activeUpstreamHostFilter === group.key ? t('admin.accounts.upstreamGrouping.clearFilter') : t('admin.accounts.upstreamGrouping.onlyThisUpstream')"
                     @click.stop="toggleUpstreamHostFilter(group.key)"
@@ -663,10 +729,10 @@
         @updated="handleAccountUpdated"
       />
       <ReAuthAccountModal v-if="showReAuth" :show="showReAuth" :account="reAuthAcc" @close="closeReAuthModal" @reauthorized="handleAccountUpdated" />
-      <AccountTestModal v-if="showTest" :show="showTest" :account="testingAcc" @close="closeTestModal" />
+      <AccountTestModal v-if="showTest" :show="showTest" :account="testingAcc" :groups="groups" @close="closeTestModal" />
       <AccountBatchTestModal v-if="showBatchTest" :show="showBatchTest" :accounts="batchTestAccounts" @close="closeBatchTestModal" />
       <AccountStatsModal v-if="showStats" :show="showStats" :account="statsAcc" @close="closeStatsModal" />
-      <ScheduledTestsPanel v-if="showSchedulePanel" :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" @close="closeSchedulePanel" />
+      <ScheduledTestsPanel v-if="showSchedulePanel" :show="showSchedulePanel" :account-id="scheduleAcc?.id ?? null" :model-options="scheduleModelOptions" :group-options="scheduleGroupOptions" @close="closeSchedulePanel" />
     <CustomUsageConfigModal
       v-if="customUsageAccount !== null"
       :show="customUsageAccount !== null"
@@ -679,11 +745,16 @@
       :account="detailAccount"
       :groups="detailAccount ? accountGroupsForRow(detailAccount) : []"
       :today-stats="detailAccount ? (todayStatsByAccountId[String(detailAccount.id)] ?? null) : null"
+      :cache-stats="detailAccount ? (cacheStatsByAccountId[String(detailAccount.id)] ?? null) : null"
+      :cache-window-minutes="cacheWindowMinutes"
+      :cache-group-label="selectedGroupLabel"
       :show-timer="authStore.isAdmin && !authStore.isAdminObserver"
       :timer-refresh-key="timerRefreshKey"
       :timer-summary="detailAccount ? (timerSummariesByAccountId[String(detailAccount.id)] ?? null) : null"
       :usage-refresh-key="usageManualRefreshToken"
       :global-probe-enabled="upstreamBillingProbeGloballyEnabled"
+      :probing-upstream-billing="detailAccount ? probingUpstreamBilling.has(detailAccount.id) : false"
+      :read-only="authStore.isAdminObserver"
       :now="upstreamBillingNow"
       @close="detailAccountId = null"
       @edit="handleEdit"
@@ -773,6 +844,8 @@ import type { SelectOption } from '@/components/common/Select.vue'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import AccountUsageCell from '@/components/account/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/components/account/AccountTodayStatsCell.vue'
+import AccountCacheRateCell from '@/components/account/AccountCacheRateCell.vue'
+import GroupUpstreamCacheStrip from '@/components/admin/account/GroupUpstreamCacheStrip.vue'
 import AccountGroupsCell from '@/components/account/AccountGroupsCell.vue'
 import AccountCapacityCell from '@/components/account/AccountCapacityCell.vue'
 import UpstreamBillingRateCell from '@/components/account/UpstreamBillingRateCell.vue'
@@ -881,7 +954,7 @@ import type { BadgeProps } from '@nuxt/ui'
 import { extractApiErrorMessage } from '@/utils/apiError'
 import { sanitizeUrl } from '@/utils/url'
 import { formatMultiplier } from '@/utils/formatters'
-import type { Account, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, WindowStats, ClaudeModel, UpstreamBillingProbeSnapshot } from '@/types'
+import type { Account, AccountCacheStats, AccountCacheWindowMinutes, AccountListItem, AccountPlatform, AccountSchedulerGroupScore, AccountType, AccountUsageInfo, Proxy as AccountProxy, AdminGroup, GroupCacheSummaryResponse, WindowStats, ClaudeModel, UpstreamBalancePause, UpstreamBillingProbeSnapshot, UpstreamRateGuardPause } from '@/types'
 import { confirm } from '@/composables/useConfirmation'
 
 const { t } = useI18n({ useScope: 'local', messages: { zh: { admin: { accounts: { timer: timerZh } } }, en: { admin: { accounts: { timer: timerEn } } } } })
@@ -996,6 +1069,20 @@ const statsAcc = ref<Account | null>(null)
 const showSchedulePanel = ref(false)
 const scheduleAcc = ref<Account | null>(null)
 const scheduleModelOptions = ref<SelectOption[]>([])
+const scheduleGroupOptions = computed<SelectOption[]>(() => {
+  const boundSet = new Set(scheduleAcc.value?.group_ids ?? [])
+  const policyGroups = groups.value.filter(
+    (g) => g.platform === 'openai' || g.platform === 'anthropic' || g.platform === 'composite'
+  )
+  const ordered = [
+    ...policyGroups.filter((g) => boundSet.has(g.id)),
+    ...policyGroups.filter((g) => !boundSet.has(g.id))
+  ]
+  return ordered.map((g) => ({
+    value: String(g.id),
+    label: g.name
+  }))
+})
 const togglingSchedulable = ref<number | null>(null)
 const menu = reactive<{show:boolean, acc:Account|null, anchorRect:DOMRect|null}>({ show: false, acc: null, anchorRect: null })
 const exportingData = ref(false)
@@ -1004,8 +1091,13 @@ const upstreamBillingProbeGloballyEnabled = ref<boolean | undefined>(undefined)
 const upstreamBillingNow = ref(Date.now())
 const upstreamBillingRateETag = ref<string | null>(null)
 const upstreamBillingRateRefreshing = ref(false)
+const silentReconciling = ref(false)
 let upstreamBillingRateAbortController: AbortController | null = null
-useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
+let accountsVisibilityChangeListener: (() => void) | null = null
+useIntervalFn(() => {
+  if (typeof document !== 'undefined' && document.hidden) return
+  upstreamBillingNow.value = Date.now()
+}, 60_000)
 
 // Account tools and column dropdowns (UDropdownMenu places, closes and scrolls them)
 const showAccountToolsDropdown = ref(false)
@@ -1038,6 +1130,7 @@ const ACCOUNT_SORTABLE_KEYS = new Set([
   'priority',
   'rate_multiplier',
   'upstream_billing_rate',
+  'upstream_balance',
   'last_used_at',
   'created_at',
   'expires_at'
@@ -1077,6 +1170,30 @@ const todayStatsLoading = ref(false)
 const todayStatsError = ref<string | null>(null)
 const todayStatsReqSeq = ref(0)
 const pendingTodayStatsRefresh = ref(false)
+const CACHE_WINDOW_STORAGE_KEY = 'account-cache-rate-window'
+const loadSavedCacheWindow = (): AccountCacheWindowMinutes => {
+  try {
+    const raw = Number(localStorage.getItem(CACHE_WINDOW_STORAGE_KEY))
+    if (raw === 5 || raw === 15 || raw === 60) return raw
+  } catch {
+    // Ignore storage read errors.
+  }
+  return 5
+}
+const cacheWindowMinutes = ref<AccountCacheWindowMinutes>(loadSavedCacheWindow())
+const cacheWindowShortLabel = computed(() => (cacheWindowMinutes.value === 60 ? '1h' : `${cacheWindowMinutes.value}m`))
+const cacheStatsByAccountId = ref<Record<string, AccountCacheStats>>({})
+const cacheStatsLoading = ref(false)
+const cacheStatsError = ref<string | null>(null)
+const cacheStatsReqSeq = ref(0)
+let cacheStatsETag: string | null = null
+let cacheStatsETagContext = ''
+let cacheStatsAbortController: AbortController | null = null
+const groupCacheSummary = ref<GroupCacheSummaryResponse | null>(null)
+const groupCacheLoading = ref(false)
+const groupCacheError = ref<string | null>(null)
+let groupCacheETag: string | null = null
+let groupCacheETagContext = ''
 const timerSummariesByAccountId = ref<Record<string, TimerSummary>>({})
 const timerSummariesReqSeq = ref(0)
 const timerSummaryRevisionByAccountId = new Map<number, number>()
@@ -1295,6 +1412,224 @@ const refreshTodayStatsBatch = async () => {
   }
 }
 
+const selectedNumericGroupId = computed<number>(() => {
+  const raw = String(params.group ?? '').trim()
+  if (!raw || raw === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) return 0
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+})
+
+const selectedGroupMeta = computed<AdminGroup | null>(() => {
+  if (selectedNumericGroupId.value <= 0) return null
+  return groupsByID.value.get(selectedNumericGroupId.value) ?? null
+})
+
+const selectedGroupLabel = computed<string | null>(() => {
+  if (selectedNumericGroupId.value <= 0) return null
+  const meta = selectedGroupMeta.value
+  return meta ? `#${meta.id} ${meta.name}` : `#${selectedNumericGroupId.value}`
+})
+
+const buildEmptyCacheStats = (): AccountCacheStats => ({
+  requests: 0,
+  cache_hit_requests: 0,
+  input_tokens: 0,
+  cache_read_tokens: 0,
+  cache_creation_tokens: 0,
+  cache_rate: null,
+  request_hit_rate: null
+})
+
+const resetCacheStatsEtags = () => {
+  cacheStatsETag = null
+  cacheStatsETagContext = ''
+  groupCacheETag = null
+  groupCacheETagContext = ''
+}
+
+const refreshCacheStats = async (options: { force?: boolean } = {}) => {
+  const groupId = selectedNumericGroupId.value
+  const windowMinutes = cacheWindowMinutes.value
+  const columnHidden = hiddenColumns.has('cache_rate')
+
+  if (groupId <= 0) {
+    groupCacheSummary.value = null
+    groupCacheError.value = null
+    groupCacheLoading.value = false
+    groupCacheETag = null
+    groupCacheETagContext = ''
+    if (columnHidden) {
+      cacheStatsLoading.value = false
+      cacheStatsError.value = null
+      return
+    }
+  }
+
+  const accountIDs = accounts.value.map(account => account.id)
+  if (groupId <= 0 && accountIDs.length === 0) {
+    cacheStatsByAccountId.value = {}
+    cacheStatsLoading.value = false
+    cacheStatsError.value = null
+    return
+  }
+
+  cacheStatsAbortController?.abort()
+  const controller = new AbortController()
+  cacheStatsAbortController = controller
+  const reqSeq = ++cacheStatsReqSeq.value
+
+  if (groupId > 0) {
+    if (typeof adminAPI.accounts.getGroupCacheSummary !== 'function') {
+      groupCacheLoading.value = false
+      cacheStatsLoading.value = false
+      return
+    }
+    const ctxKey = `${groupId}:${windowMinutes}`
+    if (groupCacheETagContext !== ctxKey) {
+      groupCacheETag = null
+      groupCacheETagContext = ctxKey
+      if (groupCacheSummary.value && groupCacheSummary.value.group.id !== groupId) {
+        groupCacheSummary.value = null
+      }
+    }
+    groupCacheLoading.value = true
+    groupCacheError.value = null
+    cacheStatsLoading.value = true
+    cacheStatsError.value = null
+
+    try {
+      const result = await adminAPI.accounts.getGroupCacheSummary(groupId, {
+        windowMinutes,
+        etag: options.force ? null : groupCacheETag,
+        signal: controller.signal
+      })
+      if (reqSeq !== cacheStatsReqSeq.value) return
+      if (result.etag) groupCacheETag = result.etag
+      if (!result.notModified && result.data) {
+        groupCacheSummary.value = result.data
+        const nextStats: Record<string, AccountCacheStats> = {}
+        for (const item of result.data.accounts ?? []) {
+          nextStats[String(item.account_id)] = {
+            requests: item.requests,
+            cache_hit_requests: item.cache_hit_requests,
+            input_tokens: item.input_tokens,
+            cache_read_tokens: item.cache_read_tokens,
+            cache_creation_tokens: item.cache_creation_tokens,
+            cache_rate: item.cache_rate,
+            request_hit_rate: item.request_hit_rate
+          }
+        }
+        for (const id of accountIDs) {
+          const key = String(id)
+          if (!nextStats[key]) {
+            nextStats[key] = buildEmptyCacheStats()
+          }
+        }
+        cacheStatsByAccountId.value = nextStats
+      }
+    } catch (error) {
+      const errObj = error as { name?: string; code?: string }
+      if (errObj.name === 'AbortError' || errObj.name === 'CanceledError' || errObj.code === 'ERR_CANCELED') {
+        return
+      }
+      if (reqSeq !== cacheStatsReqSeq.value) return
+      if (isSilentStepUpReadError(error)) {
+        groupCacheError.value = t('stepUp.silentReadBlocked')
+        cacheStatsError.value = t('stepUp.silentReadBlocked')
+      } else {
+        groupCacheError.value = 'Failed'
+        cacheStatsError.value = 'Failed'
+        console.error('Failed to load group upstream cache summary:', error)
+      }
+    } finally {
+      if (cacheStatsAbortController === controller) cacheStatsAbortController = null
+      if (reqSeq === cacheStatsReqSeq.value) {
+        groupCacheLoading.value = false
+        cacheStatsLoading.value = false
+      }
+    }
+    return
+  }
+
+  if (typeof adminAPI.accounts.getBatchCacheStats !== 'function') {
+    cacheStatsLoading.value = false
+    return
+  }
+
+  const batchCtxKey = `${[...accountIDs].sort((a, b) => a - b).join(',')}:${windowMinutes}`
+  if (cacheStatsETagContext !== batchCtxKey) {
+    cacheStatsETag = null
+    cacheStatsETagContext = batchCtxKey
+  }
+  cacheStatsLoading.value = true
+  cacheStatsError.value = null
+
+  try {
+    const result = await adminAPI.accounts.getBatchCacheStats(accountIDs, {
+      groupId: 0,
+      windowMinutes,
+      etag: options.force ? null : cacheStatsETag,
+      signal: controller.signal
+    })
+    if (reqSeq !== cacheStatsReqSeq.value) return
+    if (result.etag) cacheStatsETag = result.etag
+    if (!result.notModified && result.data) {
+      const serverStats = result.data.stats ?? {}
+      const nextStats: Record<string, AccountCacheStats> = {}
+      for (const accountID of accountIDs) {
+        const key = String(accountID)
+        nextStats[key] = serverStats[key] ?? buildEmptyCacheStats()
+      }
+      cacheStatsByAccountId.value = nextStats
+    }
+  } catch (error) {
+    const errObj = error as { name?: string; code?: string }
+    if (errObj.name === 'AbortError' || errObj.name === 'CanceledError' || errObj.code === 'ERR_CANCELED') {
+      return
+    }
+    if (reqSeq !== cacheStatsReqSeq.value) return
+    if (isSilentStepUpReadError(error)) {
+      cacheStatsError.value = t('stepUp.silentReadBlocked')
+    } else {
+      cacheStatsError.value = 'Failed'
+      console.error('Failed to load account cache stats:', error)
+    }
+  } finally {
+    if (cacheStatsAbortController === controller) cacheStatsAbortController = null
+    if (reqSeq === cacheStatsReqSeq.value) {
+      cacheStatsLoading.value = false
+    }
+  }
+}
+
+const handleCacheWindowChange = (nextWindow: AccountCacheWindowMinutes) => {
+  if (cacheWindowMinutes.value === nextWindow) return
+  cacheWindowMinutes.value = nextWindow
+  try {
+    localStorage.setItem(CACHE_WINDOW_STORAGE_KEY, String(nextWindow))
+  } catch {
+    // Ignore storage write errors.
+  }
+  resetCacheStatsEtags()
+  void refreshCacheStats({ force: true })
+}
+
+const cycleCacheWindow = () => {
+  const order: AccountCacheWindowMinutes[] = [5, 15, 60]
+  const next = order[(order.indexOf(cacheWindowMinutes.value) + 1) % order.length]
+  handleCacheWindowChange(next)
+}
+
+const handleSelectCacheSummaryAccount = (accountId: number) => {
+  const existing = accounts.value.find(item => item.id === accountId)
+  if (existing) {
+    detailAccountId.value = existing.id
+    return
+  }
+  params.search = `#${accountId}`
+  handleImmediateSearch(`#${accountId}`)
+}
+
 const autoRefreshIntervalLabel = (sec: number) => {
   if (sec === 5) return t('admin.accounts.refreshInterval5s')
   if (sec === 10) return t('admin.accounts.refreshInterval10s')
@@ -1437,6 +1772,11 @@ const toggleColumn = (key: string) => {
       console.error('Failed to load account today stats after showing column:', error)
     })
   }
+  if (key === 'cache_rate' && wasHidden) {
+    refreshCacheStats({ force: true }).catch((error) => {
+      console.error('Failed to load account cache stats after showing column:', error)
+    })
+  }
   if (key === 'scheduler_score') {
     // The server only returns scheduler scores when this column is visible, so reload the current page immediately.
     syncAccountListDerivedParams()
@@ -1531,7 +1871,8 @@ const isDefaultAccountsQuery = () => (
   !params.privacy_mode &&
   !params.group &&
   !params.search &&
-  !(params as Record<string, unknown>).upstream_host
+  !(params as Record<string, unknown>).upstream_host &&
+  !(params as Record<string, unknown>).has_upstream_balance
 )
 
 const persistAccountsCache = (cacheGen: number) => {
@@ -1610,6 +1951,11 @@ useSwipeSelect(accountTableRef, {
 const resetAutoRefreshCache = () => {
   autoRefreshETag.value = null
   upstreamBillingRateETag.value = null
+  if (upstreamBillingRateAbortController) {
+    upstreamBillingRateAbortController.abort()
+    upstreamBillingRateAbortController = null
+    upstreamBillingRateRefreshing.value = false
+  }
 }
 
 // Monotonic list epoch. Every explicit load and local row mutation bumps it so
@@ -1698,6 +2044,7 @@ const load = async (options: AccountLoadOptions = {}) => {
   persistAccountsCache(cacheGen)
   await Promise.all([
     options.refreshTodayStats !== false ? refreshTodayStatsBatch() : Promise.resolve(),
+    refreshCacheStats(),
     refreshTimerSummariesBatch()
   ])
 }
@@ -1716,12 +2063,13 @@ const reload = async () => {
   if (!isViewCacheGenerationCurrent(cacheGen)) return
   hasLoadedOnce.value = true
   persistAccountsCache(cacheGen)
-  await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
+  await Promise.all([refreshTodayStatsBatch(), refreshCacheStats({ force: true }), refreshTimerSummariesBatch()])
 }
 
 const buildUpstreamBillingRateFilters = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const upstreamHost = typeof rawParams.upstream_host === 'string' ? rawParams.upstream_host : ''
+  const hasUpstreamBalance = Boolean(rawParams.has_upstream_balance)
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -1730,6 +2078,7 @@ const buildUpstreamBillingRateFilters = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     ...(upstreamHost ? { upstream_host: upstreamHost } : {}),
+    ...(hasUpstreamBalance ? { has_upstream_balance: true } : {}),
     sort_by: sortState.sort_by,
     sort_order: sortState.sort_order
   }
@@ -1753,10 +2102,13 @@ const applyUpstreamBillingRateSnapshots = async (
   // The compact response cannot fill a row that crossed a page boundary.
   // Only that case needs the expensive, full account-list request.
   if (result.total !== pagination.total || !sameAccountIDOrder(nextIDs, currentIDs)) {
+    silentReconciling.value = true
     try {
       await load({ refreshTodayStats: false })
     } catch (error) {
       console.error('Failed to reconcile upstream billing sort:', error)
+    } finally {
+      silentReconciling.value = false
     }
     return
   }
@@ -1766,21 +2118,45 @@ const applyUpstreamBillingRateSnapshots = async (
   const nextAccounts = accounts.value.map(account => {
     const item = itemsByID.get(account.id)
     if (!item) return account
-    const nextSnapshot = item.snapshot ?? null
+    const itemExt = item as typeof item & {
+      schedulable?: boolean
+      balance_pause?: UpstreamBalancePause | null
+      rate_guard_pause?: UpstreamRateGuardPause | null
+    }
+    const nextSnapshot = itemExt.snapshot ?? null
     const previousSnapshot = account.extra?.upstream_billing_probe ?? null
-    const nextAlertState = item.balance_alert_state ?? null
+    const nextAlertState = itemExt.balance_alert_state ?? null
     const previousAlertState = account.extra?.upstream_balance_alert_state ?? null
+    const hasSchedulable = typeof itemExt.schedulable === 'boolean'
+    const schedulableChanged = hasSchedulable && account.schedulable !== itemExt.schedulable
+    const syncBalancePause = hasSchedulable || 'balance_pause' in itemExt
+    const nextBalancePause = syncBalancePause ? (itemExt.balance_pause ?? null) : (account.extra?.upstream_balance_pause ?? null)
+    const previousBalancePause = account.extra?.upstream_balance_pause ?? null
+    const syncRateGuardPause = hasSchedulable || 'rate_guard_pause' in itemExt
+    const nextRateGuardPause = syncRateGuardPause ? (itemExt.rate_guard_pause ?? null) : (account.extra?.upstream_rate_guard_pause ?? null)
+    const previousRateGuardPause = account.extra?.upstream_rate_guard_pause ?? null
     const snapshotChanged = JSON.stringify(previousSnapshot) !== JSON.stringify(nextSnapshot)
     const alertStateChanged = JSON.stringify(previousAlertState) !== JSON.stringify(nextAlertState)
-    if (!snapshotChanged && !alertStateChanged) return account
+    const balancePauseChanged = syncBalancePause && JSON.stringify(previousBalancePause) !== JSON.stringify(nextBalancePause)
+    const rateGuardPauseChanged = syncRateGuardPause && JSON.stringify(previousRateGuardPause) !== JSON.stringify(nextRateGuardPause)
+    if (!snapshotChanged && !alertStateChanged && !schedulableChanged && !balancePauseChanged && !rateGuardPauseChanged) return account
 
     const nextExtra = { ...(account.extra ?? {}) }
     if (nextSnapshot) nextExtra.upstream_billing_probe = nextSnapshot
     else delete nextExtra.upstream_billing_probe
     if (nextAlertState) nextExtra.upstream_balance_alert_state = nextAlertState
     else delete nextExtra.upstream_balance_alert_state
+    if (syncBalancePause) {
+      if (nextBalancePause) nextExtra.upstream_balance_pause = nextBalancePause
+      else delete nextExtra.upstream_balance_pause
+    }
+    if (syncRateGuardPause) {
+      if (nextRateGuardPause) nextExtra.upstream_rate_guard_pause = nextRateGuardPause
+      else delete nextExtra.upstream_rate_guard_pause
+    }
     const nextAccount = {
       ...account,
+      ...(hasSchedulable ? { schedulable: itemExt.schedulable! } : {}),
       ...(snapshotChanged && typeof nextSnapshot?.synced_rate_multiplier === 'number'
         ? { rate_multiplier: nextSnapshot.synced_rate_multiplier }
         : {}),
@@ -1798,8 +2174,16 @@ const applyUpstreamBillingRateSnapshots = async (
 }
 
 const refreshUpstreamBillingRates = async (force = false) => {
-  if (upstreamBillingRateRefreshing.value || loading.value || accounts.value.length === 0) return
-  if (!force && (
+  if (typeof adminAPI.accounts.getUpstreamBillingRatesWithEtag !== 'function') return
+  if (loading.value || accounts.value.length === 0) return
+  if (force) {
+    if (upstreamBillingRateAbortController) {
+      upstreamBillingRateAbortController.abort()
+      upstreamBillingRateAbortController = null
+      upstreamBillingRateRefreshing.value = false
+    }
+  } else if (
+    upstreamBillingRateRefreshing.value ||
     probingUpstreamBilling.size > 0 ||
     isAnyModalOpen.value ||
     menu.show ||
@@ -1807,8 +2191,9 @@ const refreshUpstreamBillingRates = async (force = false) => {
     showColumnsDropdown.value ||
     showAutoRefreshDropdown.value ||
     (typeof document !== 'undefined' && document.hidden)
-  )) return
+  ) return
 
+  const requestEpoch = listMutationEpoch
   const controller = new AbortController()
   upstreamBillingRateAbortController = controller
   upstreamBillingRateRefreshing.value = true
@@ -1821,7 +2206,12 @@ const refreshUpstreamBillingRates = async (force = false) => {
       buildUpstreamBillingRateFilters(),
       { etag: force ? null : upstreamBillingRateETag.value, signal: controller.signal }
     )
-    if (loading.value || requestContextKey !== upstreamBillingRateContextKey()) return
+    if (
+      controller.signal.aborted ||
+      requestEpoch !== listMutationEpoch ||
+      loading.value ||
+      requestContextKey !== upstreamBillingRateContextKey()
+    ) return
     if (result.etag) upstreamBillingRateETag.value = result.etag
     if (!result.notModified && result.data) await applyUpstreamBillingRateSnapshots(result.data)
   } catch (error) {
@@ -1830,17 +2220,14 @@ const refreshUpstreamBillingRates = async (force = false) => {
       console.error('Failed to refresh upstream billing rates:', error)
     }
   } finally {
-    if (upstreamBillingRateAbortController === controller) upstreamBillingRateAbortController = null
-    upstreamBillingRateRefreshing.value = false
+    if (upstreamBillingRateAbortController === controller) {
+      upstreamBillingRateAbortController = null
+      upstreamBillingRateRefreshing.value = false
+    }
   }
 }
 
-const refreshUpstreamBillingSortedList = async (force = false) => {
-  if (!force && sortState.sort_by !== 'upstream_billing_rate') return
-  await refreshUpstreamBillingRates(force)
-}
-
-useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: false })
+useIntervalFn(() => { void refreshUpstreamBillingRates() }, 5 * 60_000, { immediate: true, immediateCallback: false })
 
 let reloadDebounceTimer: ReturnType<typeof setTimeout> | null = null
 const clearPendingReloadDebounce = () => {
@@ -1983,6 +2370,9 @@ watch(loading, (isLoading, wasLoading) => {
     refreshTodayStatsBatch().catch((error) => {
       console.error('Failed to refresh account today stats after table load:', error)
     })
+    refreshCacheStats().catch((error) => {
+      console.error('Failed to refresh account cache stats after table load:', error)
+    })
     refreshTimerSummariesBatch().catch((error) => {
       console.error('Failed to refresh account schedulable timer summaries after table load:', error)
     })
@@ -2038,6 +2428,34 @@ const inAutoRefreshSilentWindow = () => {
   return Date.now() < autoRefreshSilentUntil.value
 }
 
+const buildUpstreamBillingRefreshKey = (row: Account) => {
+  const probe = row.extra?.upstream_billing_probe as (UpstreamBillingProbeSnapshot & { error_code?: string }) | undefined
+  const bal = probe?.balance as (NonNullable<UpstreamBillingProbeSnapshot['balance']> & { retry_count?: number }) | undefined
+  const alertState = row.extra?.upstream_balance_alert_state
+  const balPause = row.extra?.upstream_balance_pause
+  const ratePause = row.extra?.upstream_rate_guard_pause
+  return [
+    row.rate_multiplier ?? '',
+    probe?.status ?? '',
+    probe?.received_at ?? '',
+    probe?.last_attempt_at ?? '',
+    probe?.error_code ?? probe?.last_error ?? '',
+    probe?.synced_rate_multiplier ?? '',
+    probe?.rate_sync_rejected_reason ?? '',
+    bal?.status ?? '',
+    bal?.received_at ?? '',
+    bal?.last_attempt_at ?? '',
+    bal?.last_error ?? '',
+    bal?.retry_count ?? '',
+    bal?.data?.remaining ?? '',
+    bal?.data?.wallet_balance ?? '',
+    alertState?.alerting ?? '',
+    alertState?.last_notified_at ?? '',
+    balPause?.at ?? '',
+    ratePause?.at ?? ''
+  ].join('|')
+}
+
 const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
   return (
     current.updated_at !== next.updated_at ||
@@ -2050,7 +2468,8 @@ const shouldReplaceAutoRefreshRow = (current: Account, next: Account) => {
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
     buildOpenAIUsageRefreshKey(current) !== buildOpenAIUsageRefreshKey(next) ||
-    buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
+    buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next) ||
+    buildUpstreamBillingRefreshKey(current) !== buildUpstreamBillingRefreshKey(next)
   )
 }
 
@@ -2130,7 +2549,7 @@ const refreshAccountsIncrementally = async () => {
     }
     upstreamBillingNow.value = Date.now()
 
-    await Promise.all([refreshTodayStatsBatch(), refreshTimerSummariesBatch()])
+    await Promise.all([refreshTodayStatsBatch(), refreshCacheStats(), refreshTimerSummariesBatch()])
   } catch (error) {
     console.error('Auto refresh failed:', error)
   } finally {
@@ -2470,7 +2889,7 @@ function getAntigravityTierColor(row: any): BadgeProps['color'] {
 
 // All available columns
 const allColumns = computed(() => {
-  const c = [
+  const c: Array<{ key: string; label: string; sortable: boolean; class?: string }> = [
     { key: 'select', label: '', sortable: false },
     { key: 'name', label: t('admin.accounts.columns.name'), sortable: true },
     { key: 'id', label: t('admin.accounts.columns.id'), sortable: true },
@@ -2478,6 +2897,7 @@ const allColumns = computed(() => {
     { key: 'capacity', label: t('admin.accounts.columns.capacity'), sortable: false },
     { key: 'status', label: t('admin.accounts.columns.status'), sortable: true },
     { key: 'schedulable', label: t('admin.accounts.columns.schedulable'), sortable: true },
+    { key: 'cache_rate', label: t('admin.accounts.columns.cacheRate'), sortable: false },
     { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: false }
   ]
   if (!authStore.isSimpleMode) {
@@ -2490,8 +2910,7 @@ const allColumns = computed(() => {
     { key: 'scheduler_score', label: t('admin.accounts.columns.schedulerScore'), sortable: false },
     { key: 'rate_multiplier', label: t('admin.accounts.columns.billingRateMultiplier'), sortable: true },
     { key: 'upstream_billing_rate', label: t('admin.accounts.columns.upstreamBillingRate'), sortable: true },
-    // Sorting happens on the server, which has no balance sort yet, so this column is not sortable.
-    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: false },
+    { key: 'upstream_balance', label: t('admin.accounts.columns.upstreamBalance'), sortable: true, class: 'text-right' },
     { key: 'last_used_at', label: t('admin.accounts.columns.lastUsed'), sortable: true },
     { key: 'created_at', label: t('admin.accounts.columns.createdAt'), sortable: true },
     { key: 'expires_at', label: t('admin.accounts.columns.expiresAt'), sortable: true },
@@ -2678,6 +3097,36 @@ const consumeAccountEditQuery = () => {
 }
 
 watch(() => route?.query?.account, consumeAccountEditQuery, { immediate: true })
+
+const parseGroupFilterQuery = (query: Record<string, unknown> | undefined): string => {
+  if (!query) return ''
+  const raw = query.group ?? query.group_id
+  const val = Array.isArray(raw) ? raw[0] : raw
+  if (typeof val !== 'string' && typeof val !== 'number') return ''
+  const normalized = String(val).trim()
+  if (normalized === ACCOUNT_UNGROUPED_GROUP_QUERY_VALUE) return normalized
+  const parsed = Number(normalized)
+  return Number.isInteger(parsed) && parsed > 0 ? String(parsed) : ''
+}
+
+const syncGroupFilterFromRoute = (shouldReload: boolean) => {
+  if (!route) return
+  const queryGroup = parseGroupFilterQuery(route.query as Record<string, unknown>)
+  if (!queryGroup || params.group === queryGroup) return
+  params.group = queryGroup
+  resetCacheStatsEtags()
+  if (shouldReload && hasLoadedOnce.value) {
+    void reload()
+  }
+}
+
+syncGroupFilterFromRoute(false)
+watch(
+  () => [route?.query?.group, route?.query?.group_id],
+  () => {
+    syncGroupFilterFromRoute(true)
+  }
+)
 const handleRowMoreIntent = (account: Pick<AccountListItem, 'id'>) => {
   scheduleAccountDetailPrefetch(account)
   void accountTestModal.preload()
@@ -2947,6 +3396,7 @@ const buildBulkEditFilterSnapshot = () => {
   const rawParams = toRaw(params) as Record<string, unknown>
   const sortOrder: AccountSortOrder = rawParams.sort_order === 'desc' ? 'desc' : 'asc'
   const upstreamHost = typeof rawParams.upstream_host === 'string' ? rawParams.upstream_host : ''
+  const hasUpstreamBalance = Boolean(rawParams.has_upstream_balance)
   return {
     platform: typeof rawParams.platform === 'string' ? rawParams.platform : '',
     type: typeof rawParams.type === 'string' ? rawParams.type : '',
@@ -2955,6 +3405,7 @@ const buildBulkEditFilterSnapshot = () => {
     search: typeof rawParams.search === 'string' ? rawParams.search : '',
     privacy_mode: typeof rawParams.privacy_mode === 'string' ? rawParams.privacy_mode : '',
     ...(upstreamHost ? { upstream_host: upstreamHost } : {}),
+    ...(hasUpstreamBalance ? { has_upstream_balance: true } : {}),
     sort_by: typeof rawParams.sort_by === 'string' ? rawParams.sort_by : '',
     sort_order: sortOrder
   }
@@ -2999,10 +3450,140 @@ const toggleCollapseAllUpstreamGroups = () => {
   }
 }
 
+const updateStatusInList = (accountIds: number[], status: 'active' | 'inactive') => {
+  if (accountIds.length === 0) return
+  invalidateViewCache('admin:accounts')
+  invalidateViewCache('admin:dashboard:init')
+  bumpListMutationEpoch()
+  const idSet = new Set(accountIds)
+  accounts.value = accounts.value.map((account) =>
+    idSet.has(account.id) ? ({ ...account, status } as Account) : account
+  )
+}
+
+type UpstreamGroupBatchAction = 'enable' | 'disable' | 'enable_schedulable' | 'disable_schedulable'
+
+const handleUpstreamGroupBatchAction = async (
+  group: UpstreamAccountGroup<AccountListItem>,
+  action: UpstreamGroupBatchAction
+) => {
+  if (!authStore.isAdmin || authStore.isAdminObserver) return
+  const accountIds = group.accounts.map((acc) => acc.id)
+  if (!accountIds.length) return
+  const host = group.isDefault ? t('admin.accounts.upstreamGrouping.defaultHost') : group.host
+  const count = accountIds.length
+  const confirmKeyMap: Record<UpstreamGroupBatchAction, string> = {
+    enable: 'admin.accounts.upstreamGrouping.confirmEnableMessage',
+    disable: 'admin.accounts.upstreamGrouping.confirmDisableMessage',
+    enable_schedulable: 'admin.accounts.upstreamGrouping.confirmEnableSchedulableMessage',
+    disable_schedulable: 'admin.accounts.upstreamGrouping.confirmDisableSchedulableMessage'
+  }
+  const confirmed = await confirm(t(confirmKeyMap[action], { host, count }))
+  if (!confirmed) return
+
+  const isSchedulableAction = action === 'enable_schedulable' || action === 'disable_schedulable'
+  const updates: Record<string, unknown> = isSchedulableAction
+    ? { schedulable: action === 'enable_schedulable' }
+    : { status: action === 'enable' ? 'active' : 'inactive' }
+
+  try {
+    const result = await adminAPI.accounts.bulkUpdate(accountIds, updates)
+    invalidateViewCache('admin:accounts')
+    invalidateViewCache('admin:dashboard:init')
+    if (isSchedulableAction) {
+      timerRefreshKey.value++
+      void refreshTimerSummariesBatch()
+    }
+    const { successIds, successCount, failedCount, hasIds, hasCounts } =
+      normalizeBulkSchedulableResult(result, accountIds)
+    if (!hasIds && !hasCounts) {
+      appStore.showError(t('admin.accounts.bulkSchedulableResultUnknown'))
+      void load().catch((error) => {
+        console.error('Failed to refresh accounts:', error)
+      })
+      return
+    }
+    if (successIds.length > 0) {
+      if (isSchedulableAction) {
+        updateSchedulableInList(successIds, action === 'enable_schedulable')
+      } else {
+        updateStatusInList(successIds, action === 'enable' ? 'active' : 'inactive')
+      }
+    }
+    if (successCount > 0 && failedCount === 0) {
+      if (isSchedulableAction) {
+        appStore.showSuccess(
+          action === 'enable_schedulable'
+            ? t('admin.accounts.bulkSchedulableEnabled', { count: successCount })
+            : t('admin.accounts.bulkSchedulableDisabled', { count: successCount })
+        )
+      } else {
+        appStore.showSuccess(
+          action === 'enable'
+            ? t('admin.accounts.upstreamGrouping.bulkStatusEnabled', { count: successCount })
+            : t('admin.accounts.upstreamGrouping.bulkStatusDisabled', { count: successCount })
+        )
+      }
+    }
+    if (failedCount > 0) {
+      appStore.showError(
+        isSchedulableAction
+          ? t('admin.accounts.bulkSchedulablePartial', { success: successCount, failed: failedCount })
+          : t('admin.accounts.upstreamGrouping.bulkStatusPartial', { success: successCount, failed: failedCount })
+      )
+    }
+  } catch (error) {
+    console.error('Failed to run upstream group batch action:', error)
+    appStore.showError(t('common.error'))
+  }
+}
+
+const getUpstreamGroupActionItems = (group: UpstreamAccountGroup<AccountListItem>) => [
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableAll'),
+      icon: 'i-lucide-circle-check',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableAll'),
+      icon: 'i-lucide-ban',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable')
+      }
+    }
+  ],
+  [
+    {
+      label: t('admin.accounts.upstreamGrouping.enableSchedulableAll'),
+      icon: 'i-lucide-play',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'enable_schedulable')
+      }
+    },
+    {
+      label: t('admin.accounts.upstreamGrouping.disableSchedulableAll'),
+      icon: 'i-lucide-pause',
+      onSelect: () => {
+        void handleUpstreamGroupBatchAction(group, 'disable_schedulable')
+      }
+    }
+  ]
+]
+
 const handleFiltersUpdate = (newFilters: Record<string, unknown>) => {
+  const prevGroup = params.group
   Object.assign(params, newFilters)
   if (!(params as Record<string, unknown>).upstream_host) {
     delete (params as Record<string, unknown>).upstream_host
+  }
+  if (!(params as Record<string, unknown>).has_upstream_balance) {
+    delete (params as Record<string, unknown>).has_upstream_balance
+  }
+  if (params.group !== prevGroup) {
+    resetCacheStatsEtags()
   }
 }
 
@@ -3256,7 +3837,7 @@ const patchUpstreamBillingSnapshot = (accountID: number, snapshot: UpstreamBilli
   })
 }
 const refreshAccountsAfterUpstreamBillingProbe = async () => {
-  await refreshUpstreamBillingSortedList(true)
+  await refreshUpstreamBillingRates(true)
 }
 const handleProbeUpstreamBilling = async (account: Account) => {
   if (probingUpstreamBilling.has(account.id)) return
@@ -3710,6 +4291,14 @@ onMounted(async () => {
     console.error('Failed to load groups:', groupsResult.reason)
   }
   window.addEventListener('scroll', handleScroll, true)
+  if (typeof document !== 'undefined') {
+    accountsVisibilityChangeListener = () => {
+      if (!document.hidden) {
+        upstreamBillingNow.value = Date.now()
+      }
+    }
+    document.addEventListener('visibilitychange', accountsVisibilityChangeListener)
+  }
   idleAccountModalsPrewarm.start()
 
   if (autoRefreshEnabled.value) {
@@ -3730,12 +4319,17 @@ onUnmounted(() => {
   }
   idleAccountModalsPrewarm.cancel()
   upstreamBillingRateAbortController?.abort()
+  cacheStatsAbortController?.abort()
   if (usageBatchFlushTimer !== null) {
     clearTimeout(usageBatchFlushTimer)
     usageBatchFlushTimer = null
   }
   pendingUsageBatchIds.clear()
   window.removeEventListener('scroll', handleScroll, true)
+  if (accountsVisibilityChangeListener && typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', accountsVisibilityChangeListener)
+    accountsVisibilityChangeListener = null
+  }
   if (desktopViewportMediaQuery && desktopViewportListener) {
     if (typeof desktopViewportMediaQuery.removeEventListener === 'function') {
       desktopViewportMediaQuery.removeEventListener('change', desktopViewportListener)
@@ -3749,11 +4343,32 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* Keep the expanded filter tray and table seated snugly beneath the teleported toolbar. */
+:global(.console-frame .signal-main:has(> .accounts-workspace)) {
+  padding-top: 12px;
+}
+
+@media (max-width: 639px) {
+  :global(.console-frame .signal-main:has(> .accounts-workspace)) {
+    padding-top: 10px;
+  }
+}
+
 .accounts-workspace {
   width: 100%;
   max-width: none;
   min-width: 0;
   gap: 12px;
+}
+
+/* Collapse empty teleported header/filter wrappers so TablePageLayout never inserts a ghost gap. */
+.accounts-workspace :deep(.layout-section-fixed:first-child:not(:has(*))),
+.accounts-workspace :deep(.layout-section-fixed:has(> .account-table-filters--idle):not(:has(> :not(.account-table-filters)))) {
+  display: none;
+}
+
+.accounts-workspace :deep(.account-table-filters--idle + *) {
+  margin-top: 0;
 }
 
 .accounts-workspace :deep(.layout-section-scrollable),

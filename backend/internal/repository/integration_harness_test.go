@@ -16,15 +16,11 @@ import (
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
-	_ "github.com/Wei-Shaw/sub2api/ent/runtime"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
-	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 	_ "github.com/lib/pq"
 	redisclient "github.com/redis/go-redis/v9"
+	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 )
@@ -118,7 +114,7 @@ func TestMain(m *testing.M) {
 	}
 
 	// 创建 ent client 用于集成测试
-	drv := entsql.OpenDB(dialect.Postgres, integrationDB)
+	drv := dbent.OpenDB(dbent.DialectPostgres, integrationDB)
 	integrationEntClient = dbent.NewClient(dbent.Driver(drv))
 
 	redisHost, err := redisContainer.Host(ctx)
@@ -166,7 +162,7 @@ func runWithExternalPostgres(ctx context.Context, m *testing.M, dsn string) int 
 	}
 	integrationDSN = dsn
 	integrationDB = db
-	integrationEntClient = dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	integrationEntClient = dbent.NewClient(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, db)))
 	defer func() { _ = integrationEntClient.Close() }()
 	if addr := strings.TrimSpace(os.Getenv(externalRedisAddrEnv)); addr != "" {
 		integrationRedis = redisclient.NewClient(&redisclient.Options{Addr: addr})

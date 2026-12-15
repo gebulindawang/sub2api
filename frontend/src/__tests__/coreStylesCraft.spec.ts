@@ -467,4 +467,31 @@ describe('M1 Core CSS & Stylesheet Craft Invariants', () => {
       expect(compiled.code).not.toMatch(/^\.dark\s*\{/m)
     }
   })
+
+  it('prevents bottom-inset corner kinks on payment options and preserves concentric squircle radii', () => {
+    const paymentView = readCss('src/views/user/PaymentView.vue')
+    const accountCss = readCss('src/styles/console-account.css')
+    const channelCss = readCss('src/views/user/channel-signal.css')
+
+    expect(studioCss).not.toContain('box-shadow: inset 0 -2px')
+    expect(paymentView).not.toContain('box-shadow: inset 0 -2px')
+    expect(accountCss).not.toMatch(/\.rounded-xl\s*\{[^}]*border-radius:\s*6px/)
+    expect(channelCss).not.toMatch(/\[class\*='rounded-2xl'\]\s*\{[^}]*border-radius:\s*6px/)
+    expect(styleCss).toContain('.base-dialog-panel')
+    expect(styleCss).toContain('.v3-timeline-tooltip')
+  })
+
+  it('keeps tabular-nums inheriting into form controls and avoids duplicate base border-color or keyframes', () => {
+    const compatCss = readCss('src/styles/tailwind-v3-compat.css')
+    expect(compatCss).not.toMatch(/font-variant\s*:\s*revert-layer/)
+    expect(compatCss).toContain('--color-slate-50: #f8fafc;')
+
+    expect(styleCss).not.toContain('border-color: var(--color-gray-200, currentcolor);')
+    expect(styleCss).toContain('border-color: var(--ui-border);')
+    expect(styleCss).not.toContain('@keyframes fadeIn')
+    expect(styleCss).not.toContain('@keyframes scaleIn')
+    expect(styleCss).not.toContain('@keyframes shimmer')
+    expect(styleCss).toContain('--animate-scale-in: scale-in 0.2s ease-out;')
+    expect(studioCss).toContain(".console-signal [data-slot='root']:is(.rounded-lg, .rounded-xl).ring.bg-default")
+  })
 })

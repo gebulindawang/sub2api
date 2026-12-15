@@ -1356,6 +1356,17 @@ const (
 	ImageConcurrencyOverflowModeWait   = "wait"
 )
 
+const (
+	OpenAICapacityShedLongRetryAfterPolicySwitch = "switch"
+	OpenAICapacityShedLongRetryAfterPolicyRetry  = "retry"
+)
+
+const (
+	StreamPreHeaderKeepaliveModeDefault  = "default"
+	StreamPreHeaderKeepaliveModeEnabled  = "enabled"
+	StreamPreHeaderKeepaliveModeDisabled = "disabled"
+)
+
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
 	APIKeyQueue                      APIKeyQueueConfig `mapstructure:"api_key_queue"`
@@ -1367,6 +1378,8 @@ type GatewayConfig struct {
 	// OpenAI/Codex 请求可能在上游排队较久；默认不使用通用响应头超时截断。
 	OpenAIResponseHeaderTimeout         int  `mapstructure:"openai_response_header_timeout"`
 	DisableOpenAITransportErrorCooldown bool `mapstructure:"disable_openai_transport_error_cooldown"`
+	// OpenAICapacityShedLongRetryAfterPolicy controls non-pool OpenAI capacity-shed 503s with Retry-After over 8 seconds.
+	OpenAICapacityShedLongRetryAfterPolicy string `mapstructure:"openai_capacity_shed_long_retry_after_policy"`
 	// GrokResponseHeaderTimeout bounds the pre-first-byte wait for xAI/Grok.
 	// A zero value uses the provider-safe default instead of the generic gateway timeout.
 	GrokResponseHeaderTimeout int `mapstructure:"grok_response_header_timeout"`
@@ -1505,8 +1518,13 @@ type GatewayConfig struct {
 	// 超过此时间未使用的客户端会被标记为可回收
 	// 建议值：根据用户访问频率设置，一般 10-30 分钟
 	ClientIdleTTLSeconds int `mapstructure:"client_idle_ttl_seconds"`
+	// UpstreamRequestGzipAuto: 自动探测并开启上游请求体 gzip 压缩（默认 true）。
+	// 对可重放的大 JSON 请求按 origin（scheme://host:port）自动试探一次 gzip：
+	// 上游接受后按长 TTL 缓存为支持；若上游拒绝或解码失败，同请求透明回退明文并负缓存，
+	// 无需逐个上游手动配置白名单。设为 false 可退回仅对 UpstreamRequestGzipHosts 启用。
+	UpstreamRequestGzipAuto bool `mapstructure:"upstream_request_gzip_auto"`
 	// UpstreamRequestGzipHosts: 允许发送 Content-Encoding: gzip 压缩 JSON 请求体的上游主机白名单
-	// 每项支持精确 "host:port" 或裸主机名/IP；默认为空（按需显式启用）。
+	// 每项支持精确 "scheme://host[:port]"、"host:port" 或裸主机名/IP；白名单主机优先启用。
 	UpstreamRequestGzipHosts []string `mapstructure:"upstream_request_gzip_hosts"`
 	// UpstreamRequestGzipMinBytes: 触发上游请求体 gzip 压缩的最小字节阈值（默认 4096 字节，设为 0 时回退默认 4096 字节）
 	UpstreamRequestGzipMinBytes int `mapstructure:"upstream_request_gzip_min_bytes"`
@@ -1520,8 +1538,18 @@ type GatewayConfig struct {
 
 	// StreamDataIntervalTimeout: 流数据间隔超时（秒），0表示禁用
 	StreamDataIntervalTimeout int `mapstructure:"stream_data_interval_timeout"`
+	// NonStreamClientDisconnectTimeout: 非流式请求客户端断开后继续等待上游完成并计费的上限（秒），
+	// 0 表示不等待（客户端断开即取消上游请求）。仅 Anthropic 网关入口生效。
+	NonStreamClientDisconnectTimeout int `mapstructure:"non_stream_client_disconnect_timeout"`
 	// StreamKeepaliveInterval: 流式 keepalive 间隔（秒），0表示禁用
 	StreamKeepaliveInterval int `mapstructure:"stream_keepalive_interval"`
+	// StreamPreHeaderKeepaliveMode: 上游响应头到达前的 SSE 预保活策略（default / enabled / disabled）
+	//   - default：保持各协议默认行为（OpenAI Responses/Chat 启用；Anthropic Messages / Gemini Native 门控至上游返回 200）
+	//   - enabled：所有支持的流式协议启用响应头前保活（提交后错误降级为对应协议 SSE 错误事件）
+	//   - disabled：所有普通流式入口均等待上游响应头到达后再提交响应（不影响流式正文阶段保活）
+	StreamPreHeaderKeepaliveMode string `mapstructure:"stream_pre_header_keepalive_mode"`
+	// StreamPreHeaderKeepaliveDelay: 响应头前首拍保活延迟（秒）；0 表示沿用 stream_keepalive_interval，取值 0 或 1-60
+	StreamPreHeaderKeepaliveDelay int `mapstructure:"stream_pre_header_keepalive_delay"`
 	// ImageStreamDataIntervalTimeout: 图片流数据间隔超时（秒），0表示禁用
 	ImageStreamDataIntervalTimeout int `mapstructure:"image_stream_data_interval_timeout"`
 	// ImageStreamKeepaliveInterval: 图片流式 keepalive 间隔（秒），0表示禁用
@@ -1605,8 +1633,8 @@ type AccountCircuitBreakerConfig struct {
 	MinRequests int `mapstructure:"min_requests"`
 	// CooldownSeconds 熔断后临时不可调度的秒数。
 	CooldownSeconds int `mapstructure:"cooldown_seconds"`
-	// BackoffEnabled 打开后，同一账号在窗口内连续再次熔断时冷却时间按 2 倍递增，
-	// 上限 MaxCooldownSeconds。默认关闭（每次都是 CooldownSeconds）。
+	// BackoffEnabled 打开后，同一账号在窗口内连续再次熔断时冷却时间按 2 倍递增
+	// （最多 2^4 倍并封顶 MaxCooldownSeconds）。默认开启（MaxCooldownSeconds=900s / 15m）。
 	BackoffEnabled     bool `mapstructure:"backoff_enabled"`
 	MaxCooldownSeconds int  `mapstructure:"max_cooldown_seconds"`
 	// ValveMinAccounts 是安全阀的参与账号门槛：同一平台参与统计的账号（含本账号、含 1 分钟内已被熔断的）
@@ -3172,6 +3200,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.gemini_cached_content_max_ttl_seconds", 86400)
 	viper.SetDefault("gateway.openai_response_header_timeout", 0)
 	viper.SetDefault("gateway.disable_openai_transport_error_cooldown", false)
+	viper.SetDefault("gateway.openai_capacity_shed_long_retry_after_policy", OpenAICapacityShedLongRetryAfterPolicySwitch)
 	viper.SetDefault("gateway.grok_response_header_timeout", 120)
 	viper.SetDefault("gateway.openai_first_output_timeout_seconds", 0)
 	viper.SetDefault("gateway.openai_high_effort_first_output_timeout_seconds", 0)
@@ -3186,8 +3215,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.account_circuit_breaker.error_rate", 0.95)
 	viper.SetDefault("gateway.account_circuit_breaker.min_requests", 20)
 	viper.SetDefault("gateway.account_circuit_breaker.cooldown_seconds", 60)
-	viper.SetDefault("gateway.account_circuit_breaker.backoff_enabled", false)
-	viper.SetDefault("gateway.account_circuit_breaker.max_cooldown_seconds", 300)
+	viper.SetDefault("gateway.account_circuit_breaker.backoff_enabled", true)
+	viper.SetDefault("gateway.account_circuit_breaker.max_cooldown_seconds", 900)
 	viper.SetDefault("gateway.account_circuit_breaker.valve_min_accounts", 3)
 	viper.SetDefault("gateway.account_circuit_breaker.fast_trip_min_requests", 100)
 	viper.SetDefault("gateway.retry_guard.max_attempts", 30)
@@ -3326,11 +3355,15 @@ func setDefaults() {
 	viper.SetDefault("gateway.idle_conn_timeout_seconds", 45) // 空闲连接超时（秒，严格小于上游常见 60–65s 空闲断连阈值）
 	viper.SetDefault("gateway.max_upstream_clients", 5000)
 	viper.SetDefault("gateway.client_idle_ttl_seconds", 900)
+	viper.SetDefault("gateway.upstream_request_gzip_auto", true)
 	viper.SetDefault("gateway.upstream_request_gzip_hosts", []string{})
 	viper.SetDefault("gateway.upstream_request_gzip_min_bytes", 4096)
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)
+	viper.SetDefault("gateway.non_stream_client_disconnect_timeout", 1800)
 	viper.SetDefault("gateway.stream_keepalive_interval", 10)
+	viper.SetDefault("gateway.stream_pre_header_keepalive_mode", StreamPreHeaderKeepaliveModeDefault)
+	viper.SetDefault("gateway.stream_pre_header_keepalive_delay", 0)
 	viper.SetDefault("gateway.image_stream_data_interval_timeout", 900)
 	viper.SetDefault("gateway.image_stream_keepalive_interval", 10)
 	viper.SetDefault("gateway.image_nonstream_keepalive_interval", 0)
@@ -4318,6 +4351,15 @@ func (c *Config) Validate() error {
 	if c.Gateway.OpenAIResponseHeaderTimeout < 0 {
 		return fmt.Errorf("gateway.openai_response_header_timeout must be non-negative")
 	}
+	if strings.TrimSpace(c.Gateway.OpenAICapacityShedLongRetryAfterPolicy) == "" {
+		c.Gateway.OpenAICapacityShedLongRetryAfterPolicy = OpenAICapacityShedLongRetryAfterPolicySwitch
+	}
+	switch c.Gateway.OpenAICapacityShedLongRetryAfterPolicy {
+	case OpenAICapacityShedLongRetryAfterPolicySwitch, OpenAICapacityShedLongRetryAfterPolicyRetry:
+	default:
+		return fmt.Errorf("gateway.openai_capacity_shed_long_retry_after_policy must be one of: %s/%s",
+			OpenAICapacityShedLongRetryAfterPolicySwitch, OpenAICapacityShedLongRetryAfterPolicyRetry)
+	}
 	if c.Gateway.GrokResponseHeaderTimeout < 0 || c.Gateway.GrokResponseHeaderTimeout > 1800 {
 		return fmt.Errorf("gateway.grok_response_header_timeout must be between 0-1800 seconds")
 	}
@@ -4389,12 +4431,33 @@ func (c *Config) Validate() error {
 		(c.Gateway.StreamDataIntervalTimeout < 30 || c.Gateway.StreamDataIntervalTimeout > 3600) {
 		return fmt.Errorf("gateway.stream_data_interval_timeout must be 0 or between 30-3600 seconds")
 	}
+	if c.Gateway.NonStreamClientDisconnectTimeout < 0 {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be non-negative")
+	}
+	if c.Gateway.NonStreamClientDisconnectTimeout != 0 &&
+		(c.Gateway.NonStreamClientDisconnectTimeout < 30 || c.Gateway.NonStreamClientDisconnectTimeout > 3600) {
+		return fmt.Errorf("gateway.non_stream_client_disconnect_timeout must be 0 or between 30-3600 seconds")
+	}
 	if c.Gateway.StreamKeepaliveInterval < 0 {
 		return fmt.Errorf("gateway.stream_keepalive_interval must be non-negative")
 	}
 	if c.Gateway.StreamKeepaliveInterval != 0 &&
 		(c.Gateway.StreamKeepaliveInterval < 5 || c.Gateway.StreamKeepaliveInterval > 30) {
 		return fmt.Errorf("gateway.stream_keepalive_interval must be 0 or between 5-30 seconds")
+	}
+	c.Gateway.StreamPreHeaderKeepaliveMode = strings.ToLower(strings.TrimSpace(c.Gateway.StreamPreHeaderKeepaliveMode))
+	switch c.Gateway.StreamPreHeaderKeepaliveMode {
+	case "", StreamPreHeaderKeepaliveModeDefault, StreamPreHeaderKeepaliveModeEnabled, StreamPreHeaderKeepaliveModeDisabled:
+	default:
+		return fmt.Errorf("gateway.stream_pre_header_keepalive_mode must be one of %q, %q, %q",
+			StreamPreHeaderKeepaliveModeDefault, StreamPreHeaderKeepaliveModeEnabled, StreamPreHeaderKeepaliveModeDisabled)
+	}
+	if c.Gateway.StreamPreHeaderKeepaliveDelay < 0 {
+		return fmt.Errorf("gateway.stream_pre_header_keepalive_delay must be non-negative")
+	}
+	if c.Gateway.StreamPreHeaderKeepaliveDelay != 0 &&
+		(c.Gateway.StreamPreHeaderKeepaliveDelay < 1 || c.Gateway.StreamPreHeaderKeepaliveDelay > 60) {
+		return fmt.Errorf("gateway.stream_pre_header_keepalive_delay must be 0 or between 1-60 seconds")
 	}
 	if c.Gateway.ImageStreamDataIntervalTimeout < 0 {
 		return fmt.Errorf("gateway.image_stream_data_interval_timeout must be non-negative")

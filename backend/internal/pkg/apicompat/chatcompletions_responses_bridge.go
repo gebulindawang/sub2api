@@ -30,6 +30,10 @@ type ResponsesToChatOptions struct {
 	// PreservePromptCacheOptions forwards Kimi-compatible prompt_cache_options
 	// (or derives it from top-level cache_control.ttl) onto Chat Completions.
 	PreservePromptCacheOptions bool
+	// UseMaxTokens maps Responses max_output_tokens onto Chat Completions
+	// max_tokens instead of max_completion_tokens for upstreams (such as
+	// DeepSeek) that silently ignore max_completion_tokens.
+	UseMaxTokens bool
 	// ReasoningContentByID looks up the cached reasoning text for a reasoning
 	// item id. Codex histories may carry reasoning items with no plaintext
 	// summary (empty summary + opaque encrypted_content, e.g. after remote
@@ -62,14 +66,18 @@ func ResponsesToChatCompletionsRequestWithOptions(req *ResponsesRequest, opts *R
 	}
 
 	out := &ChatCompletionsRequest{
-		Model:               req.Model,
-		Messages:            messages,
-		MaxCompletionTokens: req.MaxOutputTokens,
-		Temperature:         req.Temperature,
-		TopP:                req.TopP,
-		Stream:              req.Stream,
-		ServiceTier:         req.ServiceTier,
-		ParallelToolCalls:   req.ParallelToolCalls,
+		Model:             req.Model,
+		Messages:          messages,
+		Temperature:       req.Temperature,
+		TopP:              req.TopP,
+		Stream:            req.Stream,
+		ServiceTier:       req.ServiceTier,
+		ParallelToolCalls: req.ParallelToolCalls,
+	}
+	if opts != nil && opts.UseMaxTokens {
+		out.MaxTokens = req.MaxOutputTokens
+	} else {
+		out.MaxCompletionTokens = req.MaxOutputTokens
 	}
 	if req.Reasoning != nil {
 		out.ReasoningEffort = req.Reasoning.Effort
@@ -1140,6 +1148,14 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 				Type:     "video_url",
 				VideoURL: &ChatVideoURL{URL: videoURL},
 			})
+		case "input_audio", "audio_url":
+			if chatAudio := responsesAudioPartToChat(part); chatAudio != nil {
+				hasNonText = true
+				chatParts = append(chatParts, ChatContentPart{
+					Type:       "input_audio",
+					InputAudio: chatAudio,
+				})
+			}
 		}
 	}
 
@@ -1181,9 +1197,128 @@ func chatContentFromSingleResponsesPart(partType string, part map[string]json.Ra
 			Type:     "video_url",
 			VideoURL: &ChatVideoURL{URL: videoURL},
 		}})
+	case "input_audio", "audio_url":
+		chatAudio := responsesAudioPartToChat(part)
+		if chatAudio == nil {
+			return json.Marshal("")
+		}
+		return json.Marshal([]ChatContentPart{{
+			Type:       "input_audio",
+			InputAudio: chatAudio,
+		}})
 	default:
 		return json.Marshal(rawString(part["text"]))
 	}
+}
+
+func responsesAudioPartToChat(part map[string]json.RawMessage) *ChatInputAudio {
+	audioURL := rawString(part["audio_url"])
+	if audioURL == "" {
+		audioURL = rawNestedString(part["audio_url"], "url")
+	}
+	if data, format, ok := ParseAudioDataURI(audioURL); ok {
+		return &ChatInputAudio{Data: data, Format: format}
+	}
+	if rawInputAudio, exists := part["input_audio"]; exists && len(rawInputAudio) > 0 {
+		var audio ChatInputAudio
+		if err := json.Unmarshal(rawInputAudio, &audio); err == nil && strings.TrimSpace(audio.Data) != "" {
+			if data, format, ok := ParseAudioDataURI(audio.Data); ok {
+				return &ChatInputAudio{Data: data, Format: format}
+			}
+			if strings.TrimSpace(audio.Format) == "" {
+				audio.Format = "wav"
+			}
+			return &audio
+		}
+	}
+	return nil
+}
+
+func audioFormatToMIME(format string) string {
+	f := strings.ToLower(strings.TrimSpace(format))
+	switch f {
+	case "", "wav", "wave":
+		return "audio/wav"
+	case "mp3", "mpeg":
+		return "audio/mpeg"
+	case "ogg":
+		return "audio/ogg"
+	case "flac":
+		return "audio/flac"
+	case "m4a", "mp4":
+		return "audio/mp4"
+	case "webm":
+		return "audio/webm"
+	case "aac":
+		return "audio/aac"
+	case "opus":
+		return "audio/opus"
+	case "pcm", "pcm16":
+		return "audio/pcm"
+	default:
+		if strings.HasPrefix(f, "audio/") {
+			return f
+		}
+		return "audio/" + f
+	}
+}
+
+func audioMIMEToFormat(mime string) string {
+	m := strings.ToLower(strings.TrimSpace(mime))
+	if semi := strings.IndexByte(m, ';'); semi >= 0 {
+		m = strings.TrimSpace(m[:semi])
+	}
+	switch m {
+	case "audio/mpeg", "audio/mp3":
+		return "mp3"
+	case "audio/wav", "audio/x-wav", "audio/wave":
+		return "wav"
+	case "audio/ogg":
+		return "ogg"
+	case "audio/flac", "audio/x-flac":
+		return "flac"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return "m4a"
+	case "audio/webm":
+		return "webm"
+	case "audio/aac":
+		return "aac"
+	case "audio/opus":
+		return "opus"
+	default:
+		if sub, ok := strings.CutPrefix(m, "audio/"); ok && sub != "" {
+			return sub
+		}
+		return "wav"
+	}
+}
+
+// ParseAudioDataURI parses a base64 audio data URI ("data:audio/<mime>;base64,<data>")
+// into raw base64 payload and canonical Chat Completions audio format.
+func ParseAudioDataURI(raw string) (data, format string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < len("data:audio/;base64,") {
+		return "", "", false
+	}
+	if !strings.EqualFold(trimmed[:5], "data:") {
+		return "", "", false
+	}
+	rest := trimmed[5:]
+	comma := strings.IndexByte(rest, ',')
+	if comma <= 0 {
+		return "", "", false
+	}
+	meta := rest[:comma]
+	payload := strings.TrimSpace(rest[comma+1:])
+	if payload == "" {
+		return "", "", false
+	}
+	lowerMeta := strings.ToLower(meta)
+	if !strings.HasPrefix(lowerMeta, "audio/") || !strings.HasSuffix(lowerMeta, ";base64") {
+		return "", "", false
+	}
+	mime := strings.TrimSuffix(lowerMeta, ";base64")
+	return payload, audioMIMEToFormat(mime), true
 }
 
 // customToolInputSchema 是 custom/freeform 工具降级为 function 工具时的参数 schema。

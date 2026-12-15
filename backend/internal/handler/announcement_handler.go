@@ -7,18 +7,18 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
-	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/announcement"
 	"github.com/gin-gonic/gin"
 )
 
 // AnnouncementHandler handles user announcement operations
 type AnnouncementHandler struct {
-	announcementService *service.AnnouncementService
+	announcementService *announcement.AnnouncementService
 }
 
 // NewAnnouncementHandler creates a new user announcement handler
-func NewAnnouncementHandler(announcementService *service.AnnouncementService) *AnnouncementHandler {
+func NewAnnouncementHandler(announcementService *announcement.AnnouncementService) *AnnouncementHandler {
 	return &AnnouncementHandler{
 		announcementService: announcementService,
 	}
@@ -133,7 +133,7 @@ func (h *AnnouncementHandler) Get(c *gin.Context) {
 		return
 	}
 	if requestWantsEnglish(c) {
-		localized := []service.UserAnnouncement{*item}
+		localized := []announcement.UserAnnouncement{*item}
 		if err := h.announcementService.EnsureEnglishTranslations(c.Request.Context(), localized); err != nil {
 			response.ErrorFrom(c, err)
 			return

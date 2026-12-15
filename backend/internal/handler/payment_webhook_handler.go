@@ -16,6 +16,7 @@ import (
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
+	"github.com/Wei-Shaw/sub2api/internal/service/invoice"
 	"github.com/gin-gonic/gin"
 )
 
@@ -23,7 +24,7 @@ import (
 type PaymentWebhookHandler struct {
 	paymentService *service.PaymentService
 	registry       *payment.Registry
-	invoiceService *service.InvoiceService
+	invoiceService *invoice.InvoiceService
 }
 
 // maxWebhookBodySize is the maximum allowed webhook request body size (1 MB).
@@ -188,6 +189,16 @@ func (h *PaymentWebhookHandler) handleNotify(c *gin.Context, providerKey string)
 			writeSuccessResponse(c, resolvedProviderKey)
 			return
 		}
+		if isWebhookOrderProcessingConflictError(err) {
+			slog.Warn("[Payment Webhook] order is already being processed",
+				"provider", resolvedProviderKey,
+				"outTradeNo", notification.OrderID,
+				"tradeNo", notification.TradeNo,
+				"error", err,
+			)
+			c.String(http.StatusInternalServerError, "handle failed")
+			return
+		}
 		slog.Error("[Payment Webhook] handle notification failed", "provider", resolvedProviderKey, "error", err)
 		c.String(http.StatusInternalServerError, "handle failed")
 		return
@@ -198,6 +209,13 @@ func (h *PaymentWebhookHandler) handleNotify(c *gin.Context, providerKey string)
 
 func isWebhookTerminalAckError(err error) bool {
 	return infraerrors.Reason(err) == "ORDER_SUBSITE_DRIFT_BLOCKED"
+}
+
+func isWebhookOrderProcessingConflictError(err error) bool {
+	if err == nil || infraerrors.Code(err) != http.StatusConflict {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "order is being processed")
 }
 
 // extractOutTradeNo parses the webhook body to find the out_trade_no.

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,21 +77,6 @@ type RedeemCodeRepository interface {
 	ListByUserPaginated(ctx context.Context, userID int64, params pagination.PaginationParams, codeType string) ([]RedeemCode, *pagination.PaginationResult, error)
 	// SumPositiveBalanceByUser returns the total recharged amount (sum of positive balance values) for a user.
 	SumPositiveBalanceByUser(ctx context.Context, userID int64) (float64, error)
-}
-
-// GenerateCodesRequest 生成兑换码请求
-type GenerateCodesRequest struct {
-	Count int     `json:"count"`
-	Value float64 `json:"value"`
-	Type  string  `json:"type"`
-}
-
-// RedeemCodeResponse 兑换码响应
-type RedeemCodeResponse struct {
-	Code      string    `json:"code"`
-	Value     float64   `json:"value"`
-	Status    string    `json:"status"`
-	CreatedAt time.Time `json:"created_at"`
 }
 
 type NullableTimeUpdate struct {
@@ -207,59 +193,6 @@ func (s *RedeemService) GenerateRandomCode() (string, error) {
 	}
 
 	return strings.Join(parts, "-"), nil
-}
-
-// GenerateCodes 批量生成兑换码
-func (s *RedeemService) GenerateCodes(ctx context.Context, req GenerateCodesRequest) ([]RedeemCode, error) {
-	if req.Count <= 0 {
-		return nil, errors.New("count must be greater than 0")
-	}
-
-	// 邀请码类型不需要数值，其他类型需要非零值（支持负数用于退款）
-	if req.Type != RedeemTypeInvitation && req.Value == 0 {
-		return nil, errors.New("value must not be zero")
-	}
-
-	if req.Count > MaxRedeemCodesPerBatch {
-		return nil, fmt.Errorf("cannot generate more than %d codes at once", MaxRedeemCodesPerBatch)
-	}
-
-	codeType := req.Type
-	if codeType == "" {
-		codeType = RedeemTypeBalance
-	}
-
-	// 邀请码类型的 value 设为 0
-	value := req.Value
-	if codeType == RedeemTypeInvitation {
-		value = 0
-	}
-
-	codes := make([]RedeemCode, 0, req.Count)
-	for i := 0; i < req.Count; i++ {
-		code, err := s.GenerateRandomCode()
-		if err != nil {
-			return nil, fmt.Errorf("generate code: %w", err)
-		}
-
-		item := RedeemCode{
-			Code:   code,
-			Type:   codeType,
-			Value:  value,
-			Status: StatusUnused,
-		}
-		// 服务层显式补齐哈希：仓储也会再兜一层，但生成回执与「只落哈希」的
-		// 不变量不应依赖具体仓储实现。
-		item.EnsureCodeHash()
-		codes = append(codes, item)
-	}
-
-	// 批量插入
-	if err := s.redeemRepo.CreateBatch(ctx, codes); err != nil {
-		return nil, fmt.Errorf("create batch codes: %w", err)
-	}
-
-	return codes, nil
 }
 
 // CreateCode creates a redeem code with caller-provided code value.
@@ -715,6 +648,12 @@ func (s *RedeemService) redeem(ctx context.Context, userID int64, code string, r
 	}
 	if redeemCode.Type == RedeemTypeBalance && redeemCode.Value > 0 && redeemCode.SubsiteID == nil && reqSubsiteID == 0 && !isSubsiteUser && !membershipUnknown {
 		s.tryAccrueAffiliateRebateForRedeem(ctx, userID, redeemCode.Value)
+	} else if redeemCode.Type == RedeemTypeBalance && redeemCode.Value > 0 && redeemCode.SubsiteID != nil && *redeemCode.SubsiteID > 0 {
+		// Option A: Balance-funded subsite balance redeem codes in hybrid mode accrue
+		// pure platform-funded baseline invite rebate to the subsite owner subject to
+		// all 3 anti-arbitrage locks (funding_source == 'balance', no upstream inviter,
+		// owner external cash net cap, and Channel B clawback reversal).
+		s.tryAccrueSubsiteOwnerOfflineRebateForRedeem(ctx, *redeemCode.SubsiteID, userID, redeemCode)
 	}
 
 	// 重新获取更新后的兑换码
@@ -756,6 +695,13 @@ func (s *RedeemService) invalidateRedeemCaches(ctx context.Context, userID int64
 		if s.billingCacheService == nil {
 			return
 		}
+	case RedeemTypeSubsiteBonus:
+		if s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
+		}
+		if s.billingCacheService != nil && redeemCode.SubsiteID != nil && *redeemCode.SubsiteID > 0 {
+			_ = s.billingCacheService.InvalidateSubsiteBonusBalance(ctx, *redeemCode.SubsiteID, userID)
+		}
 	case RedeemTypeSubscription:
 		if s.authCacheInvalidator != nil {
 			s.authCacheInvalidator.InvalidateAuthCacheByUserID(ctx, userID)
@@ -795,6 +741,53 @@ func (s *RedeemService) tryAccrueAffiliateRebateForRedeem(ctx context.Context, u
 	}
 	if rebate > 0 {
 		logger.LegacyPrintf("service.redeem", "[Redeem] affiliate rebate accrued %.8f for inviter of user %d", rebate, userID)
+	}
+}
+
+// ParseSubsiteRedeemCodeFundingSource parses the structured funding source tag
+// written by IssueSubsiteRedeemCodesAtomic ("subsite:<id>:fund:<balance|commission>:<ref>").
+// Returns ("", false) fail-closed for missing, mismatched, or legacy unrecognized tags.
+func ParseSubsiteRedeemCodeFundingSource(subsiteID int64, sourceRef string) (string, bool) {
+	if subsiteID <= 0 {
+		return "", false
+	}
+	ref := strings.TrimSpace(sourceRef)
+	balPrefix := fmt.Sprintf("subsite:%d:fund:balance:", subsiteID)
+	if strings.HasPrefix(ref, balPrefix) && strings.TrimSpace(strings.TrimPrefix(ref, balPrefix)) != "" {
+		return "balance", true
+	}
+	commPrefix := fmt.Sprintf("subsite:%d:fund:commission:", subsiteID)
+	if strings.HasPrefix(ref, commPrefix) && strings.TrimSpace(strings.TrimPrefix(ref, commPrefix)) != "" {
+		return "commission", true
+	}
+	return "", false
+}
+
+func (s *RedeemService) tryAccrueSubsiteOwnerOfflineRebateForRedeem(ctx context.Context, subsiteID, userID int64, redeemCode *RedeemCode) {
+	if ctx.Value(ctxKeySkipRedeemAffiliate{}) != nil || redeemCode == nil || redeemCode.ID <= 0 {
+		return
+	}
+	if s.affiliateService == nil || !s.affiliateService.IsEnabled(ctx) {
+		return
+	}
+	fundingSource, ok := ParseSubsiteRedeemCodeFundingSource(subsiteID, redeemCode.SourceRef)
+	if !ok || fundingSource != "balance" {
+		return
+	}
+	res, err := s.affiliateService.AccrueSubsiteOwnerOfflineRebate(ctx, SubsiteOwnerOfflineRebateInput{
+		SubsiteID:     subsiteID,
+		TargetUserID:  userID,
+		FundingSource: fundingSource,
+		SourceType:    SubsiteOwnerRebateSourceRedeemCode,
+		SourceRefID:   strconv.FormatInt(redeemCode.ID, 10),
+		Principal:     decimal.NewFromFloat(redeemCode.Value).Truncate(8),
+	})
+	if err != nil {
+		logger.LegacyPrintf("service.redeem", "[Redeem] subsite owner offline rebate failed for subsite %d user %d code %d: %v", subsiteID, userID, redeemCode.ID, err)
+		return
+	}
+	if res.Applied && res.RebateAmount > 0 {
+		logger.LegacyPrintf("service.redeem", "[Redeem] subsite owner offline rebate accrued %.8f (principal %.8f) for subsite %d user %d code %d", res.RebateAmount, res.RebatedPrincipal, subsiteID, userID, redeemCode.ID)
 	}
 }
 

@@ -210,6 +210,38 @@ func ResolveSubsiteSelfOperatedSnapshot(group *Group, effectiveRate *float64) *S
 	}
 }
 
+// ResolveSubsiteSelfOperatedSnapshotForAPIKey captures immutable self-operated
+// routing and billing policy for apiKey/group at request admission, honoring
+// L2 per-user subsite_user_group_rates overrides when subsiteSvc is available.
+func ResolveSubsiteSelfOperatedSnapshotForAPIKey(
+	ctx context.Context,
+	subsiteSvc *SubsiteService,
+	apiKey *APIKey,
+	group *Group,
+) *SubsiteSelfOperatedSnapshot {
+	if group == nil && apiKey != nil {
+		group = apiKey.Group
+	}
+	if group == nil || !group.IsSelfOperated() {
+		return nil
+	}
+	var effectiveRate *float64
+	if subsiteSvc != nil && apiKey != nil && (apiKey.TeamID == nil || *apiKey.TeamID <= 0) {
+		userID := apiKey.UserID
+		if userID <= 0 && apiKey.User != nil {
+			userID = apiKey.User.ID
+		}
+		if userID > 0 && group.ID > 0 {
+			res := subsiteSvc.ResolveSubsiteRate(ctx, apiKey.User, group, userID, group.ID, group.RateMultiplier)
+			if res.Applied {
+				r := res.EffectiveRate
+				effectiveRate = &r
+			}
+		}
+	}
+	return ResolveSubsiteSelfOperatedSnapshot(group, effectiveRate)
+}
+
 // SubsiteSelfOperatedSnapshotForBilling returns the request-start frozen self-operated
 // snapshot if already present on ctx for the matching group, or resolves it from apiKey.Group.
 func SubsiteSelfOperatedSnapshotForBilling(ctx context.Context, apiKey *APIKey, resolvedRate *float64) *SubsiteSelfOperatedSnapshot {
@@ -230,6 +262,10 @@ func SubsiteSelfOperatedSnapshotForBilling(ctx context.Context, apiKey *APIKey, 
 				copySnap.FundingMode = SubsiteFundingModeBonusOnly
 			} else {
 				copySnap.FundingMode = strings.ToLower(strings.TrimSpace(copySnap.FundingMode))
+			}
+			if copySnap.EffectiveRate == nil && resolvedRate != nil {
+				v := *resolvedRate
+				copySnap.EffectiveRate = &v
 			}
 			return &copySnap
 		}
@@ -293,6 +329,12 @@ type SubsiteSelfOperatedDeleteGroupRepository interface {
 	DeleteForSubsite(ctx context.Context, id, subsiteID int64) error
 }
 
+// SubsiteSelfOperatedSortOrderGroupRepository atomically updates sort_order only on
+// non-deleted groups strictly owned by subsiteID.
+type SubsiteSelfOperatedSortOrderGroupRepository interface {
+	UpdateSortOrdersForSubsite(ctx context.Context, subsiteID int64, updates []GroupSortOrderUpdate) error
+}
+
 // GroupTombstoneOwnerLookup inspects group tenant ownership including soft-deleted rows
 // so callers can prune confirmed same-tenant tombstones without bypassing cross-tenant isolation.
 type GroupTombstoneOwnerLookup interface {
@@ -307,12 +349,13 @@ type AccountTombstoneOwnerLookup interface {
 
 // SubsiteAccountListFilter captures optional read filters for subsite self-operated account queries.
 type SubsiteAccountListFilter struct {
-	Platform     string
-	AccountType  string
-	Status       string
-	Search       string
-	GroupID      int64 // 0 = all, AccountListGroupUngrouped = ungrouped, >0 = verified subsite-owned group ID
-	UpstreamHost string
+	Platform           string
+	AccountType        string
+	Status             string
+	Search             string
+	GroupID            int64 // 0 = all, AccountListGroupUngrouped = ungrouped, >0 = verified subsite-owned group ID
+	UpstreamHost       string
+	HasUpstreamBalance bool
 }
 
 // SubsiteScopedAccountRepository exposes subsite-scoped account queries without modifying AccountRepository.

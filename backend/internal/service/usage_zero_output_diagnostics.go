@@ -257,6 +257,14 @@ func evaluateZeroOutputBillingWaive(in zeroOutputBillingWaiveInput) zeroOutputWa
 		return decision
 
 	default: // ZeroOutputPolicyBillAfterAccepted
+		if usageLog.OpenAIWSMode && in.Snapshot == nil && usageLog.InputTokens > 0 {
+			// Fail closed on WebSocket client disconnects when capture is absent:
+			// without a snapshot we cannot prove upstream had not accepted the turn.
+			decision.WaiveUser = false
+			decision.ClearAccountStatsCost = false
+			decision.WaiveReason = "client_cancel_ws_capture_unavailable"
+			return decision
+		}
 		if progress == zerooutputdiag.UpstreamProgressAccepted {
 			decision.WaiveUser = false
 			decision.ClearAccountStatsCost = false
@@ -377,6 +385,7 @@ type usageLogDiagMetadataInput struct {
 	ClaudeRefusal       bool
 	PolicyRefusalBilled bool
 	CyberBlocked        bool
+	ExtraDiagFlags      int16
 }
 
 // populateUsageLogDiagnosticMetadata stamps DiagFlags, UpstreamStatusCode,
@@ -421,6 +430,7 @@ func populateUsageLogDiagnosticMetadata(in usageLogDiagMetadataInput) {
 	if in.Decision.CancelGuardTriggered {
 		flags |= DiagFlagCancelGuardTriggered
 	}
+	flags |= in.ExtraDiagFlags
 	u.DiagFlags = flags
 
 	if in.Snapshot != nil && in.Snapshot.UpstreamStatus > 0 && in.Snapshot.UpstreamStatus <= 999 {

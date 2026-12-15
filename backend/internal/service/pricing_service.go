@@ -165,6 +165,40 @@ var (
 		Mode:                                "chat",
 		SupportsPromptCaching:               true,
 	}
+	openAIGPT62SolFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:                   1e-6,
+		InputCostPerTokenPriority:           2e-6,
+		OutputCostPerToken:                  5e-6,
+		OutputCostPerTokenPriority:          10e-6,
+		CacheCreationInputTokenCost:         1.25e-6,
+		CacheCreationInputTokenCostPriority: 2.5e-6,
+		CacheReadInputTokenCost:             0.05e-6,
+		CacheReadInputTokenCostPriority:     0.1e-6,
+		LongContextInputTokenThreshold:      272_000,
+		LongContextInputCostMultiplier:      2,
+		LongContextOutputCostMultiplier:     1.5,
+		SupportsServiceTier:                 true,
+		LiteLLMProvider:                     "openai",
+		Mode:                                "chat",
+		SupportsPromptCaching:               true,
+	}
+	openAIGPT62AstraFallbackPricing = &LiteLLMModelPricing{
+		InputCostPerToken:                   8e-6,
+		InputCostPerTokenPriority:           16e-6,
+		OutputCostPerToken:                  40e-6,
+		OutputCostPerTokenPriority:          80e-6,
+		CacheCreationInputTokenCost:         10e-6,
+		CacheCreationInputTokenCostPriority: 20e-6,
+		CacheReadInputTokenCost:             0.4e-6,
+		CacheReadInputTokenCostPriority:     0.8e-6,
+		LongContextInputTokenThreshold:      272_000,
+		LongContextInputCostMultiplier:      2,
+		LongContextOutputCostMultiplier:     1.5,
+		SupportsServiceTier:                 true,
+		LiteLLMProvider:                     "openai",
+		Mode:                                "chat",
+		SupportsPromptCaching:               true,
+	}
 	// Claude Sonnet 5.5: $2/MTok input, $10/MTok output; 5m cache write $2.5/MTok, 1h cache write $4/MTok; cache read $0.1/MTok.
 	claudeSonnet55FallbackPricing = &LiteLLMModelPricing{
 		InputCostPerToken: 2e-6, OutputCostPerToken: 10e-6,
@@ -351,6 +385,8 @@ type PricingService struct {
 	downloadMu             sync.Mutex
 	mu                     sync.RWMutex
 	pricingData            map[string]*LiteLLMModelPricing
+	pricingKeys            []string
+	pricingKeysSourceLen   int
 	baseNameIndex          map[string]*LiteLLMModelPricing
 	baseNameIndexSourceLen int
 	lastUpdated            time.Time
@@ -366,6 +402,8 @@ type PricingService struct {
 	// 按 (model, candidate) 去重 OpenAI image fallback 调试日志，避免高频刷屏。
 	imageFallbackLogged      sync.Map
 	imageFallbackLoggedCount atomic.Int32
+	// catalogDegraded 标记最近一次目录刷新失败或目录为空，供缺失定价守卫 fail-open。
+	catalogDegraded atomic.Bool
 
 	// 停止信号
 	stopCh     chan struct{}
@@ -420,6 +458,7 @@ func (s *PricingService) Initialize() error {
 	if err := s.checkAndUpdatePricing(); err != nil {
 		logger.LegacyPrintf("service.pricing", "[Pricing] Initial load failed, using fallback: %v", err)
 		if err := s.useFallbackPricing(); err != nil {
+			s.catalogDegraded.Store(true)
 			return fmt.Errorf("failed to load pricing data: %w", err)
 		}
 	}
@@ -485,6 +524,7 @@ func (s *PricingService) startUpdateScheduler() {
 			case <-ticker.C:
 				if remoteEnabled {
 					if err := s.syncWithRemote(); err != nil {
+						s.catalogDegraded.Store(true)
 						logger.LegacyPrintf("service.pricing", "[Pricing] Sync failed: %v", err)
 					}
 				}
@@ -582,12 +622,16 @@ func (s *PricingService) syncWithRemote() error {
 
 		s.mu.RLock()
 		localHash := s.localHash
+		hasPricingData := len(s.pricingData) > 0
 		s.mu.RUnlock()
 
 		if localHash == "" || remoteHash != localHash {
 			logger.LegacyPrintf("service.pricing", "[Pricing] Remote hash differs (local=%s remote=%s), downloading new version...",
 				localHash[:min(8, len(localHash))], remoteHash[:min(8, len(remoteHash))])
 			return s.downloadPricingData()
+		}
+		if hasPricingData {
+			s.catalogDegraded.Store(false)
 		}
 		logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Hash check passed, no update needed")
 		return nil
@@ -738,6 +782,7 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		}
 
 		baseNameIndex := s.buildBaseNameIndex(data)
+		pricingKeys := buildSortedPricingKeys(data)
 
 		s.mu.Lock()
 		if s.catalogGen != genBefore {
@@ -749,6 +794,8 @@ func (s *PricingService) reloadCustomPricingLayers() error {
 		}
 		warnDroppedLongContextLadders(s.pricingData, data)
 		s.pricingData = data
+		s.pricingKeys = pricingKeys
+		s.pricingKeysSourceLen = len(data)
 		s.baseNameIndex = baseNameIndex
 		s.baseNameIndexSourceLen = len(data)
 		s.customFilesHash = fingerprint
@@ -872,6 +919,7 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 				s.saveLocalETag(remoteURL, diskDigest, etag)
 			}
 			s.mu.Unlock()
+			s.catalogDegraded.Store(false)
 			_ = os.Chtimes(s.getPricingFilePath(), now, now)
 			logger.LegacyPrintf("service.pricing", "%s", "[Pricing] Remote ETag unchanged (304 Not Modified), skipping download")
 			return nil
@@ -928,11 +976,14 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 	}
 
 	baseNameIndex := s.buildBaseNameIndex(data)
+	pricingKeys := buildSortedPricingKeys(data)
 
 	// 更新内存数据
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, data)
 	s.pricingData = data
+	s.pricingKeys = pricingKeys
+	s.pricingKeysSourceLen = len(data)
 	s.baseNameIndex = baseNameIndex
 	s.baseNameIndexSourceLen = len(data)
 	s.lastUpdated = time.Now()
@@ -947,6 +998,7 @@ func (s *PricingService) downloadPricingDataWithCondition(useETag bool) error {
 	s.customFilesHash = customFilesHash
 	s.resetImageFallbackLogCache()
 	s.mu.Unlock()
+	s.catalogDegraded.Store(len(data) == 0)
 
 	logger.LegacyPrintf("service.pricing", "[Pricing] Downloaded %d models successfully", len(data))
 	return nil
@@ -1498,6 +1550,7 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 	hashStr := hex.EncodeToString(hash[:])
 
 	baseNameIndex := s.buildBaseNameIndex(pricingData)
+	pricingKeys := buildSortedPricingKeys(pricingData)
 
 	var (
 		loadedETag     string
@@ -1512,6 +1565,8 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 	s.mu.Lock()
 	warnDroppedLongContextLadders(s.pricingData, pricingData)
 	s.pricingData = pricingData
+	s.pricingKeys = pricingKeys
+	s.pricingKeysSourceLen = len(pricingData)
 	s.baseNameIndex = baseNameIndex
 	s.baseNameIndexSourceLen = len(pricingData)
 	s.localHash = hashStr
@@ -1535,6 +1590,7 @@ func (s *PricingService) loadPricingDataFromBytes(data []byte, filePath string) 
 		s.lastUpdated = time.Now()
 	}
 	s.mu.Unlock()
+	s.catalogDegraded.Store(len(pricingData) == 0)
 
 	sourceLabel := filePath
 	if sourceLabel == "" {
@@ -1867,7 +1923,8 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	if s.baseNameIndex != nil && s.baseNameIndexSourceLen == len(s.pricingData) {
 		return s.baseNameIndex[baseName]
 	}
-	for key, pricing := range s.pricingData {
+	for _, key := range s.sortedPricingKeysLocked() {
+		pricing := s.pricingData[key]
 		keyBase := s.extractBaseName(strings.ToLower(key))
 		if keyBase == baseName {
 			return pricing
@@ -1875,6 +1932,25 @@ func (s *PricingService) lookupIdentifiedModelPricingLocked(lookupCandidates []s
 	}
 
 	return nil
+}
+
+func buildSortedPricingKeys(data map[string]*LiteLLMModelPricing) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(data))
+	for key := range data {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (s *PricingService) sortedPricingKeysLocked() []string {
+	if len(s.pricingKeys) == len(s.pricingData) && s.pricingKeysSourceLen == len(s.pricingData) {
+		return s.pricingKeys
+	}
+	return buildSortedPricingKeys(s.pricingData)
 }
 
 // buildBaseNameIndex precomputes a deterministic baseName -> pricing index when
@@ -2121,6 +2197,7 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 		name    string   // 系列名称
 		match   []string // 用于将模型归类到此系列的模式（strings.Contains 匹配）
 		pricing []string // 用于在定价数据中查找价格的模式（nil 则复用 match；可包含低版本 fallback）
+		exclude []string // Phase 3 模糊查找时排除的更高子版本（避免 "claude-opus-4" 误命中 "claude-opus-4-5"/"4-6" 等）
 	}
 
 	// Opus 5.5 精确拦截：claude-opus-5-5 含子串 "claude-opus-5"，
@@ -2147,14 +2224,39 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	families := []modelFamily{
 		// Opus 5 与 Opus 4.8 同价（$5/$25 per MTok）。定价数据缺失 claude-opus-5 时
 		// 必须回退到 4.8，否则会掉进 "opus-4" 系列按 $15/$75 计费（3 倍超收）。
-		{name: "opus-5", match: []string{"claude-opus-5"}, pricing: []string{"claude-opus-5", "claude-opus-4-8"}},
+		{
+			name:    "opus-5",
+			match:   []string{"claude-opus-5"},
+			pricing: []string{"claude-opus-5", "claude-opus-4-8"},
+			exclude: []string{"claude-opus-5-5", "claude-opus-5.5", "claude-opus-55"},
+		},
 		{name: "opus-4.8", match: []string{"claude-opus-4-8", "claude-opus-4.8"}, pricing: []string{"claude-opus-4-8", "claude-opus-4.8", "claude-opus-4-7"}},
 		{name: "opus-4.7", match: []string{"claude-opus-4-7", "claude-opus-4.7"}, pricing: []string{"claude-opus-4-7", "claude-opus-4.7", "claude-opus-4-6"}},
 		{name: "opus-4.6", match: []string{"claude-opus-4-6", "claude-opus-4.6"}},
 		{name: "opus-4.5", match: []string{"claude-opus-4-5", "claude-opus-4.5"}},
-		{name: "opus-4", match: []string{"claude-opus-4", "claude-3-opus"}},
+		{
+			name:  "opus-4",
+			match: []string{"claude-opus-4", "claude-3-opus"},
+			exclude: []string{
+				"claude-opus-4-5", "claude-opus-4.5",
+				"claude-opus-4-6", "claude-opus-4.6",
+				"claude-opus-4-7", "claude-opus-4.7",
+				"claude-opus-4-8", "claude-opus-4.8",
+				"claude-opus-4-9", "claude-opus-4.9",
+			},
+		},
+		{name: "sonnet-4.7", match: []string{"claude-sonnet-4-7", "claude-sonnet-4.7"}},
+		{name: "sonnet-4.6", match: []string{"claude-sonnet-4-6", "claude-sonnet-4.6"}},
 		{name: "sonnet-4.5", match: []string{"claude-sonnet-4-5", "claude-sonnet-4.5"}},
-		{name: "sonnet-4", match: []string{"claude-sonnet-4", "claude-3-5-sonnet"}},
+		{
+			name:  "sonnet-4",
+			match: []string{"claude-sonnet-4", "claude-3-5-sonnet"},
+			exclude: []string{
+				"claude-sonnet-4-5", "claude-sonnet-4.5",
+				"claude-sonnet-4-6", "claude-sonnet-4.6",
+				"claude-sonnet-4-7", "claude-sonnet-4.7",
+			},
+		},
 		{name: "sonnet-3.5", match: []string{"claude-3-5-sonnet", "claude-3.5-sonnet"}},
 		{name: "sonnet-3", match: []string{"claude-3-sonnet"}},
 		{name: "haiku-3.5", match: []string{"claude-3-5-haiku", "claude-3.5-haiku"}},
@@ -2197,6 +2299,10 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 			}
 		case strings.Contains(model, "sonnet"):
 			switch {
+			case strings.Contains(model, "4.7") || strings.Contains(model, "4-7"):
+				fallbackName = "sonnet-4.7"
+			case strings.Contains(model, "4.6") || strings.Contains(model, "4-6"):
+				fallbackName = "sonnet-4.6"
 			case strings.Contains(model, "4.5") || strings.Contains(model, "4-5"):
 				fallbackName = "sonnet-4.5"
 			case strings.Contains(model, "3-5") || strings.Contains(model, "3.5"):
@@ -2227,17 +2333,42 @@ func (s *PricingService) matchByModelFamily(model string) *LiteLLMModelPricing {
 	}
 
 	// Phase 3: 在定价数据中查找该系列的价格
+	// 先查精确键，再遍历预排序的确定性键切片（禁止直接 range Go map 导致随机计价），
+	// 并排除同前缀的更高子版本（如 opus-4 禁止落到 opus-4-5/4-6/4-7/4-8）。
 	lookups := matched.pricing
 	if lookups == nil {
 		lookups = matched.match
 	}
+	var sortedKeys []string
 	for _, pattern := range lookups {
-		for key, pricing := range s.pricingData {
-			keyLower := strings.ToLower(key)
-			if strings.Contains(keyLower, pattern) {
-				logger.LegacyPrintf("service.pricing", "[Pricing] Fuzzy matched %s -> %s", model, key)
-				return pricing
+		if pricing, ok := s.pricingData[pattern]; ok && pricing != nil {
+			logger.LegacyPrintf("service.pricing", "[Pricing] Exact family matched %s -> %s", model, pattern)
+			return pricing
+		}
+		if sortedKeys == nil {
+			sortedKeys = s.sortedPricingKeysLocked()
+		}
+		for _, key := range sortedKeys {
+			pricing := s.pricingData[key]
+			if pricing == nil {
+				continue
 			}
+			keyLower := strings.ToLower(key)
+			if !strings.Contains(keyLower, pattern) {
+				continue
+			}
+			excluded := false
+			for _, ex := range matched.exclude {
+				if strings.Contains(keyLower, ex) {
+					excluded = true
+					break
+				}
+			}
+			if excluded {
+				continue
+			}
+			logger.LegacyPrintf("service.pricing", "[Pricing] Fuzzy matched %s -> %s", model, key)
+			return pricing
 		}
 	}
 
@@ -2262,6 +2393,21 @@ func (s *PricingService) matchOpenAIModel(model string) *LiteLLMModelPricing {
 		}
 	}
 
+	if base := openai.GPT63ModelID(model); base != "" {
+		if pricing, ok := s.pricingData[base]; ok {
+			return pricing
+		}
+		return openAIGPT62AstraFallbackPricing // Same published token rates ($8/$40 per 1M).
+	}
+	if base := openai.GPT62ModelID(model); base != "" {
+		if pricing, ok := s.pricingData[base]; ok {
+			return pricing
+		}
+		if base == "gpt-6.2-sol" {
+			return openAIGPT62SolFallbackPricing
+		}
+		return openAIGPT62AstraFallbackPricing
+	}
 	if openai.IsGPT61TerraModelSpelling(model) {
 		if pricing, ok := s.pricingData["gpt-6.1-terra"]; ok {
 			return pricing
@@ -2524,7 +2670,31 @@ func (s *PricingService) GetStatus() map[string]any {
 		"model_count":  len(s.pricingData),
 		"last_updated": s.lastUpdated,
 		"local_hash":   s.localHash[:min(8, len(s.localHash))],
+		"degraded":     s.catalogDegraded.Load() || len(s.pricingData) == 0,
 	}
+}
+
+// IsCatalogDegraded reports whether the pricing catalog is currently empty or
+// failed its most recent refresh (in which case missing-price guards fail-open).
+func (s *PricingService) IsCatalogDegraded() bool {
+	if s == nil {
+		return true
+	}
+	if s.catalogDegraded.Load() {
+		return true
+	}
+	s.mu.RLock()
+	empty := len(s.pricingData) == 0
+	s.mu.RUnlock()
+	return empty
+}
+
+// SetCatalogDegraded overrides the degraded flag (used by tests and recovery probes).
+func (s *PricingService) SetCatalogDegraded(degraded bool) {
+	if s == nil {
+		return
+	}
+	s.catalogDegraded.Store(degraded)
 }
 
 // ForceUpdate 强制更新

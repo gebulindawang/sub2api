@@ -553,11 +553,9 @@ export const useAppStore = defineStore('app', () => {
         account_quota_notify_enabled: false,
         balance_low_notify_threshold: 0,
         channel_monitor_enabled: true,
-        channel_monitor_default_interval_seconds: 60,
         available_channels_enabled: false,
         model_plaza_enabled: false,
         model_plaza_require_auth: false,
-        plugin_management_enabled: false,
         risk_control_enabled: false,
         service_quota_enabled: false,
         affiliate_enabled: false,
@@ -695,6 +693,16 @@ export const useAppStore = defineStore('app', () => {
   }
 
   /**
+   * Trigger a non-blocking background revalidation when running on an injected
+   * window.__APP_CONFIG__ snapshot. Deduplicates against any in-flight request
+   * and respects failure backoff via fetchPublicSettings().
+   */
+  function revalidatePublicSettingsInBackground(): void {
+    if (!publicSettingsNeedsRevalidate.value) return
+    void fetchPublicSettings()
+  }
+
+  /**
    * Clear public settings cache
    */
   function clearPublicSettingsCache(): void {
@@ -826,6 +834,7 @@ export const useAppStore = defineStore('app', () => {
 
     // Public settings actions
     fetchPublicSettings,
+    revalidatePublicSettingsInBackground,
     patchPublicSettings,
     clearPublicSettingsCache,
     initFromInjectedConfig

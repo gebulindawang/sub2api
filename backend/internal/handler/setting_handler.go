@@ -269,6 +269,7 @@ type publicSettingsCacheKey struct {
 	injectionVersion   uint64
 	subsiteSecToken    string
 	handlerVersion     string
+	codexClientVersion string
 	tzName             string
 	tzOffsetSec        int
 }
@@ -329,17 +330,19 @@ func buildPublicSettingsCacheKey(
 	injectionVersion uint64,
 	subsiteSecToken string,
 	handlerVersion string,
+	codexClientVersion string,
 	now time.Time,
 ) publicSettingsCacheKey {
 	_, tzOffsetSec := now.In(timezone.Location()).Zone()
 	key := publicSettingsCacheKey{
-		tenantKey:        "main",
-		repoVersion:      repoVersion,
-		injectionVersion: injectionVersion,
-		subsiteSecToken:  subsiteSecToken,
-		handlerVersion:   handlerVersion,
-		tzName:           timezone.Name(),
-		tzOffsetSec:      tzOffsetSec,
+		tenantKey:          "main",
+		repoVersion:        repoVersion,
+		injectionVersion:   injectionVersion,
+		subsiteSecToken:    subsiteSecToken,
+		handlerVersion:     handlerVersion,
+		codexClientVersion: codexClientVersion,
+		tzName:             timezone.Name(),
+		tzOffsetSec:        tzOffsetSec,
 	}
 	if tenant, ok := service.SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
 		key.tenantKey = "subsite:" + strconv.FormatInt(tenant.ID, 10)
@@ -377,6 +380,7 @@ func (k publicSettingsCacheKey) flightKey() string {
 		strconv.FormatUint(k.injectionVersion, 10),
 		k.subsiteSecToken,
 		k.handlerVersion,
+		k.codexClientVersion,
 		k.tzName,
 		strconv.Itoa(k.tzOffsetSec),
 		k.tenantSiteName,
@@ -444,13 +448,23 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 	middleware2.AppendVaryHeader(c, "Host")
 	middleware2.AppendVaryHeader(c, "Accept-Encoding")
 
+	if c.Query("changelog") == "1" {
+		// Fallback path for edge deployments whose anonymous pre-auth allowlist covers
+		// /api/v1/settings/public before /api/v1/settings/release-changelog is whitelisted.
+		// Prevent shared proxy_cache from caching this variant under the public settings key.
+		c.Header("Cache-Control", "no-store")
+		h.writeReleaseChangelog(c)
+		return
+	}
+
 	ctx := c.Request.Context()
 	ttl := h.effectivePublicCacheTTL()
 	repoVersion, subsiteSecToken, cacheable := h.settingService.PublicSettingsCacheToken(ctx)
 	injectionVersion := h.settingService.SettingsInjectionVersion()
 	if cacheable && ttl > 0 {
 		now := h.clock()
-		key := buildPublicSettingsCacheKey(ctx, repoVersion, injectionVersion, subsiteSecToken, h.version, now)
+		codexClientVersion := service.CodexCanonicalClientVersion()
+		key := buildPublicSettingsCacheKey(ctx, repoVersion, injectionVersion, subsiteSecToken, h.version, codexClientVersion, now)
 		if snap, ok := h.getCachedPublicSnapshot(key, now); ok {
 			c.Header("Cache-Control", "public, max-age=30")
 			writePrecompressedJSONSnapshot(c, snap)
@@ -470,7 +484,8 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 			if !degraded {
 				afterVer, afterSec, afterCacheable := h.settingService.PublicSettingsCacheToken(loadCtx)
 				afterInjVer := h.settingService.SettingsInjectionVersion()
-				if afterCacheable && afterVer == repoVersion && afterInjVer == injectionVersion && afterSec == subsiteSecToken {
+				afterCodexVer := service.CodexCanonicalClientVersion()
+				if afterCacheable && afterVer == repoVersion && afterInjVer == injectionVersion && afterSec == subsiteSecToken && afterCodexVer == codexClientVersion {
 					h.setCachedPublicSnapshot(key, snap, h.clock(), ttl)
 				}
 			}
@@ -587,6 +602,7 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		InvoiceEnabled:                      settings.InvoiceEnabled,
 		CryptoEnabled:                       settings.CryptoEnabled,
 		Version:                             version,
+		CodexClientVersion:                  service.CodexCanonicalClientVersion(),
 		ServerTimezone:                      timezone.Name(),
 		ServerUTCOffset:                     timezone.UTCOffset(),
 		BalanceLowNotifyEnabled:             settings.BalanceLowNotifyEnabled,
@@ -594,18 +610,14 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		BalanceLowNotifyThreshold:           settings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:         settings.BalanceLowNotifyRechargeURL,
 
-		ChannelMonitorEnabled:                settings.ChannelMonitorEnabled,
-		ChannelMonitorMode:                   settings.ChannelMonitorMode,
-		ChannelMonitorDefaultIntervalSeconds: settings.ChannelMonitorDefaultIntervalSeconds,
-		ChannelMonitorHideThroughput:         settings.ChannelMonitorHideThroughput,
-		ChannelMonitorShowQuota:              settings.ChannelMonitorShowQuota,
-		ChannelMonitorHideUserRanking:        settings.ChannelMonitorHideUserRanking,
+		ChannelMonitorEnabled:         settings.ChannelMonitorEnabled,
+		ChannelMonitorHideThroughput:  settings.ChannelMonitorHideThroughput,
+		ChannelMonitorHideUserRanking: settings.ChannelMonitorHideUserRanking,
 
 		AvailableChannelsEnabled: settings.AvailableChannelsEnabled,
 
-		ModelPlazaEnabled:       settings.ModelPlazaEnabled,
-		ModelPlazaRequireAuth:   settings.ModelPlazaRequireAuth,
-		PluginManagementEnabled: settings.PluginManagementEnabled,
+		ModelPlazaEnabled:     settings.ModelPlazaEnabled,
+		ModelPlazaRequireAuth: settings.ModelPlazaRequireAuth,
 
 		AffiliateEnabled: settings.AffiliateEnabled,
 
@@ -648,6 +660,26 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 		return nil, degraded, err
 	}
 	return snap, degraded, nil
+}
+
+// GetReleaseChangelog 获取脱敏版版本更新日志（分站域名下严格零痕迹过滤且省略平台版本号）
+// GET /api/v1/settings/release-changelog
+func (h *SettingHandler) GetReleaseChangelog(c *gin.Context) {
+	middleware2.AppendVaryHeader(c, "Host")
+	middleware2.AppendVaryHeader(c, "Accept-Encoding")
+	c.Header("Cache-Control", "public, max-age=30")
+	h.writeReleaseChangelog(c)
+}
+
+func (h *SettingHandler) writeReleaseChangelog(c *gin.Context) {
+	var changelog *service.ReleaseChangelog
+	if h != nil {
+		changelog = h.settingService.GetReleaseChangelog(c.Request.Context(), h.version)
+	} else {
+		var nilSvc *service.SettingService
+		changelog = nilSvc.GetReleaseChangelog(c.Request.Context(), "")
+	}
+	writeDynamicJSONWithETagAndGzip(c, changelog)
 }
 
 // GetCustomEndpoints returns admin-configured extra API endpoints only to users

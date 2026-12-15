@@ -16,6 +16,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
+	"github.com/Wei-Shaw/sub2api/internal/service/email"
 )
 
 // OmittedSettingKeys marks setting keys the caller's payload never carried.
@@ -132,6 +134,21 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 		normalizedWhitelist = []string{}
 	}
 	settings.RegistrationEmailSuffixWhitelist = normalizedWhitelist
+	if settings.RegistrationIPLimitCount == 0 && !settings.RegistrationIPLimitEnabled {
+		settings.RegistrationIPLimitCount = DefaultRegistrationIPLimitCount
+	}
+	if settings.RegistrationIPLimitCount < MinRegistrationIPLimitCount || settings.RegistrationIPLimitCount > MaxRegistrationIPLimitCount {
+		return nil, infraerrors.BadRequest(
+			"INVALID_REGISTRATION_IP_LIMIT_COUNT",
+			fmt.Sprintf("registration_ip_limit_count must be between %d and %d", MinRegistrationIPLimitCount, MaxRegistrationIPLimitCount),
+		)
+	}
+	if settings.RegistrationIPLimitWindowHours < MinRegistrationIPLimitWindowHours || settings.RegistrationIPLimitWindowHours > MaxRegistrationIPLimitWindowHours {
+		return nil, infraerrors.BadRequest(
+			"INVALID_REGISTRATION_IP_LIMIT_WINDOW_HOURS",
+			fmt.Sprintf("registration_ip_limit_window_hours must be between %d and %d", MinRegistrationIPLimitWindowHours, MaxRegistrationIPLimitWindowHours),
+		)
+	}
 	normalizedForwardedClientIPHeaders, err := config.NormalizeForwardedClientIPHeaders(settings.ForwardedClientIPHeaders)
 	if err != nil {
 		return nil, infraerrors.BadRequest("INVALID_FORWARDED_CLIENT_IP_HEADERS", err.Error())
@@ -193,6 +210,9 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyRegistrationEmailSuffixWhitelist] = string(registrationEmailSuffixWhitelistJSON)
 	updates[SettingKeyRegistrationEmailDomainQuotaEnabled] = strconv.FormatBool(settings.RegistrationEmailDomainQuotaEnabled)
 	updates[SettingKeyRegistrationEmailAliasBlockEnabled] = strconv.FormatBool(settings.RegistrationEmailAliasBlockEnabled)
+	updates[SettingKeyRegistrationIPLimitEnabled] = strconv.FormatBool(settings.RegistrationIPLimitEnabled)
+	updates[SettingKeyRegistrationIPLimitCount] = strconv.Itoa(settings.RegistrationIPLimitCount)
+	updates[SettingKeyRegistrationIPLimitWindowHours] = strconv.Itoa(settings.RegistrationIPLimitWindowHours)
 	updates[SettingKeyPromoCodeEnabled] = strconv.FormatBool(settings.PromoCodeEnabled)
 	updates[SettingKeyPasswordResetEnabled] = strconv.FormatBool(settings.PasswordResetEnabled)
 	updates[SettingKeyFrontendURL] = settings.FrontendURL
@@ -229,8 +249,8 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeySMTPFrom] = settings.SMTPFrom
 	updates[SettingKeySMTPFromName] = settings.SMTPFromName
 	updates[SettingKeySMTPUseTLS] = strconv.FormatBool(settings.SMTPUseTLS)
-	updates[SettingKeySMTPDispatchStrategy] = NormalizeSMTPDispatchStrategy(settings.SMTPDispatchStrategy)
-	smtpRelaysJSON, err := MarshalSMTPRelaysForStorage(settings.SMTPRelays)
+	updates[SettingKeySMTPDispatchStrategy] = email.NormalizeSMTPDispatchStrategy(settings.SMTPDispatchStrategy)
+	smtpRelaysJSON, err := email.MarshalSMTPRelaysForStorage(settings.SMTPRelays)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +275,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	if settings.TencentCaptchaCloudSecretKey != "" {
 		updates[SettingKeyTencentCaptchaCloudSecretKey] = settings.TencentCaptchaCloudSecretKey
 	}
-	updates[SettingKeyTencentCaptchaRegion] = normalizeTencentCaptchaRegion(settings.TencentCaptchaRegion)
+	updates[SettingKeyTencentCaptchaRegion] = captcha.NormalizeTencentCaptchaRegion(settings.TencentCaptchaRegion)
 	// 阿里云验证码 2.0 设置（只有非空才更新密钥）
 	updates[SettingKeyAliyunCaptchaEnabled] = strconv.FormatBool(settings.AliyunCaptchaEnabled)
 	updates[SettingKeyAliyunCaptchaAccessKeyID] = settings.AliyunCaptchaAccessKeyID
@@ -264,7 +284,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	}
 	updates[SettingKeyAliyunCaptchaSceneID] = settings.AliyunCaptchaSceneID
 	updates[SettingKeyAliyunCaptchaPrefix] = settings.AliyunCaptchaPrefix
-	updates[SettingKeyAliyunCaptchaRegion] = normalizeAliyunCaptchaRegion(settings.AliyunCaptchaRegion)
+	updates[SettingKeyAliyunCaptchaRegion] = captcha.NormalizeAliyunCaptchaRegion(settings.AliyunCaptchaRegion)
 	updates[SettingKeyAPIKeyACLTrustForwardedIP] = strconv.FormatBool(settings.APIKeyACLTrustForwardedIP)
 	forwardedClientIPHeadersJSON, err := json.Marshal(settings.ForwardedClientIPHeaders)
 	if err != nil {
@@ -450,12 +470,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 
 	// Channel monitor feature switch
 	updates[SettingKeyChannelMonitorEnabled] = strconv.FormatBool(settings.ChannelMonitorEnabled)
-	updates[SettingKeyChannelMonitorMode] = normalizeChannelMonitorMode(settings.ChannelMonitorMode)
-	if v := clampChannelMonitorInterval(settings.ChannelMonitorDefaultIntervalSeconds); v > 0 {
-		updates[SettingKeyChannelMonitorDefaultIntervalSeconds] = strconv.Itoa(v)
-	}
 	updates[SettingKeyChannelMonitorHideThroughput] = strconv.FormatBool(settings.ChannelMonitorHideThroughput)
-	updates[SettingKeyChannelMonitorShowQuota] = strconv.FormatBool(settings.ChannelMonitorShowQuota)
 	updates[SettingKeyChannelMonitorHideUserRanking] = strconv.FormatBool(settings.ChannelMonitorHideUserRanking)
 
 	// Grok model mapping policy
@@ -474,7 +489,6 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyModelPlazaEnabled] = strconv.FormatBool(settings.ModelPlazaEnabled)
 	updates[SettingKeyModelPlazaRequireAuth] = strconv.FormatBool(settings.ModelPlazaRequireAuth)
 	updates[SettingKeyModelPlazaDescription] = settings.ModelPlazaDescription
-	updates[SettingKeyPluginManagementEnabled] = strconv.FormatBool(settings.PluginManagementEnabled)
 
 	// Affiliate (邀请返利) feature switch
 	updates[SettingKeyAffiliateEnabled] = strconv.FormatBool(settings.AffiliateEnabled)
@@ -517,6 +531,16 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// 两套预扣费系统运行时开关：显式写入 true/false（管理员在设置页选定后立即生效）。
 	updates[SettingKeyBillingBalancePreauthorizationEnabled] = strconv.FormatBool(settings.BalancePreauthorizationEnabled)
 	updates[SettingKeyBillingInflightReservationEnabled] = strconv.FormatBool(settings.InflightReservationEnabled)
+	normalizedPricingGuard, err := NormalizeBillingPricingGuardSettings(settings.BillingPricingGuardSettings)
+	if err != nil {
+		return nil, infraerrors.BadRequest("INVALID_BILLING_PRICING_GUARD_SETTINGS", err.Error())
+	}
+	settings.BillingPricingGuardSettings = normalizedPricingGuard
+	pricingGuardJSON, err := json.Marshal(normalizedPricingGuard)
+	if err != nil {
+		return nil, fmt.Errorf("marshal billing pricing guard settings: %w", err)
+	}
+	updates[SettingKeyBillingPricingGuardSettings] = string(pricingGuardJSON)
 	updates[SettingKeyRewriteMessageCacheControl] = strconv.FormatBool(settings.RewriteMessageCacheControl)
 	updates[SettingKeyEnableClientDatelineNormalization] = strconv.FormatBool(settings.EnableClientDatelineNormalization)
 	updates[SettingKeyAntigravityUserAgentVersion] = antigravity.NormalizeUserAgentVersion(settings.AntigravityUserAgentVersion)
@@ -548,6 +572,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[openAIAdvancedSchedulerSettingKey] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerEnabled)
 	updates[SettingKeyOpenAIAdvancedSchedulerStickyWeightedEnabled] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerStickyWeightedEnabled)
 	updates[SettingKeyOpenAIAdvancedSchedulerSubscriptionPriorityEnabled] = strconv.FormatBool(settings.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled)
+	updates[SettingKeyOpenAICapabilityAutoDetectEnabled] = strconv.FormatBool(settings.OpenAICapabilityAutoDetectEnabled)
 	updates[SettingKeyOpenAIAdvancedSchedulerLBTopK] = settings.OpenAIAdvancedSchedulerLBTopK
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightPriority] = settings.OpenAIAdvancedSchedulerWeightPriority
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightLoad] = settings.OpenAIAdvancedSchedulerWeightLoad
@@ -628,6 +653,24 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyZeroOutputCancelGuardEnabled] = strconv.FormatBool(settings.ZeroOutputCancelGuardEnabled)
 	updates[SettingKeyZeroOutputCancelGuardHourlyThreshold] = strconv.Itoa(zoHourly)
 	updates[SettingKeyZeroOutputCancelGuardRatioThreshold] = strconv.FormatFloat(zoRatio, 'f', -1, 64)
+
+	maxOutGlobalCap := settings.MaxOutputTokensGlobalCap
+	if maxOutGlobalCap == 0 {
+		maxOutGlobalCap = DefaultMaxOutputTokensGlobalCap
+	} else if maxOutGlobalCap < MinMaxOutputTokensGlobalCap || maxOutGlobalCap > MaxMaxOutputTokensGlobalCap {
+		return nil, infraerrors.BadRequest("INVALID_MAX_OUTPUT_TOKENS_GLOBAL_CAP",
+			fmt.Sprintf("max_output_tokens_global_cap must be between %d and %d", MinMaxOutputTokensGlobalCap, MaxMaxOutputTokensGlobalCap))
+	}
+	settings.MaxOutputTokensGlobalCap = maxOutGlobalCap
+	updates[SettingKeyMaxOutputTokensCapEnabled] = strconv.FormatBool(settings.MaxOutputTokensCapEnabled)
+	updates[SettingKeyMaxOutputTokensGlobalCap] = strconv.Itoa(maxOutGlobalCap)
+
+	normalizedChangelog, err := NormalizeReleaseChangelogSettingJSON(settings.ReleaseChangelog)
+	if err != nil {
+		return nil, err
+	}
+	settings.ReleaseChangelog = normalizedChangelog
+	updates[SettingKeyReleaseChangelog] = normalizedChangelog
 
 	return updates, nil
 }
@@ -803,6 +846,11 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		CancelGuardHourlyLimit: settings.ZeroOutputCancelGuardHourlyThreshold,
 		CancelGuardRatio:       settings.ZeroOutputCancelGuardRatioThreshold,
 	})
+	s.publishBillingPricingGuardSettings(settings.BillingPricingGuardSettings)
+	s.publishMaxOutputTokensCapSettings(MaxOutputTokensCapSettings{
+		Enabled:   settings.MaxOutputTokensCapEnabled,
+		GlobalCap: settings.MaxOutputTokensGlobalCap,
+	})
 	gatewayForwardingSF.Forget("gateway_forwarding")
 	gatewayForwardingCache.Store(&cachedGatewayForwardingSettings{
 		openAITTFTMode:                   normalizeOpenAITTFTMode(settings.OpenAITTFTMode),
@@ -846,6 +894,7 @@ func (s *SettingService) refreshCachedSettings(settings *SystemSettings) {
 		enabled:                        settings.OpenAIAdvancedSchedulerEnabled,
 		stickyWeightedEnabled:          settings.OpenAIAdvancedSchedulerStickyWeightedEnabled,
 		subscriptionPriorityEnabled:    settings.OpenAIAdvancedSchedulerSubscriptionPriorityEnabled,
+		capabilityAutoDetectEnabled:    settings.OpenAICapabilityAutoDetectEnabled,
 		lbTopKOverride:                 parsePositiveIntOverride(settings.OpenAIAdvancedSchedulerLBTopK),
 		weightOverrides: parseOpenAIAdvancedSchedulerWeightOverrides(map[string]string{
 			SettingKeyOpenAIAdvancedSchedulerWeightPriority:         settings.OpenAIAdvancedSchedulerWeightPriority,

@@ -296,22 +296,35 @@ func TestCryptoSecurityOrdinaryLoginTotpWithoutPaymentKey(t *testing.T) {
 	ctx := context.Background()
 	setup, err := svc.InitiateSetup(ctx, 7, "", "setup-password")
 	require.NoError(t, err)
-	code := cryptoSecurityTestCode(t, setup.Secret)
-	require.NoError(t, svc.CompleteSetup(ctx, 7, code, setup.SetupToken))
-	require.NoError(t, svc.VerifyCode(ctx, 7, code))
-	require.ErrorIs(t, security.VerifyRisk(ctx, 7, code), ErrCryptoTotpUnavailable)
+	now := time.Now()
+	setupCode, err := totp.GenerateCode(setup.Secret, now.Add(-30*time.Second))
+	require.NoError(t, err)
+	verifyCode, err := totp.GenerateCode(setup.Secret, now)
+	require.NoError(t, err)
+	disableCode, err := totp.GenerateCode(setup.Secret, now.Add(30*time.Second))
+	require.NoError(t, err)
+
+	require.NoError(t, svc.CompleteSetup(ctx, 7, setupCode, setup.SetupToken))
+	// Single-use replay protection applies even without payment verification configured.
+	require.ErrorIs(t, svc.VerifyCode(ctx, 7, setupCode), ErrTotpCodeReplayed)
+	require.NoError(t, svc.VerifyCode(ctx, 7, verifyCode))
+	require.ErrorIs(t, svc.VerifyCode(ctx, 7, verifyCode), ErrTotpCodeReplayed)
+	require.ErrorIs(t, security.VerifyRisk(ctx, 7, verifyCode), ErrCryptoTotpUnavailable)
 	// Without payment verification configured, an administrator must still be
-	// able to remove ordinary login TOTP using the current authenticator code.
-	require.NoError(t, svc.Disable(ctx, 7, "", "", code))
+	// able to remove ordinary login TOTP using a fresh current authenticator code,
+	// while replaying a previously used code is rejected.
+	require.ErrorIs(t, svc.Disable(ctx, 7, "", "", verifyCode), ErrCryptoTotpReplayed)
+	require.True(t, repo.user.TotpEnabled)
+	require.NoError(t, svc.Disable(ctx, 7, "", "", disableCode))
 	require.False(t, repo.user.TotpEnabled)
 }
 
 func TestCryptoSecurityUsesPersistentInstallationKeyWithoutPaymentKeyConfiguration(t *testing.T) {
-	security, svc, repo, _ := newCryptoSecurityTestServices(t, true)
+	_, svc, repo, _ := newCryptoSecurityTestServices(t, true)
 	cfg := &config.Config{Totp: config.TotpConfig{
 		EncryptionKey: strings.Repeat("ab", 32), EncryptionKeyPersistent: true,
 	}}
-	security = NewCryptoSecurityService(svc, cfg)
+	security := NewCryptoSecurityService(svc, cfg)
 	require.True(t, security.ready())
 	status, err := security.Status(t.Context(), repo.user.ID)
 	require.NoError(t, err)
@@ -446,13 +459,13 @@ func TestCryptoSecurityLoginValidationConsumesOnlyAfterLoginChecksPass(t *testin
 	ctx := context.Background()
 	code := cryptoSecurityTestCode(t, cryptoSecurityTestSecret)
 
-	counter, err := svc.VerifyLoginCode(ctx, 7, code)
+	_, err := svc.VerifyLoginCode(ctx, 7, code)
 	require.NoError(t, err)
 	require.Empty(t, cache.values, "login validation must not consume the payment replay marker")
 
 	// A retry after a downstream login failure must be able to validate the
 	// same current-window code until the successful login consumes it.
-	counter, err = svc.VerifyLoginCode(ctx, 7, code)
+	counter, err := svc.VerifyLoginCode(ctx, 7, code)
 	require.NoError(t, err)
 	require.NoError(t, svc.ConsumeLoginCode(ctx, 7, counter, code))
 	require.ErrorIs(t, security.VerifyRisk(ctx, 7, code), ErrCryptoTotpReplayed)

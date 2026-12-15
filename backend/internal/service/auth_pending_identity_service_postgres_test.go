@@ -14,12 +14,9 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
-	"github.com/Wei-Shaw/sub2api/ent/identityadoptiondecision"
+	"github.com/Wei-Shaw/sub2api/migrations"
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
-
-	"entgo.io/ent/dialect"
-	entsql "entgo.io/ent/dialect/sql"
 )
 
 const legacyNullPostgresDSNEnv = "SUB2API_TEST_POSTGRES_DSN"
@@ -53,7 +50,13 @@ func newLegacyNullPostgresClient(t *testing.T) *dbent.Client {
 	t.Cleanup(func() { _ = testDB.Close() })
 	require.NoError(t, testDB.Ping())
 
-	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.Postgres, testDB))))
+	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(dbent.OpenDB(dbent.DialectPostgres, testDB))))
+	for _, name := range []string{"108_auth_identity_foundation_core.sql", "329_auth_identity_subject_hash.sql"} {
+		ddl, err := migrations.FS.ReadFile(name)
+		require.NoError(t, err)
+		_, err = testDB.Exec(string(ddl))
+		require.NoError(t, err)
+	}
 	_, err = testDB.Exec("ALTER TABLE identity_adoption_decisions ALTER COLUMN pending_auth_session_id DROP NOT NULL")
 	require.NoError(t, err)
 	return client
@@ -64,21 +67,18 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 	svc := NewAuthPendingIdentityService(client)
 	ctx := context.Background()
 
-	user, err := client.User.Create().
-		SetEmail("legacy-null-session-pg@example.com").
-		SetPasswordHash("hash").
-		SetRole(RoleUser).
-		SetStatus(StatusActive).
-		Save(ctx)
+	user, err := CreateUserSQL(ctx, client, &User{
+		Email: "legacy-null-session-pg@example.com", PasswordHash: "hash", Role: RoleUser, Status: StatusActive,
+	})
 	require.NoError(t, err)
 
-	identity, err := client.AuthIdentity.Create().
-		SetUserID(user.ID).
-		SetProviderType("wechat").
-		SetProviderKey("wechat-main").
-		SetProviderSubject("legacy-null-session-pg").
-		SetMetadata(map[string]any{}).
-		Save(ctx)
+	identity, err := CreateAuthIdentity(ctx, client, &AuthIdentity{
+		UserID:          user.ID,
+		ProviderType:    "wechat",
+		ProviderKey:     "wechat-main",
+		ProviderSubject: UserPtr("legacy-null-session-pg"),
+		Metadata:        map[string]any{},
+	})
 	require.NoError(t, err)
 
 	_, err = client.ExecContext(
@@ -94,9 +94,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 		time.Now().UTC(),
 	)
 	require.NoError(t, err)
-	legacyDecision, err := client.IdentityAdoptionDecision.Query().
-		Where(identityadoptiondecision.IdentityIDEQ(identity.ID)).
-		Only(ctx)
+	legacyDecision, err := GetIdentityAdoptionDecisionByIdentityID(ctx, client, identity.ID)
 	require.NoError(t, err)
 	require.NotNil(t, legacyDecision.IdentityID)
 
@@ -120,7 +118,7 @@ func TestAuthPendingIdentityService_UpsertAdoptionDecision_ClearsLegacyNullSessi
 	require.NotNil(t, decision.IdentityID)
 	require.Equal(t, identity.ID, *decision.IdentityID)
 
-	reloadedLegacy, err := client.IdentityAdoptionDecision.Get(ctx, legacyDecision.ID)
+	reloadedLegacy, err := GetIdentityAdoptionDecisionByID(ctx, client, legacyDecision.ID)
 	require.NoError(t, err)
 	require.Nil(t, reloadedLegacy.IdentityID)
 }

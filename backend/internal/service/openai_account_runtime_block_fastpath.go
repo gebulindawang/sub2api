@@ -109,6 +109,22 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIRequestScopedCapacityShed("", responseBody) {
 		return false
 	}
+	// Subscription-sharing (SIWC) / Codex capability and hosted-search rejections
+	// are feature mismatches rather than credential or account outages. Record the
+	// unsupported capability for auto-detected routing and fail over without
+	// cooling down or disabling the account for ordinary text/image/file requests.
+	if account != nil && account.Platform == PlatformOpenAI {
+		if isOpenAICapabilityMismatchUpstreamError(statusCode, responseBody) {
+			if s != nil {
+				s.RecordOpenAISIWCUnsupportedCapability(ctx, account, statusCode, responseBody)
+			}
+			return false
+		}
+		if isOpenAISIWCSearchIncompleteError(statusCode, responseBody) ||
+			isOpenAICodexUpstreamRelayRouteError(statusCode, responseBody) {
+			return false
+		}
+	}
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {

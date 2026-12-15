@@ -82,7 +82,7 @@ function injectPublicSettings(backendUrl: string): Plugin {
 
 /**
  * Which modules does a FIRST page load have to download? Those the HTML entry reaches through static imports only; anything
- * behind a dynamic `import()` (every route component, the Airwallex / Stripe / xlsx SDKs, modal bodies...) is fetched later.
+ * behind a dynamic `import()` (every route component, the Airwallex / Stripe SDKs, modal bodies...) is fetched later.
  *
  * Used by `manualChunks` below to keep third-party code out of the one shared chunk every visitor downloads unless the first
  * page needs it. The answer is computed once, from the module graph Rollup has already built.
@@ -180,9 +180,18 @@ export default defineConfig(({ mode, command }) => {
       // Icons are bundled from @iconify-json/* at build time (see src/plugins/nuxtUi.ts).
       // The theme (incl. the switch state matrix) is shared with vitest.config.ts via
       // nuxt-ui.config.ts, so specs assert the classes production actually ships.
-      ui(nuxtUiOptions),
+      // Enable on-demand component CSS tree-shaking for production/dev builds only
+      // (vitest.config.ts stays unscoped so isolated component specs always see full themes).
+      ui({
+        ...nuxtUiOptions,
+        experimental: {
+          componentDetection: true,
+        },
+      }),
       (command === 'build' || env.VITE_DEV_TYPECHECK !== 'false') && checker({
-        vueTsc: true
+        vueTsc: true,
+        // `pnpm run build` already runs `vue-tsc -b` before `vite build`; avoid spawning a second full typecheck.
+        enableBuild: false
       }),
       injectPublicSettings(backendUrl),
       publicSeoManifest(resolve(__dirname, 'src/router/records.ts'))
@@ -227,12 +236,6 @@ export default defineConfig(({ mode, command }) => {
             // 首屏报 "Cannot access before initialization"。
             if (/[\\/]node_modules[\\/](vue|vue-router|pinia|@vue[\\/][^\\/]+)[\\/]/.test(id)) {
               return 'vendor-vue'
-            }
-
-            // xlsx 已改为业务里 await import() 懒加载，必须单独成块。
-            // 和 @vueuse 合在一起会把 390KB 的表格库拖进首屏（vueuse 是首屏依赖）。
-            if (id.includes('/xlsx/')) {
-              return 'vendor-xlsx'
             }
 
             // UI 工具库

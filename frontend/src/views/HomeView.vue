@@ -637,7 +637,8 @@ import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/site
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCurrency, formatNumber } from '@/utils/format'
 import { getModelPlaza, type ModelPlazaResponse } from '@/api/modelPlaza'
-import { getAgentSetupCatalog, getHomeAgentHighlights } from '@/data/agentSetupGuides'
+import { getAgentSetupCatalog } from '@/data/agentSetupGuides'
+import { getHomeAgentHighlights } from '@/data/homeAgentHighlights'
 import type { GroupPlatform } from '@/types'
 
 const i18nContext = useI18n()

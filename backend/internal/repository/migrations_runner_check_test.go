@@ -78,7 +78,8 @@ func TestCheckMigrationsFSChecksumMismatchFailsClosed(t *testing.T) {
 }
 
 func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
-	const current = "468_explicit_observer_role.sql"
+	const current = "489_explicit_observer_role.sql"
+	const shipped468 = "468_explicit_observer_role.sql"
 	const shipped448 = "448_explicit_observer_role.sql"
 	const shipped431 = "431_explicit_observer_role.sql"
 	const shipped418 = "418_explicit_observer_role.sql"
@@ -96,11 +97,13 @@ func TestCheckMigrationsObserverRoleLegacyHistory(t *testing.T) {
 		checksum string
 		wantErr  string
 	}{
+		{name: "verified_468", previous: shipped468, checksum: observerChecksum},
 		{name: "verified_448", previous: shipped448, checksum: observerChecksum},
 		{name: "verified_431", previous: shipped431, checksum: observerChecksum},
 		{name: "verified_418", previous: shipped418, checksum: observerChecksum},
 		{name: "verified_408", previous: shipped408, checksum: legacyChecksum},
 		{name: "verified_445", previous: shipped445, checksum: observerChecksum},
+		{name: "mismatched_468", previous: shipped468, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
 		{name: "mismatched_448", previous: shipped448, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
 		{name: "mismatched_431", previous: shipped431, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
 		{name: "mismatched_408", previous: shipped408, checksum: "invalid", wantErr: "checksum mismatch for previous name"},
