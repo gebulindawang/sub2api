@@ -19,6 +19,7 @@ func TestCheckMigrationsRecognizesRenamedHistory(t *testing.T) {
 		{"325_crypto_signer_audit_actor.sql", "323_crypto_signer_audit_actor.sql"},
 		{"489_explicit_observer_role.sql", "448_explicit_observer_role.sql"},
 		{"489_explicit_observer_role.sql", "468_explicit_observer_role.sql"},
+		{"490_user_acquisition_attribution.sql", "469_user_acquisition_attribution.sql"},
 	} {
 		current, previous := pair[0], pair[1]
 		t.Run(current, func(t *testing.T) {
@@ -199,6 +200,39 @@ func checkLegacyObserverMigration(t *testing.T, legacyObserver, upstream string)
 	err = applyMigrationsFS(t.Context(), db, fstest.MapFS{
 		upstream: {Data: []byte(upstreamContent)},
 		observer: {Data: observerContent},
+	})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestApplyMigrationsLegacyAcquisitionStillAppliesUpstream469(t *testing.T) {
+	const current = "490_user_acquisition_attribution.sql"
+	const previous = "469_user_acquisition_attribution.sql"
+	const upstream = "469_drop_unused_user_traffic_client_request_id_index_notx.sql"
+	const lookup = "SELECT checksum FROM schema_migrations WHERE filename = $1"
+	acquisitionSQL, err := migrations.FS.ReadFile(current)
+	require.NoError(t, err)
+	indexSQL, err := migrations.FS.ReadFile(upstream)
+	require.NoError(t, err)
+
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	prepareMigrationsBootstrapExpectations(mock)
+	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs(upstream).WillReturnError(sql.ErrNoRows)
+	expectNonTransactionalTimeoutsDisabled(mock)
+	mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS idx_user_traffic_events_client_request_id").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectNonTransactionalTimeoutsReset(mock)
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)")).
+		WithArgs(upstream, migrationTestChecksum(strings.TrimSpace(string(indexSQL)))).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs(current).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs(previous).
+		WillReturnRows(sqlmock.NewRows([]string{"checksum"}).AddRow("8a4864e1428a5a0b47bbf5ce3f9981af3f7969e1fa22217d019157854fc18c89"))
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_unlock($1)")).WithArgs(migrationsAdvisoryLockID).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err = applyMigrationsFS(t.Context(), db, fstest.MapFS{
+		upstream: {Data: indexSQL},
+		current:  {Data: acquisitionSQL},
 	})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
