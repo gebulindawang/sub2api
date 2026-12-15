@@ -177,13 +177,29 @@ func TestSmartRouteHandlerFallbackUpdatesForwardingAndUsage(t *testing.T) {
 type retainedRouteUpstream struct {
 	service.HTTPUpstream
 	attempts []int64
+	cyber    bool
+	compat   bool
 }
 
 func (u *retainedRouteUpstream) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
 	u.attempts = append(u.attempts, accountID)
+	if accountID == 102 && u.cyber && !u.compat {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"cyber_policy","message":"synthetic policy rejection"}}`)),
+		}, nil
+	}
 	frame := `data: {"type":"response.created","response":{"id":"resp_partial","model":"gpt-5.1","status":"in_progress","output":[],"usage":{"input_tokens":13,"output_tokens":0}}}`
+	if u.compat {
+		// A created frame already flushes a downstream header in the compatibility adapters.
+		frame = `data: {"type":"response.in_progress","response":{"id":"resp_partial","status":"in_progress","output":[]}}`
+	}
 	if accountID == 102 {
 		frame = `data: {"type":"response.completed","response":{"id":"resp_success","model":"gpt-5.1","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}`
+		if u.cyber {
+			frame = `data: {"type":"response.failed","response":{"id":"resp_refused","model":"gpt-5.1","status":"failed","error":{"code":"cyber_policy","message":"synthetic policy rejection"},"usage":{"input_tokens":20,"output_tokens":5}}}`
+		}
 	}
 	return &http.Response{
 		StatusCode: http.StatusOK,
@@ -194,16 +210,29 @@ func (u *retainedRouteUpstream) Do(_ *http.Request, _ string, accountID int64, _
 
 func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		blocked      bool
-		rejectPrice  bool
-		subscription bool
+		name               string
+		blocked            bool
+		rejectPrice        bool
+		subscription       bool
+		backupSubscription bool
+		cyber              bool
+		skipStandalone     bool
+		endpoint           string
 	}{
 		{name: "backup slot unavailable", blocked: true},
 		{name: "backup rejected after pricing", rejectPrice: true},
 		{name: "subscription to unavailable balance route", blocked: true, subscription: true},
 		{name: "backup succeeds"},
 		{name: "subscription to successful balance route", subscription: true},
+		{name: "cyber balance to balance", cyber: true},
+		{name: "cyber subscription to balance", cyber: true, subscription: true},
+		{name: "cyber balance to subscription", cyber: true, backupSubscription: true},
+		{name: "cyber standalone skipped", cyber: true, skipStandalone: true},
+		{name: "cyber standalone skipped after subscription to balance", cyber: true, skipStandalone: true, subscription: true},
+		{name: "chat cyber balance to balance", cyber: true, endpoint: "chat/completions"},
+		{name: "chat cyber subscription to balance", cyber: true, subscription: true, endpoint: "chat/completions"},
+		{name: "messages cyber subscription to balance", cyber: true, subscription: true, endpoint: "messages"},
+		{name: "messages cyber balance to subscription", cyber: true, backupSubscription: true, endpoint: "messages"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			primary := &service.Group{ID: 9, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1}
@@ -211,7 +240,12 @@ func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
 			if tc.subscription {
 				primary.SubscriptionType = service.SubscriptionTypeSubscription
 			}
+			if tc.backupSubscription {
+				backup.SubscriptionType = service.SubscriptionTypeSubscription
+			}
 			accountFor := func(id int64, group *service.Group) service.Account {
+				group.AllowMessagesDispatch = true
+				group.CrossProtocolConversionEnabled = true
 				group.ModelAllowlist = service.GroupModelsListConfig{Enabled: true, Models: []string{"gpt-5.1"}}
 				return service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 2, GroupIDs: []int64{group.ID}, Credentials: map[string]any{
 					"api_key": "synthetic-route-test", "base_url": "https://upstream.invalid/v1", "api_protocol": service.APIProtocolResponses,
@@ -252,37 +286,63 @@ func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
 			usage := &preauthEntrypointsUsageLogRepo{}
 			billing := service.NewBillingCacheService(&preauthEntrypointsBillingCache{l: ledger}, nil, nil, nil, nil, nil, cfg, nil)
 			t.Cleanup(billing.Stop)
-			upstream := &retainedRouteUpstream{}
+			upstream := &retainedRouteUpstream{cyber: tc.cyber, compat: tc.endpoint != ""}
 			concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
 				acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
 				acquireAccountSlotFn: func(_ context.Context, id int64, _ int, _ string) (bool, error) {
 					return id != b.ID || !tc.blocked, nil
 				},
 			})
-			gateway := service.NewOpenAIGatewayService(repo, usage, ledger, nil, nil, nil, nil, cfg, snapshot, concurrency,
+			subs := &usageActiveSubRepo{subs: map[[2]int64]*service.UserSubscription{
+				{userID, backup.ID}: {ID: 902, UserID: userID, GroupID: backup.ID, Status: service.SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)},
+			}}
+			gateway := service.NewOpenAIGatewayService(repo, usage, ledger, nil, subs, nil, nil, cfg, snapshot, concurrency,
 				pricing, nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, channels, nil, settings, nil)
 			// Isolate the intentional EOFs so three failures cannot cool the primary group in another case.
 			gateway.SetRouteGroupHealthTracker(service.NewRouteGroupHealthTracker())
 			t.Cleanup(gateway.StopOpenAICodexTicketHarvester)
-			h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
+			pool := service.NewUsageRecordWorkerPoolWithOptions(service.UsageRecordWorkerPoolOptions{WorkerCount: 1, QueueSize: 4, TaskTimeout: 5 * time.Second})
+			t.Cleanup(pool.Stop)
+			h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, pool, nil, nil, nil, cfg)
 			h.balancePreauthorizer = newPreauthTestService(t, cfg, pricing, ledger)
 			key := &service.APIKey{ID: 7, UserID: userID, User: &service.User{ID: userID, Status: service.StatusActive, Balance: balance}, GroupID: &primary.ID, Group: primary, RouteGroupIDs: []int64{primary.ID, backup.ID}}
 			rec := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(rec)
 			ctx := context.WithValue(context.Background(), ctxkey.Group, primary)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.1","stream":true,"input":"hello"}`)).WithContext(ctx)
+			endpoint, forward := "responses", h.Responses
+			body := `{"model":"gpt-5.1","stream":true,"input":"hello"}`
+			if tc.endpoint != "" {
+				endpoint = tc.endpoint
+				body = `{"model":"gpt-5.1","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hello"}]}`
+				forward = h.ChatCompletions
+				if endpoint == "messages" {
+					forward = h.Messages
+				}
+			}
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/"+endpoint, strings.NewReader(body)).WithContext(ctx)
 			c.Request.Header.Set("Content-Type", "application/json")
 			c.Set(string(middleware.ContextKeyAPIKey), key)
 			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID, Concurrency: 2})
 			if tc.subscription {
 				c.Set(string(middleware.ContextKeySubscription), &service.UserSubscription{ID: 901, UserID: userID, GroupID: primary.ID, Status: service.SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)})
 			}
-			h.Responses(c)
+			if tc.skipStandalone {
+				c.Set(cyberPolicyRecordedKey, true)
+			}
+			forward(c)
+			pool.Stop()
+			if tc.cyber {
+				require.NotNil(t, service.GetOpsCyberPolicy(c), rec.Body.String())
+				if !upstream.compat {
+					require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				}
+			}
 			selected, ok := middleware.GetAPIKeyFromContext(c)
 			require.True(t, ok)
 			require.NotNil(t, selected.GroupID)
 			require.Equal(t, backup.ID, *selected.GroupID, rec.Body.String())
 			recorded := usage.snapshot()
+			require.Equal(t, uint64(1), pool.Stats().SubmittedTasks, "attempts=%v applies=%d logs=%d", upstream.attempts, ledger.applyCalls, len(recorded))
 			require.Len(t, recorded, 1, rec.Body.String())
 			log := recorded[0]
 			require.NotNil(t, log.GroupID)
@@ -293,9 +353,13 @@ func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
 				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 				require.Contains(t, rec.Body.String(), "model_pricing_unavailable")
 			}
-			billPrimary := tc.blocked || tc.rejectPrice
+			billPrimary := tc.blocked || tc.rejectPrice || tc.skipStandalone
 			if billPrimary {
-				require.Equal(t, []int64{a.ID}, upstream.attempts)
+				if tc.skipStandalone {
+					require.Equal(t, []int64{a.ID, b.ID}, upstream.attempts)
+				} else {
+					require.Equal(t, []int64{a.ID}, upstream.attempts)
+				}
 				require.Equal(t, primary.ID, *log.GroupID)
 				require.Equal(t, int64(51), *log.ChannelID)
 				require.Equal(t, primary.RateMultiplier, log.RateMultiplier)
@@ -305,25 +369,44 @@ func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
 				require.InDelta(t, 13*0.0001, log.ActualCost, 1e-8)
 			} else {
 				require.Equal(t, []int64{a.ID, b.ID}, upstream.attempts)
-				require.Equal(t, http.StatusOK, rec.Code)
+				if tc.cyber {
+					require.Equal(t, service.RequestTypeCyberBlocked, log.RequestType)
+				} else {
+					require.Equal(t, http.StatusOK, rec.Code)
+				}
 				require.Equal(t, backup.ID, *log.GroupID)
 				require.Equal(t, int64(52), *log.ChannelID)
 				require.Equal(t, backup.RateMultiplier, log.RateMultiplier)
 				require.Equal(t, b.ID, log.AccountID)
-				require.Equal(t, 20, log.InputTokens)
-				require.Equal(t, 5, log.OutputTokens)
-				require.InDelta(t, (20*0.0001+5*0.0002)*3, log.ActualCost, 1e-8)
+				if tc.cyber && !upstream.compat {
+					require.Zero(t, log.InputTokens)
+					require.Zero(t, log.OutputTokens)
+					require.Zero(t, log.ActualCost)
+				} else {
+					require.Equal(t, 20, log.InputTokens)
+					require.Equal(t, 5, log.OutputTokens)
+					require.InDelta(t, (20*0.0001+5*0.0002)*3, log.ActualCost, 1e-8)
+				}
 			}
-			if tc.subscription && billPrimary {
+			if (tc.subscription && billPrimary) || (tc.backupSubscription && !billPrimary) {
 				require.NotNil(t, log.SubscriptionID)
-				require.Equal(t, int64(901), *log.SubscriptionID)
+				if billPrimary {
+					require.Equal(t, int64(901), *log.SubscriptionID)
+				} else {
+					require.Equal(t, int64(902), *log.SubscriptionID)
+				}
 				require.Len(t, ledger.refundedSnapshot(), 1)
 				require.Empty(t, ledger.finalizedSnapshot())
 				require.Equal(t, balance, ledger.balance(userID))
 			} else {
 				require.Nil(t, log.SubscriptionID)
-				require.Len(t, ledger.finalizedSnapshot(), 1)
-				require.Empty(t, ledger.refundedSnapshot())
+				if log.ActualCost == 0 {
+					require.Len(t, ledger.refundedSnapshot(), 1)
+					require.Empty(t, ledger.finalizedSnapshot())
+				} else {
+					require.Len(t, ledger.finalizedSnapshot(), 1)
+					require.Empty(t, ledger.refundedSnapshot())
+				}
 				require.InDelta(t, balance-log.ActualCost, ledger.balance(userID), 1e-8)
 			}
 		})

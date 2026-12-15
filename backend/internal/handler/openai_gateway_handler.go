@@ -1034,7 +1034,13 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				precomputedRequestPayloadHash = cyberPayloadHash
 			}
 		}
-		h.recordCyberPolicyIfMarkedWithPrecomputed(c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil), cyberBlockBodyHTTP, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn, clientRequestedUsageFields(c, channelMapping, reqModel, ""), cyberPayloadHash)
+		if h.recordCyberPolicyIfMarkedWithPrecomputed(
+			c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil),
+			cyberBlockBodyHTTP, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn,
+			clientRequestedUsageFields(c, channelMapping, reqModel, ""), cyberPayloadHash,
+		) {
+			retainedUsage.discard()
+		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
 		responseLatencyMs := forwardDurationMs
@@ -1801,7 +1807,13 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 				precomputedMsgPayloadHash = msgCyberPayloadHash
 			}
 		}
-		h.recordCyberPolicyIfMarkedWithPrecomputed(c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil), cyberBlockBodyMsg, precomputedMsgCyberPlan, hasPrecomputedMsgCyber, body, precomputedMsgCyberLastUserTurn, clientRequestedUsageFields(c, channelMappingMsg, reqModel, ""), msgCyberPayloadHash)
+		if h.recordCyberPolicyIfMarkedWithPrecomputed(
+			c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil),
+			cyberBlockBodyMsg, precomputedMsgCyberPlan, hasPrecomputedMsgCyber, body, precomputedMsgCyberLastUserTurn,
+			clientRequestedUsageFields(c, channelMappingMsg, reqModel, ""), msgCyberPayloadHash,
+		) {
+			retainedUsage.discard()
+		}
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
 		responseLatencyMs := forwardDurationMs
@@ -6046,7 +6058,7 @@ func (h *OpenAIGatewayHandler) enqueueCyberSessionBlockedOpsEntry(c *gin.Context
 }
 
 // recordCyberPolicyIfMarked 在 gateway forward 返回后检查 cyber 标记，异步写风控日志/邮件，
-// 并在 forward 返回错误时写一条 tokens=0 用量行。标记由 gateway 服务层在透传 cyber 后设置；
+// 并在 forward 返回错误时记录上游报告的用量。标记由 gateway 服务层在透传 cyber 后设置；
 // 当前请求已发给用户，本方法只做事后记录，不影响响应。只有 forward 失败且没有可供
 // 正常 RecordUsage 消费的 result 时，recordStandaloneUsage 才为 true 并补一条用量行；
 // partial result 始终由正常任务统一记录和结算，避免同一请求出现两个 money task。
@@ -6054,13 +6066,17 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 	h.recordCyberPolicyIfMarkedWithPrecomputed(c, apiKey, account, subscription, model, recordStandaloneUsage, cyberBlockBody, cyberSessionBlockWritePlan{}, false, requestBody, "", channelFields, requestPayloadHash)
 }
 
-func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(c *gin.Context, apiKey *service.APIKey, account *service.Account, subscription *service.UserSubscription, model string, recordStandaloneUsage bool, cyberBlockBody []byte, precomputedPlan cyberSessionBlockWritePlan, hasPrecomputedPlan bool, requestBody []byte, precomputedLastUserTurn string, channelFields service.ChannelUsageFields, requestPayloadHash string) {
+// Returns true only when the standalone task took over billing for this request.
+// Only then can the caller discard usage retained from an earlier attempt.
+func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(
+	c *gin.Context, apiKey *service.APIKey, account *service.Account, subscription *service.UserSubscription,
+	model string, recordStandaloneUsage bool, cyberBlockBody []byte, precomputedPlan cyberSessionBlockWritePlan,
+	hasPrecomputedPlan bool, requestBody []byte, precomputedLastUserTurn string,
+	channelFields service.ChannelUsageFields, requestPayloadHash string,
+) bool {
 	mark := service.GetOpsCyberPolicy(c)
-	if mark == nil {
-		return
-	}
-	if c.GetBool(cyberPolicyRecordedKey) {
-		return
+	if mark == nil || c.GetBool(cyberPolicyRecordedKey) {
+		return false
 	}
 	c.Set(cyberPolicyRecordedKey, true)
 	model = clientRequestedModel(c, model)
@@ -6153,7 +6169,9 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(c *gin.C
 			cancel()
 		}
 	}
-	if recordStandaloneUsage && gwSvc != nil {
+	submitted := recordStandaloneUsage && gwSvc != nil &&
+		apiKey != nil && apiKey.User != nil && account != nil && model != ""
+	if submitted {
 		// Standalone cyber refusal billing runs before InvalidateUpstreamAffinity
 		// and must never mark a route healthy or claim probe state prematurely.
 		h.submitMandatoryUsageRecordTask(service.WithRouteHealthOutcomeSkipped(requestCtx), func(ctx context.Context) {
@@ -6205,6 +6223,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarkedWithPrecomputed(c *gin.C
 			enqueueOpsErrorLog(opsSvc, buildCyberPolicyOpsErrorEntry(opsMeta, mark))
 		}
 	}()
+	return submitted
 }
 
 // clearCyberPolicyTurnState resets the cyber mark and recorded guard after a

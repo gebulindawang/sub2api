@@ -393,7 +393,13 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				precomputedRequestPayloadHash = payloadHash
 			}
 		}
-		h.recordCyberPolicyIfMarkedWithPrecomputed(c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil), cyberBlockBodyChat, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn, clientRequestedUsageFields(c, channelMapping, reqModel, ""), payloadHash)
+		if h.recordCyberPolicyIfMarkedWithPrecomputed(
+			c, apiKey, account, subscription, reqModel, shouldRecordStandaloneCyberUsage(err, result != nil),
+			cyberBlockBodyChat, precomputedCyberPlan, hasPrecomputedCyber, body, precomputedCyberLastUserTurn,
+			clientRequestedUsageFields(c, channelMapping, reqModel, ""), payloadHash,
+		) {
+			retainedUsage.discard()
+		}
 
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
