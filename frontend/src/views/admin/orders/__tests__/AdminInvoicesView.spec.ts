@@ -3,7 +3,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import AdminInvoicesView from '../AdminInvoicesView.vue'
 import { invalidateViewCache } from '@/utils/viewCache'
 
-const { apiMock, showSuccessMock, showErrorMock } = vi.hoisted(() => ({
+const { apiMock, authStore, showSuccessMock, showErrorMock } = vi.hoisted(() => ({
+  authStore: { isDelegatedAdmin: false },
   apiMock: {
     list: vi.fn(),
     getDetail: vi.fn(),
@@ -31,6 +32,8 @@ vi.mock('vue-i18n', () => ({
       params && typeof params === 'object' && 'name' in params ? `${key}:${String(params.name)}` : key,
   }),
 }))
+
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => authStore }))
 
 vi.mock('@/stores', () => ({
   useAppStore: () => ({
@@ -164,6 +167,7 @@ function mountView() {
 describe('AdminInvoicesView subsite source attribution & filtering', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    authStore.isDelegatedAdmin = false
     invalidateViewCache('admin:invoices')
     apiMock.list.mockResolvedValue({
       data: { items: sampleInvoices, total: sampleInvoices.length, page: 1, page_size: 20 },
@@ -171,6 +175,21 @@ describe('AdminInvoicesView subsite source attribution & filtering', () => {
     apiMock.getUpstreamStatus.mockResolvedValue({ data: { connected: true, balance: '1280.50' } })
     apiMock.getDetail.mockResolvedValue({ data: sampleInvoices[0] })
     apiMock.approve.mockResolvedValue({ data: { ...sampleInvoices[0], status: 'QUEUED' } })
+  })
+
+  it('hides the cached upstream balance and skips its API for delegated admins', async () => {
+    const owner = mountView()
+    await flushPromises()
+    expect(owner.text()).toContain('1280.50')
+    owner.unmount()
+
+    authStore.isDelegatedAdmin = true
+    apiMock.getUpstreamStatus.mockClear()
+    const delegated = mountView()
+    await flushPromises()
+    expect(delegated.text()).not.toContain('1280.50')
+    expect(apiMock.getUpstreamStatus).not.toHaveBeenCalled()
+    delegated.unmount()
   })
 
   it('renders both subsite and main-site source badges and passes source filter to API', async () => {
