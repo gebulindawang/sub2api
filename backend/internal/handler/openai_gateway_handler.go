@@ -1048,64 +1048,32 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// #5148 对齐：错误返回携带的部分 result（流中断前上游已计量的 usage）照常
 		// 入账。#456 起「上游接受后无终止帧结束」的可重放尝试也会带回估算 result，
 		// 由 retainedUsage 在重试成功时丢弃、穷尽时补记，同一逻辑请求只计一次。
+		attempt := h.captureOpenAIUsageAttempt(c, apiKey, subscription, account, channelMapping, reqModel, result, pricingAt)
 		submitResponsesUsage := func(res *service.OpenAIForwardResult) {
 			if res == nil {
 				return
 			}
 			// A retained attempt may have ended before the client disconnected.
-			if err != nil && c.Request.Context().Err() != nil {
+			if err != nil && attempt.ctx.Err() != nil {
 				res.ClientDisconnect = true
 			}
-			stampOpenAIRequestedReasoningEffort(res, c)
-			userAgent := c.GetHeader("User-Agent")
-			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := precomputedRequestPayloadHash
-			if requestPayloadHash == "" && len(body) > 0 {
-				requestPayloadHash = service.HashUsageRequestPayload(body)
-				precomputedRequestPayloadHash = requestPayloadHash
+			input := attempt.usageInput(res)
+			if precomputedRequestPayloadHash == "" && len(body) > 0 {
+				precomputedRequestPayloadHash = service.HashUsageRequestPayload(body)
 			}
-			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
-			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-			// Same group object the request context forces tiers from, captured before the async billing task runs.
-			tierPolicy := service.OpenAITierBillingPolicyFromRequest(c.Request.Context(), apiKey)
-			sessionID := service.ExtractClientSessionID(c)
-			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			// worker 在请求结束后才跑：闭包里不能再带着 gin.Context（它连着整份请求体）。
-			channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, res.UpstreamModel).Detached()
-			// 计费锚点：本请求实际使用的分组（选路后 apiKey 已替换为路由 key）。
-			// recordUsageCore 据此识别「Claude 模型被非 Claude 分组服务」的跨目录错配，
-			// 改按 Claude 真价与承载 Claude 的上游分组倍率计费。
-			billingGroup := apiKey.Group
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
-				if billingGroup != nil {
-					ctx = service.WithClaudePricingAnchor(ctx, billingGroup, false)
+			input.RequestPayloadHash = precomputedRequestPayloadHash
+			input.NativeCompactionV2 = nativeV2
+			billingCtx := attempt.billingContext(apiKey, balanceGuard)
+			h.submitOpenAIUsageRecordTask(billingCtx, res, func(ctx context.Context) {
+				if input.APIKey.Group != nil {
+					ctx = service.WithClaudePricingAnchor(ctx, input.APIKey.Group, false)
 				}
-				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-					Result:             res,
-					APIKey:             apiKey,
-					User:               apiKey.User,
-					Account:            account,
-					Subscription:       subscription,
-					InboundEndpoint:    inboundEndpoint,
-					UpstreamEndpoint:   upstreamEndpoint,
-					UserAgent:          userAgent,
-					IPAddress:          clientIP,
-					RequestPayloadHash: requestPayloadHash,
-					APIKeyService:      h.apiKeyService,
-					QuotaPlatform:      quotaPlatform,
-					TierPolicy:         tierPolicy,
-					SessionID:          sessionID,
-					ChannelUsageFields: channelUsageFields,
-					PricingAt:          pricingAt,
-					CyberBlocked:       cyberBlocked,
-					NativeCompactionV2: nativeV2,
-				}); err != nil {
+				if err := h.gatewayService.RecordUsage(ctx, &input); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.responses"),
 						zap.Int64("user_id", subject.UserID),
-						zap.Int64("api_key_id", apiKey.ID),
-						zap.Any("group_id", apiKey.GroupID),
+						zap.Int64("api_key_id", input.APIKey.ID),
+						zap.Any("group_id", input.APIKey.GroupID),
 						zap.String("model", reqModel),
 						zap.Int64("account_id", account.ID),
 					).Error("openai.record_usage_failed", zap.Error(err))
@@ -1848,52 +1816,24 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		// usage 照常入账，避免上游已产生消耗的请求完全漏记（#5148，对齐 anthropic
 		// 网关同名修复）。无终止帧结束的可重放尝试同样带回估算 result（#456），由
 		// retainedUsage 保证重试成功时丢弃、穷尽时补记，同一逻辑请求只计一次。
+		attempt := h.captureOpenAIUsageAttempt(c, apiKey, subscription, account, channelMappingMsg, reqModel, result, pricingAt)
 		submitMessagesUsage := func(res *service.OpenAIForwardResult) {
 			if res == nil {
 				return
 			}
-			stampOpenAIRequestedReasoningEffort(res, c)
-			userAgent := c.GetHeader("User-Agent")
-			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := precomputedMsgPayloadHash
-			if requestPayloadHash == "" && len(body) > 0 {
-				requestPayloadHash = service.HashUsageRequestPayload(body)
-				precomputedMsgPayloadHash = requestPayloadHash
+			input := attempt.usageInput(res)
+			if precomputedMsgPayloadHash == "" && len(body) > 0 {
+				precomputedMsgPayloadHash = service.HashUsageRequestPayload(body)
 			}
-			inboundEndpoint := GetInboundEndpoint(c)
-			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
-			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
-			// Same group object the request context forces tiers from, captured before the async billing task runs.
-			tierPolicy := service.OpenAITierBillingPolicyFromRequest(c.Request.Context(), apiKey)
-			sessionID := service.ExtractClientSessionID(c)
-			cyberBlocked := service.GetOpsCyberPolicy(c) != nil
-			// worker 在请求结束后才跑：闭包里不能再带着 gin.Context（它连着整份请求体）。
-			channelUsageFields := clientRequestedUsageFields(c, channelMappingMsg, reqModel, res.UpstreamModel).Detached()
-			h.submitOpenAIUsageRecordTask(c.Request.Context(), res, func(ctx context.Context) {
-				if err := h.gatewayService.RecordUsage(ctx, &service.OpenAIRecordUsageInput{
-					Result:             res,
-					APIKey:             apiKey,
-					User:               apiKey.User,
-					Account:            account,
-					Subscription:       subscription,
-					InboundEndpoint:    inboundEndpoint,
-					UpstreamEndpoint:   upstreamEndpoint,
-					UserAgent:          userAgent,
-					IPAddress:          clientIP,
-					RequestPayloadHash: requestPayloadHash,
-					APIKeyService:      h.apiKeyService,
-					QuotaPlatform:      quotaPlatform,
-					TierPolicy:         tierPolicy,
-					SessionID:          sessionID,
-					ChannelUsageFields: channelUsageFields,
-					PricingAt:          pricingAt,
-					CyberBlocked:       cyberBlocked,
-				}); err != nil {
+			input.RequestPayloadHash = precomputedMsgPayloadHash
+			billingCtx := attempt.billingContext(apiKey, balanceGuard)
+			h.submitOpenAIUsageRecordTask(billingCtx, res, func(ctx context.Context) {
+				if err := h.gatewayService.RecordUsage(ctx, &input); err != nil {
 					logger.L().With(
 						zap.String("component", "handler.openai_gateway.messages"),
 						zap.Int64("user_id", subject.UserID),
-						zap.Int64("api_key_id", apiKey.ID),
-						zap.Any("group_id", apiKey.GroupID),
+						zap.Int64("api_key_id", input.APIKey.ID),
+						zap.Any("group_id", input.APIKey.GroupID),
 						zap.String("model", reqModel),
 						zap.Int64("account_id", account.ID),
 					).Error("openai_messages.record_usage_failed", zap.Error(err))

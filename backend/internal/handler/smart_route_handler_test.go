@@ -173,3 +173,159 @@ func TestSmartRouteHandlerFallbackUpdatesForwardingAndUsage(t *testing.T) {
 		})
 	}
 }
+
+type retainedRouteUpstream struct {
+	service.HTTPUpstream
+	attempts []int64
+}
+
+func (u *retainedRouteUpstream) Do(_ *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
+	u.attempts = append(u.attempts, accountID)
+	frame := `data: {"type":"response.created","response":{"id":"resp_partial","model":"gpt-5.1","status":"in_progress","output":[],"usage":{"input_tokens":13,"output_tokens":0}}}`
+	if accountID == 102 {
+		frame = `data: {"type":"response.completed","response":{"id":"resp_success","model":"gpt-5.1","status":"completed","usage":{"input_tokens":20,"output_tokens":5}}}`
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(frame + "\n\n")),
+	}, nil
+}
+
+func TestSmartRouteRetainedUsageBindsOnlyTheBilledAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		blocked      bool
+		rejectPrice  bool
+		subscription bool
+	}{
+		{name: "backup slot unavailable", blocked: true},
+		{name: "backup rejected after pricing", rejectPrice: true},
+		{name: "subscription to unavailable balance route", blocked: true, subscription: true},
+		{name: "backup succeeds"},
+		{name: "subscription to successful balance route", subscription: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary := &service.Group{ID: 9, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 1}
+			backup := &service.Group{ID: 17, Platform: service.PlatformOpenAI, Status: service.StatusActive, Hydrated: true, RateMultiplier: 3}
+			if tc.subscription {
+				primary.SubscriptionType = service.SubscriptionTypeSubscription
+			}
+			accountFor := func(id int64, group *service.Group) service.Account {
+				group.ModelAllowlist = service.GroupModelsListConfig{Enabled: true, Models: []string{"gpt-5.1"}}
+				return service.Account{ID: id, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey, Status: service.StatusActive, Schedulable: true, Concurrency: 2, GroupIDs: []int64{group.ID}, Credentials: map[string]any{
+					"api_key": "synthetic-route-test", "base_url": "https://upstream.invalid/v1", "api_protocol": service.APIProtocolResponses,
+					"model_mapping": map[string]any{"gpt-5.1": "gpt-5.1"},
+				}}
+			}
+			a, b := accountFor(101, primary), accountFor(102, backup)
+			cfg, pricingSvc, pricing := newPreauthTestPricingService(t, `{"gpt-5.1":{"litellm_provider":"openai","mode":"chat","input_cost_per_token":0.0001,"output_cost_per_token":0.0002}}`)
+			t.Cleanup(pricingSvc.Stop)
+			cfg.Gateway.MaxAccountSwitches = 3
+			var settings *service.SettingService
+			if tc.rejectPrice {
+				// Only the selected backup account maps the request to an unpriced upstream model.
+				b.Credentials["model_mapping"] = map[string]any{"gpt-5.1": "unpriced-route-test"}
+				settings = service.NewSettingService(&oauthPendingFlowSettingRepoStub{values: map[string]string{
+					service.SettingKeyBillingPricingGuardSettings: `{"mode":"reject","fallback_policy":"strict"}`,
+				}}, cfg)
+			}
+			channels := service.NewChannelService(&openAIWSUsageHandlerChannelRepoStub{
+				channels: []service.Channel{
+					{ID: 51, Status: service.StatusActive, GroupIDs: []int64{primary.ID}, BillingModelSource: service.BillingModelSourceRequested},
+					{ID: 52, Status: service.StatusActive, GroupIDs: []int64{backup.ID}, BillingModelSource: service.BillingModelSourceUpstream},
+				},
+				groupPlatforms: map[int64]string{primary.ID: primary.Platform, backup.ID: backup.Platform},
+			}, nil, nil, nil, nil)
+			repo := openAIImagesFailoverAccountRepo{accounts: []service.Account{a, b}}
+			snapshot := service.NewSchedulerSnapshotService(&smartRouteHandlerSnapshot{fakeSchedulerCache{accounts: []*service.Account{&a, &b}}}, nil, repo,
+				smartRouteHandlerGroups{groups: map[int64]*service.Group{primary.ID: primary, backup.ID: backup}}, cfg)
+			for _, id := range []int64{primary.ID, backup.ID} {
+				_, err := snapshot.GetGroupByIDLite(context.Background(), id)
+				require.NoError(t, err)
+				channel, err := channels.GetChannelForGroup(context.Background(), id)
+				require.NoError(t, err)
+				require.NotNil(t, channel)
+			}
+			const userID, balance = 42, 100.0
+			ledger := newPreauthEntrypointsLedger(userID, balance)
+			usage := &preauthEntrypointsUsageLogRepo{}
+			billing := service.NewBillingCacheService(&preauthEntrypointsBillingCache{l: ledger}, nil, nil, nil, nil, nil, cfg, nil)
+			t.Cleanup(billing.Stop)
+			upstream := &retainedRouteUpstream{}
+			concurrency := service.NewConcurrencyService(&concurrencyCacheMock{
+				acquireUserSlotFn: func(context.Context, int64, int, string) (bool, error) { return true, nil },
+				acquireAccountSlotFn: func(_ context.Context, id int64, _ int, _ string) (bool, error) {
+					return id != b.ID || !tc.blocked, nil
+				},
+			})
+			gateway := service.NewOpenAIGatewayService(repo, usage, ledger, nil, nil, nil, nil, cfg, snapshot, concurrency,
+				pricing, nil, billing, upstream, &service.DeferredService{}, nil, nil, nil, channels, nil, settings, nil)
+			// Isolate the intentional EOFs so three failures cannot cool the primary group in another case.
+			gateway.SetRouteGroupHealthTracker(service.NewRouteGroupHealthTracker())
+			t.Cleanup(gateway.StopOpenAICodexTicketHarvester)
+			h := NewOpenAIGatewayHandler(gateway, concurrency, billing, &service.APIKeyService{}, nil, nil, nil, nil, cfg)
+			h.balancePreauthorizer = newPreauthTestService(t, cfg, pricing, ledger)
+			key := &service.APIKey{ID: 7, UserID: userID, User: &service.User{ID: userID, Status: service.StatusActive, Balance: balance}, GroupID: &primary.ID, Group: primary, RouteGroupIDs: []int64{primary.ID, backup.ID}}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			ctx := context.WithValue(context.Background(), ctxkey.Group, primary)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.1","stream":true,"input":"hello"}`)).WithContext(ctx)
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Set(string(middleware.ContextKeyAPIKey), key)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: userID, Concurrency: 2})
+			if tc.subscription {
+				c.Set(string(middleware.ContextKeySubscription), &service.UserSubscription{ID: 901, UserID: userID, GroupID: primary.ID, Status: service.SubscriptionStatusActive, ExpiresAt: time.Now().Add(time.Hour)})
+			}
+			h.Responses(c)
+			selected, ok := middleware.GetAPIKeyFromContext(c)
+			require.True(t, ok)
+			require.NotNil(t, selected.GroupID)
+			require.Equal(t, backup.ID, *selected.GroupID, rec.Body.String())
+			recorded := usage.snapshot()
+			require.Len(t, recorded, 1, rec.Body.String())
+			log := recorded[0]
+			require.NotNil(t, log.GroupID)
+			require.NotNil(t, log.ChannelID)
+			require.Equal(t, 1, ledger.applyCalls)
+			require.Zero(t, ledger.activeHoldCount())
+			if tc.rejectPrice {
+				require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+				require.Contains(t, rec.Body.String(), "model_pricing_unavailable")
+			}
+			billPrimary := tc.blocked || tc.rejectPrice
+			if billPrimary {
+				require.Equal(t, []int64{a.ID}, upstream.attempts)
+				require.Equal(t, primary.ID, *log.GroupID)
+				require.Equal(t, int64(51), *log.ChannelID)
+				require.Equal(t, primary.RateMultiplier, log.RateMultiplier)
+				require.Equal(t, a.ID, log.AccountID)
+				require.Equal(t, 13, log.InputTokens)
+				require.Zero(t, log.OutputTokens)
+				require.InDelta(t, 13*0.0001, log.ActualCost, 1e-8)
+			} else {
+				require.Equal(t, []int64{a.ID, b.ID}, upstream.attempts)
+				require.Equal(t, http.StatusOK, rec.Code)
+				require.Equal(t, backup.ID, *log.GroupID)
+				require.Equal(t, int64(52), *log.ChannelID)
+				require.Equal(t, backup.RateMultiplier, log.RateMultiplier)
+				require.Equal(t, b.ID, log.AccountID)
+				require.Equal(t, 20, log.InputTokens)
+				require.Equal(t, 5, log.OutputTokens)
+				require.InDelta(t, (20*0.0001+5*0.0002)*3, log.ActualCost, 1e-8)
+			}
+			if tc.subscription && billPrimary {
+				require.NotNil(t, log.SubscriptionID)
+				require.Equal(t, int64(901), *log.SubscriptionID)
+				require.Len(t, ledger.refundedSnapshot(), 1)
+				require.Empty(t, ledger.finalizedSnapshot())
+				require.Equal(t, balance, ledger.balance(userID))
+			} else {
+				require.Nil(t, log.SubscriptionID)
+				require.Len(t, ledger.finalizedSnapshot(), 1)
+				require.Empty(t, ledger.refundedSnapshot())
+				require.InDelta(t, balance-log.ActualCost, ledger.balance(userID), 1e-8)
+			}
+		})
+	}
+}

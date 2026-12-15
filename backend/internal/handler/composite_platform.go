@@ -127,16 +127,6 @@ func bindRequestedReasoningEffort(c *gin.Context, body []byte, model string) {
 	c.Set(service.UsageInflightRequestContextKey, ctx)
 }
 
-func stampOpenAIRequestedReasoningEffort(result *service.OpenAIForwardResult, c *gin.Context) {
-	if result == nil || result.RequestedReasoningEffort != nil {
-		return
-	}
-	if c == nil || c.Request == nil {
-		return
-	}
-	result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContext(c.Request.Context())
-}
-
 func stampForwardRequestedReasoningEffort(result *service.ForwardResult, requested *string) {
 	if result == nil || result.RequestedReasoningEffort != nil {
 		return

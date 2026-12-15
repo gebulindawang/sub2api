@@ -1,6 +1,76 @@
 package handler
 
-import "github.com/Wei-Shaw/sub2api/internal/service"
+import (
+	"context"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
+	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/gin-gonic/gin"
+)
+
+// Each smart-route bind replaces the request context, key, subscription and
+// mapping. Keep the ones that produced this attempt until the retry resolves.
+// Only the detached input, never this request context, goes into the worker.
+type openAIUsageAttempt struct {
+	ctx            context.Context
+	input          service.OpenAIRecordUsageInput
+	mapping        service.ChannelMappingResult
+	requestedModel string
+}
+
+func (h *OpenAIGatewayHandler) captureOpenAIUsageAttempt(
+	c *gin.Context, key *service.APIKey, subscription *service.UserSubscription,
+	account *service.Account, mapping service.ChannelMappingResult, model string,
+	result *service.OpenAIForwardResult, pricingAt time.Time,
+) openAIUsageAttempt {
+	ctx := c.Request.Context()
+	return openAIUsageAttempt{
+		ctx:            ctx,
+		mapping:        mapping,
+		requestedModel: clientRequestedModel(c, model),
+		input: service.OpenAIRecordUsageInput{
+			APIKey:           key,
+			User:             key.User,
+			Account:          account,
+			Subscription:     subscription,
+			InboundEndpoint:  GetInboundEndpoint(c),
+			UpstreamEndpoint: resolveOpenAIUpstreamEndpoint(c, account, result),
+			UserAgent:        c.GetHeader("User-Agent"),
+			IPAddress:        ip.GetClientIP(c),
+			APIKeyService:    h.apiKeyService,
+			QuotaPlatform:    service.QuotaPlatform(ctx, key),
+			TierPolicy:       service.OpenAITierBillingPolicyFromRequest(ctx, key),
+			SessionID:        service.ExtractClientSessionID(c),
+			PricingAt:        pricingAt,
+			CyberBlocked:     service.GetOpsCyberPolicy(c) != nil,
+		},
+	}
+}
+
+func (a *openAIUsageAttempt) usageInput(result *service.OpenAIForwardResult) service.OpenAIRecordUsageInput {
+	if result.RequestedReasoningEffort == nil {
+		result.RequestedReasoningEffort = service.RequestedReasoningEffortFromContext(a.ctx)
+	}
+	input := a.input
+	input.Result = result
+	input.ChannelUsageFields = a.mapping.ToUsageFields(a.requestedModel, result.UpstreamModel).Detached()
+	return input
+}
+
+func (a *openAIUsageAttempt) billingContext(current *service.APIKey, activeGuard *service.BalancePreauthorizationGuard) context.Context {
+	ctx := a.ctx
+	if keyRouteGroupChanged(a.input.APIKey, current) {
+		// The shared route-health state now belongs to the later selection.
+		ctx = service.WithRouteHealthOutcomeSkipped(ctx)
+	}
+	// Same-wallet repricing keeps the original handle. A wallet change refunds
+	// it before installing another guard, which belongs to the later route.
+	if guard, ok := service.BalancePreauthorizationGuardFromContext(ctx); ok && guard != activeGuard {
+		ctx = service.ContextWithoutBalancePreauthorizationGuard(ctx)
+	}
+	return ctx
+}
 
 // retainedOpenAIUsage keeps the billing closure of a replayable OpenAI-family
 // attempt until the failover loop knows the final outcome:

@@ -13,6 +13,7 @@ import (
 func TestOpenAIRecordUsageInputsCarryQuotaPlatform(t *testing.T) {
 	files := []string{
 		"openai_gateway_handler.go",
+		"openai_gateway_retained_usage.go",
 		"openai_chat_completions.go",
 		"openai_embeddings.go",
 		"openai_images.go",
