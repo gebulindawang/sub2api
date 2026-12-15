@@ -477,15 +477,15 @@
                 >
                   {{ billingModeLabel(row.model) }}
                 </span>
-              <button
-                type="button"
-                class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
-                :aria-label="t('common.copy') + ' ' + row.model.name"
-                :title="t('common.copy')"
-                @click="emit('copyModel', row.model.name)"
-              >
-                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
-              </button>
+                <button
+                  type="button"
+                  class="inline-flex rounded p-1 text-muted hover:bg-elevated hover:text-highlighted"
+                  :aria-label="t('common.copy') + ' ' + row.model.name"
+                  :title="t('common.copy')"
+                  @click="emit('copyModel', row.model.name)"
+                >
+                  <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+                </button>
                 <span
                   v-if="row.model.official_pricing?.custom"
                   class="whitespace-nowrap rounded-md bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-300"

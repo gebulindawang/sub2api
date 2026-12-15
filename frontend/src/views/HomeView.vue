@@ -637,7 +637,6 @@ import { resolveEffectiveApiBaseUrl, resolveSiteDisplayName } from '@/utils/site
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { formatCurrency, formatNumber } from '@/utils/format'
 import { getModelPlaza, type ModelPlazaResponse } from '@/api/modelPlaza'
-import { getAgentSetupCatalog } from '@/data/agentSetupGuides'
 import { getHomeAgentHighlights } from '@/data/homeAgentHighlights'
 import type { GroupPlatform } from '@/types'
 
@@ -827,11 +826,18 @@ const clientScrollPaused = ref(false)
 type HomeClient = { id: string; guideId: string; name: string; iconKey: string; platform?: GroupPlatform }
 
 const homeClientRows = computed(() => {
-  const catalog = getAgentSetupCatalog(activeLocale.value, endpointBase.value || 'http://localhost')
-  const guides = new Map([...catalog.agents, ...catalog.mobileAgents].map(guide => [guide.id, guide]))
+  const guides = new Map<string, Pick<HomeClient, 'name' | 'iconKey' | 'platform'>>([
+    ...homeAgentHighlights.value,
+    { id: 'cursor', name: 'Cursor', iconKey: 'cursor' },
+    { id: 'claude-desktop', name: 'Claude Desktop', iconKey: 'anthropic', platform: 'anthropic' as const },
+    { id: 'chatbox', name: 'Chatbox', iconKey: 'chatbox' },
+    { id: 'kelivo', name: 'Kelivo', iconKey: 'kelivo' },
+    { id: 'rikkahub', name: 'RikkaHub', iconKey: 'rikkahub' },
+    { id: 'cherry-studio-mobile', name: 'Cherry Studio Mobile', iconKey: 'cherry-studio' },
+  ].map(guide => [guide.id, guide]))
   const clients = (ids: string[]): HomeClient[] => ids.flatMap(id => {
     const guide = guides.get(id)
-    return guide ? [{ id, guideId: id, name: guide.name, iconKey: guide.iconKey, platform: 'platform' in guide ? guide.platform : undefined }] : []
+    return guide ? [{ id, guideId: id, name: guide.name, iconKey: guide.iconKey, platform: guide.platform }] : []
   })
 
   return [

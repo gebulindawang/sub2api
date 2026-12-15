@@ -10,6 +10,7 @@ export interface HomeAgentHighlight {
   siteGroupAdvice: string
   badge: string
   supportsCcSwitch: boolean
+  openSource: boolean
 }
 
 interface HomeAgentHighlightSeed {
@@ -21,6 +22,7 @@ interface HomeAgentHighlightSeed {
   summary: { zh: string; en: string }
   siteGroupAdvice: { zh: string; en: string }
   supportsCcSwitch: boolean
+  openSource?: boolean
 }
 
 const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
@@ -42,6 +44,7 @@ const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
   },
   {
     id: 'codex',
+    openSource: true,
     name: 'Codex',
     vendor: 'OpenAI',
     iconKey: 'openai',
@@ -58,6 +61,7 @@ const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
   },
   {
     id: 'gemini-cli',
+    openSource: true,
     name: 'Gemini CLI',
     vendor: 'Google',
     iconKey: 'gemini',
@@ -90,6 +94,7 @@ const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
   },
   {
     id: 'opencode',
+    openSource: true,
     name: 'OpenCode',
     vendor: 'Anomaly',
     iconKey: 'opencode',
@@ -104,7 +109,39 @@ const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
     supportsCcSwitch: true,
   },
   {
+    id: 'openclaw',
+    name: 'OpenClaw',
+    vendor: 'OpenClaw',
+    iconKey: 'openclaw',
+    openSource: true,
+    summary: {
+      zh: '开源个人 AI 助手与网关，支持 CCS 一键导入。',
+      en: 'Open-source personal assistant & gateway with CCS import.',
+    },
+    siteGroupAdvice: {
+      zh: '智能路由 / 对应平台分组',
+      en: 'Smart Routing / platform group',
+    },
+    supportsCcSwitch: true,
+  },
+  {
+    id: 'vscode',
+    name: { zh: 'VS Code 扩展', en: 'VS Code Extensions' },
+    vendor: 'VS Code',
+    iconKey: 'vscode',
+    summary: {
+      zh: 'Claude / Codex 插件共享 CCS；Cline / Roo 填地址直连。',
+      en: 'Official plugins share CC Switch; Cline & Roo use Base URL.',
+    },
+    siteGroupAdvice: {
+      zh: '智能路由 / Anthropic 分组',
+      en: 'Smart Routing / Anthropic',
+    },
+    supportsCcSwitch: false,
+  },
+  {
     id: 'ccswitch-ecosystem',
+    openSource: true,
     name: {
       zh: 'Hermes / Pi / DSH 等 7 款',
       en: 'Hermes / Pi / DSH & 7 more',
@@ -123,10 +160,17 @@ const HOME_AGENT_HIGHLIGHT_SEEDS: readonly HomeAgentHighlightSeed[] = [
   },
 ]
 
+const HOME_AGENT_ORDER = [
+  'codex', 'gemini-cli', 'opencode', 'openclaw',
+  'vscode', 'ccswitch-ecosystem', 'claude-code', 'grok-build',
+]
+
 export function getHomeAgentHighlights(locale: string, _originValue?: string): HomeAgentHighlight[] {
   const zh = locale.toLowerCase().startsWith('zh')
   const pick = (text: { zh: string; en: string }) => (zh ? text.zh : text.en)
-  return HOME_AGENT_HIGHLIGHT_SEEDS.map((item) => ({
+  return [...HOME_AGENT_HIGHLIGHT_SEEDS]
+    .sort((first, second) => HOME_AGENT_ORDER.indexOf(first.id) - HOME_AGENT_ORDER.indexOf(second.id))
+    .map((item) => ({
     id: item.id,
     name: typeof item.name === 'string' ? item.name : pick(item.name),
     vendor: item.vendor,
@@ -138,5 +182,6 @@ export function getHomeAgentHighlights(locale: string, _originValue?: string): H
       ? zh ? 'CCS 一键装+导' : 'CCS 1-click'
       : zh ? 'IDE 直连' : 'IDE built-in',
     supportsCcSwitch: item.supportsCcSwitch,
+    openSource: item.openSource === true,
   }))
 }

@@ -1,21 +1,10 @@
 <template>
   <div class="flex flex-col gap-4 sm:gap-6 lg:gap-12">
           <!-- Payment System Settings -->
-          <SettingsSection id="settings-payment" :title="t('admin.settings.payment.title')">
-            <template #description>
-              <span>
-                {{ t("admin.settings.payment.description") }}
-                <a
-                  :href="paymentGuideHref"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="ml-2 inline-flex items-center text-primary hover:underline"
-                >
-                  <UIcon name="i-lucide-external-link" class="size-3.5 mr-0.5" />
-                  {{ t("admin.settings.payment.configGuide") }}
-                </a>
-              </span>
-            </template>
+          <SettingsSection
+            id="settings-payment"
+            :title="t('admin.settings.payment.title')"
+            :description="t('admin.settings.payment.description')">
             <SettingPanel>
               <!-- Enable toggle -->
               <SettingGroup>
@@ -254,21 +243,8 @@
                     :on="true"
                     :in-summary="false"
                     persistent-summary
-                    :summary="t('common.settingsSummary.itemCount', { count: (allPaymentTypes).length })">
-                    <template #hint>
-                      <span>
-                        {{ t("admin.settings.payment.enabledPaymentTypesHint") }}
-                        <a
-                          :href="paymentMethodsHref"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="ml-1 text-primary hover:underline"
-                        >
-                          {{ t("admin.settings.payment.findProvider") }}
-                          <UIcon name="i-lucide-external-link" class="size-3.5 mb-0.5 ml-0.5 inline" />
-                        </a>
-                      </span>
-                    </template>
+                    :summary="t('common.settingsSummary.itemCount', { count: (allPaymentTypes).length })"
+                    :hint="t('admin.settings.payment.enabledPaymentTypesHint')">
                     <template #fields>
                       <div class="mt-1.5 flex flex-wrap gap-2">
                         <UButton
@@ -388,8 +364,6 @@ const {
   loadProviders,
   openCreateProvider,
   openEditProvider,
-  paymentGuideHref,
-  paymentMethodsHref,
   providers,
   providersLoading,
   togglePaymentType,

@@ -512,6 +512,9 @@
           :show="affiliateModal.open"
           :title="affiliateModal.mode === 'add' ? t('admin.settings.features.affiliate.modal.addTitle') : t('admin.settings.features.affiliate.modal.editTitle')"
           width="narrow"
+          :close-on-escape="!affiliateModal.saving"
+          :close-on-click-outside="!affiliateModal.saving"
+          :show-close-button="!affiliateModal.saving"
           @close="closeAffiliateModal"
         >
           <SettingGroup>
@@ -547,7 +550,8 @@
                     v-model="affiliateModal.userQuery"
                     type="text"
                     :placeholder="t('admin.settings.features.affiliate.modal.userPlaceholder')"
-                    @input="onAffiliateUserSearchInput"
+                    id="affiliate-user-search"
+                    :aria-label="t('admin.settings.features.affiliate.modal.userPlaceholder')"
                     class="w-full"
                   />
                   <div
@@ -566,6 +570,11 @@
                       {{ u.email }} <span class="text-xs text-muted">({{ u.username }})</span>
                     </UButton>
                   </div>
+                  <p v-if="affiliateModal.userQuery.trim() && !affiliateModal.userResults.length" class="mt-1 text-xs text-muted" role="status">
+                    {{ affiliateModal.userSearchError || t(affiliateModal.userSearching
+                      ? 'admin.settings.features.affiliate.modal.searchingUsers'
+                      : 'admin.settings.features.affiliate.modal.noUsersFound') }}
+                  </p>
                 </template>
               </template>
             </SettingRow>
@@ -593,6 +602,7 @@
               :in-summary="false">
               <template #control>
                 <UInput
+                  id="affiliate-user-invite-code"
                   v-model="affiliateModal.code"
                   type="text"
                   :placeholder="t('admin.settings.features.affiliate.modal.codePlaceholder')"
@@ -610,6 +620,7 @@
               <template #control>
                 <div class="relative">
                   <UInput
+                    id="affiliate-user-rebate-rate"
                     :model-value="(affiliateModal.rate as string)"
                     @update:model-value="affiliateModal.rate = $event"
                     type="number"
@@ -704,15 +715,15 @@
             </div>
           </div>
           <div class="mt-6 flex items-center justify-between gap-3">
-            <p v-if="!affiliateModalCanSubmit" class="text-xs text-muted">
-              {{ t('admin.settings.features.affiliate.modal.errorEmpty') }}
+            <p v-if="affiliateModalSubmitHint" class="text-xs text-muted">
+              {{ t(affiliateModalSubmitHint) }}
             </p>
             <span v-else></span>
             <div class="flex gap-2">
-              <UButton @click="closeAffiliateModal" color="neutral" variant="outline">
+              <UButton :disabled="affiliateModal.saving" @click="closeAffiliateModal" color="neutral" variant="outline">
                 {{ t('common.cancel') }}
               </UButton>
-              <UButton :disabled="affiliateModal.saving || !affiliateModalCanSubmit" @click="submitAffiliateModal">
+              <UButton id="affiliate-user-save" :disabled="affiliateModal.saving || !affiliateModalCanSubmit" @click="submitAffiliateModal">
                 {{ affiliateModal.saving ? t('common.saving') : t('common.save') }}
               </UButton>
             </div>
@@ -776,6 +787,7 @@ const {
   affiliateBatchModal,
   affiliateModal,
   affiliateModalCanSubmit,
+  affiliateModalSubmitHint,
   affiliateState,
   affiliateTableColumns,
   askResetAffiliateUser,
@@ -784,7 +796,6 @@ const {
   closeAffiliateModal,
   form,
   onAffiliateSearchInput,
-  onAffiliateUserSearchInput,
   openAffiliateBatchModal,
   openAffiliateModal,
   removeAffiliateCode,

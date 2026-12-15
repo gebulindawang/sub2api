@@ -6,7 +6,6 @@
     "moduleResolution": "bundler",
     "allowSyntheticDefaultImports": true,
     "paths": {
-      "@/*": ["./src/*"],
       "#build/ui": ["./node_modules/.nuxt-ui/ui/index.ts"],
       "#build/ui/*": ["./node_modules/.nuxt-ui/ui/*"]
     }

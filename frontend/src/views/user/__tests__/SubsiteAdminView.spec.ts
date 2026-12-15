@@ -289,6 +289,7 @@ async function clickTab(wrapper: ReturnType<typeof mountView>, label: string) {
   await flushPromises()
   const readySelector = ASYNC_TAB_READY_SELECTORS[label]
   if (readySelector) {
+    await vi.dynamicImportSettled()
     await vi.waitFor(
       async () => {
         await flushPromises()

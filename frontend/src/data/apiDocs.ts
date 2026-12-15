@@ -1,6 +1,6 @@
-import { resolveDocsOrigin } from '@/utils/docsOrigin'
+import { resolveDocsOrigin } from '../utils/docsOrigin'
 
-export { resolveDocsOrigin } from '@/utils/docsOrigin'
+export { resolveDocsOrigin } from '../utils/docsOrigin'
 
 export type DocsCategory = 'start' | 'guides' | 'media' | 'integrations' | 'account' | 'reference'
 export type DocsLanguage = 'curl' | 'python' | 'node' | 'json' | 'toml' | 'shell'

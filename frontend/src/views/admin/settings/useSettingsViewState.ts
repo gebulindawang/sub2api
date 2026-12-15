@@ -112,19 +112,6 @@ export function useSettingsViewState() {
     return isZhLocale.value ? zh : en;
   }
 
-  const paymentGuideHref = computed(() =>
-    locale.value.startsWith("zh")
-      ? "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md"
-      : "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md",
-  );
-
-  const paymentMethodsHref = computed(() =>
-    locale.value.startsWith("zh")
-      ? "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT_CN.md#支持的支付方式"
-      : "https://github.com/Wei-Shaw/sub2api/blob/main/docs/PAYMENT.md#supported-payment-methods",
-  );
-
-
   const activeTab = ref<SettingsTab>("general");
   const securityAdvancedEngineeringOpen = ref(false);
   const gatewayAdvancedEngineeringOpen = ref(false);
@@ -4726,11 +4713,12 @@ export function useSettingsViewState() {
     saving: boolean;
     userQuery: string;
     userResults: AffiliateSimpleUser[];
+    userSearching: boolean;
+    userSearchError: string;
     selectedUser: AffiliateSimpleUser | null;
     editingEntry: AffiliateAdminEntry | null;
     code: string;
     rate: string | number;
-    searchTimer: number | null;
     // 额外邀请码（默认码之外的）
     codes: AdminUserAffiliateCode[];
     codesQuota: AdminUserAffiliateCodeQuota;
@@ -4747,11 +4735,12 @@ export function useSettingsViewState() {
     saving: false,
     userQuery: "",
     userResults: [],
+    userSearching: false,
+    userSearchError: "",
     selectedUser: null,
     editingEntry: null,
     code: "",
     rate: "",
-    searchTimer: null,
     codes: [],
     codesQuota: { max: 9, used: 0, limit: 9 },
     defaultInviteCount: 0,
@@ -4992,26 +4981,41 @@ export function useSettingsViewState() {
 
   function closeAffiliateModal() {
     affiliateModal.open = false;
-    if (affiliateModal.searchTimer != null) {
-      window.clearTimeout(affiliateModal.searchTimer);
-      affiliateModal.searchTimer = null;
-    }
   }
 
-  function onAffiliateUserSearchInput() {
-    const q = affiliateModal.userQuery.trim();
-    if (!q) {
+  watch(
+    () => affiliateModal.open && affiliateModal.mode === "add" && !affiliateModal.selectedUser
+      ? affiliateModal.userQuery.trim()
+      : "",
+    (query, _previousQuery, onCleanup) => {
       affiliateModal.userResults = [];
-      return;
-    }
-    debounceTimer(affiliateModal, 300, async () => {
-      try {
-        affiliateModal.userResults = await affiliatesAPI.lookupUsers(q);
-      } catch (err) {
-        appStore.showError(extractApiErrorMessage(err, t("common.error")));
-      }
-    });
-  }
+      affiliateModal.userSearchError = "";
+      affiliateModal.userSearching = Boolean(query);
+      if (!query) return;
+
+      let current = true;
+      const timer = window.setTimeout(async () => {
+        try {
+          const users = await affiliatesAPI.lookupUsers(query);
+          if (current) affiliateModal.userResults = users;
+        } catch (err) {
+          if (current) {
+            affiliateModal.userSearchError = extractApiErrorMessage(
+              err,
+              t("admin.settings.features.affiliate.modal.userSearchFailed"),
+            );
+          }
+        } finally {
+          if (current) affiliateModal.userSearching = false;
+        }
+      }, 300);
+      onCleanup(() => {
+        current = false;
+        window.clearTimeout(timer);
+      });
+    },
+    { flush: "sync" },
+  );
 
   // selectAffiliateUser picks a user from the dropdown and collapses the search
   // UI. Clearing the result list also clears the visual dropdown.
@@ -5025,33 +5029,20 @@ export function useSettingsViewState() {
     affiliateModal.selectedUser = null;
   }
 
-  // affiliateModalCanSubmit guards the Save button: must have a user picked AND
-  // produce at least one field change. Without this the admin could "save" an
-  // empty payload that silently does nothing — the user reported exactly that
-  // confusion.
-  const affiliateModalCanSubmit = computed(() => {
-    if (affiliateModal.mode === "add") {
-      if (!affiliateModal.selectedUser) return false;
-    } else if (!affiliateModal.editingEntry) {
-      return false;
-    }
+  const affiliateModalSubmitHint = computed(() => {
+    const user = affiliateModal.mode === "add" ? affiliateModal.selectedUser : affiliateModal.editingEntry;
+    if (!user) return "admin.settings.features.affiliate.modal.selectUser";
+
     const codeFilled = affiliateModal.code.trim() !== "";
     const rateFilled = String(affiliateModal.rate ?? "").trim() !== "";
-    if (codeFilled || rateFilled) return true;
-    // Edit mode + empty rate input is a meaningful "clear" only if the user
-    // currently has an exclusive rate to clear.
-    return (
-      affiliateModal.mode === "edit" &&
-      affiliateModal.editingEntry?.aff_rebate_rate_percent != null
-    );
+    const clearsRate = affiliateModal.mode === "edit" && affiliateModal.editingEntry?.aff_rebate_rate_percent != null;
+    if (codeFilled || rateFilled || clearsRate) return "";
+    return "admin.settings.features.affiliate.modal.errorEmpty";
   });
+  const affiliateModalCanSubmit = computed(() => !affiliateModalSubmitHint.value);
 
   async function submitAffiliateModal() {
-    if (!affiliateModalCanSubmit.value) {
-      // Should be unreachable because the button is disabled, but keep a guard.
-      appStore.showError(t("admin.settings.features.affiliate.modal.errorEmpty"));
-      return;
-    }
+    if (affiliateModal.saving || !affiliateModalCanSubmit.value) return;
 
     let userId: number;
     if (affiliateModal.mode === "add") {
@@ -5076,13 +5067,18 @@ export function useSettingsViewState() {
 
     affiliateModal.saving = true;
     try {
-      await affiliatesAPI.updateUserSettings(userId, payload);
+      await settingsStepUp.run(() => affiliatesAPI.updateUserSettings(userId, payload));
       appStore.showSuccess(t("common.saved"));
       closeAffiliateModal();
       affiliateState.page = 1;
       await loadAffiliateUsers();
     } catch (err) {
-      appStore.showError(extractApiErrorMessage(err, t("common.error")));
+      if (isStepUpCancelled(err)) return;
+      if (isStepUpBlocked(err) || isStepUpUnavailable(err)) {
+        reportProviderActionError(err);
+      } else {
+        appStore.showError(extractApiErrorMessage(err, t("common.error")));
+      }
     } finally {
       affiliateModal.saving = false;
     }
@@ -5187,6 +5183,7 @@ export function useSettingsViewState() {
     affiliateConfirmDialog,
     affiliateModal,
     affiliateModalCanSubmit,
+    affiliateModalSubmitHint,
     affiliateState,
     affiliateTableColumns,
     allPaymentTypes,
@@ -5281,7 +5278,6 @@ export function useSettingsViewState() {
     ollamaCloudUsageLoading,
     ollamaCloudUsageSaving,
     onAffiliateSearchInput,
-    onAffiliateUserSearchInput,
     openAIAdvancedSchedulerWeightFields,
     openAffiliateBatchModal,
     openAffiliateModal,
@@ -5300,8 +5296,6 @@ export function useSettingsViewState() {
     panelRateLimitLoading,
     panelRateLimitSaving,
     parseSubscribedAt,
-    paymentGuideHref,
-    paymentMethodsHref,
     platformQuotaColumns,
     platformQuotaRows,
     providerDialogRef,
