@@ -83,6 +83,10 @@ func TestUserRepositoryWritesAcquisitionOnlyOnNewUserInsert(t *testing.T) {
 	))
 
 	requireStoredAcquisition(t, repo, oauthUser.ID, "linuxdo", acquisition.ContentPinned, seenAt.Add(time.Minute))
+
+	// Closing a successfully registered account preserves its historical acquisition.
+	require.NoError(t, repo.Delete(ctx, oauthUser.ID))
+	requireStoredAcquisition(t, repo, oauthUser.ID, "linuxdo", acquisition.ContentPinned, seenAt.Add(time.Minute))
 }
 
 func TestUserRepositoryDoesNotBackfillExistingUsersOrMoveFirstTouch(t *testing.T) {

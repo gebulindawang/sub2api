@@ -779,11 +779,16 @@ func SoftDeleteUserByIDSQL(ctx context.Context, exec UserSQLExecutor, userID int
 		}
 		return res.RowsAffected()
 	}
+	query := `UPDATE users SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`
+	if rollbackID, ok := ctx.Value(oauthRegistrationRollbackUserIDKey{}).(int64); ok && rollbackID == userID {
+		// Remove the failed signup from historical reports in the same write as the soft delete.
+		query = `UPDATE users SET deleted_at = $1, updated_at = $2,
+			acquisition_source = NULL, acquisition_medium = NULL, acquisition_campaign = NULL,
+			acquisition_content = NULL, acquisition_first_seen_at = NULL
+			WHERE id = $3 AND deleted_at IS NULL`
+	}
 	now := time.Now().UTC()
-	res, err := exec.ExecContext(ctx,
-		`UPDATE users SET deleted_at = $1, updated_at = $2 WHERE id = $3 AND deleted_at IS NULL`,
-		now, now, userID,
-	)
+	res, err := exec.ExecContext(ctx, query, now, now, userID)
 	if err != nil {
 		return 0, err
 	}

@@ -14,6 +14,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/enttest"
+	"github.com/Wei-Shaw/sub2api/internal/acquisition"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -1589,7 +1590,13 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	})
 	require.NoError(t, err)
 
-	pendingOAuthCreateAccountPreCommitHook = func(context.Context, *service.PendingAuthSession) error {
+	pendingOAuthCreateAccountPreCommitHook = func(txCtx context.Context, _ *service.PendingAuthSession) error {
+		tx := dbent.TxFromContext(txCtx)
+		require.NotNil(t, tx)
+		attributed, err := testQueryCount(txCtx, tx.Client(),
+			`SELECT COUNT(*) FROM users WHERE email = $1 AND acquisition_content = 'profile'`, "fresh@example.com")
+		require.NoError(t, err)
+		require.Equal(t, 1, attributed)
 		return errors.New("forced post-bind failure")
 	}
 	t.Cleanup(func() {
@@ -1603,7 +1610,10 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: oauthPendingSessionCookieName, Value: encodeCookieValue(session.SessionToken)})
 	req.AddCookie(&http.Cookie{Name: oauthPendingBrowserCookieName, Value: encodeCookieValue("create-account-finalize-failure-browser-session-key")})
-	ginCtx.Request = req
+	ginCtx.Request = req.WithContext(acquisition.WithTouch(req.Context(), acquisition.Touch{
+		Source: acquisition.SourceX, Medium: acquisition.MediumSocial, Campaign: acquisition.Campaign,
+		Content: acquisition.ContentProfile, FirstSeenAt: time.Now().UTC().Add(-time.Minute),
+	}))
 
 	handler.CreateOIDCOAuthAccount(ginCtx)
 
@@ -1612,6 +1622,14 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	userCount, err := service.CountUsersByEmailSQL(ctx, client, "fresh@example.com")
 	require.NoError(t, err)
 	require.Zero(t, userCount)
+
+	// The report includes soft-deleted users, so a failed signup must leave no attribution.
+	rolledBack, err := testQueryCount(ctx, client, `SELECT COUNT(*) FROM users
+		WHERE email = $1 AND deleted_at IS NOT NULL
+		  AND acquisition_source IS NULL AND acquisition_medium IS NULL AND acquisition_campaign IS NULL
+		  AND acquisition_content IS NULL AND acquisition_first_seen_at IS NULL`, "fresh@example.com")
+	require.NoError(t, err)
+	require.Equal(t, 1, rolledBack)
 
 	identityCount, err := testCountAuthIdentitiesWhere(ctx, client, "provider_type = $1 AND provider_key = $2 AND provider_subject = $3", "oidc", "https://issuer.example", "oidc-finalize-failure-123")
 	require.NoError(t, err)

@@ -342,6 +342,9 @@ func (s *AuthService) FinalizeOAuthEmailAccount(
 	return nil
 }
 
+// Scope attribution cleanup to this failed registration, not normal account closure.
+type oauthRegistrationRollbackUserIDKey struct{}
+
 // RollbackOAuthEmailAccountCreation removes a partially-created local account
 // and restores any invitation code already consumed by that account.
 func (s *AuthService) RollbackOAuthEmailAccountCreation(ctx context.Context, userID int64, invitationCode string) error {
@@ -356,6 +359,7 @@ func (s *AuthService) RollbackOAuthEmailAccountCreation(ctx context.Context, use
 			slog.Warn("oauth rollback: failed to delete registration IP record", "user_id", userID, "error", err)
 		}
 	}
+	ctx = context.WithValue(ctx, oauthRegistrationRollbackUserIDKey{}, userID)
 	if err := s.userRepo.Delete(ctx, userID); err != nil {
 		return fmt.Errorf("delete created oauth user: %w", err)
 	}
