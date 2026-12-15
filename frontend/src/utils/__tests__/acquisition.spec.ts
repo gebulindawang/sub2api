@@ -25,6 +25,14 @@ const PROFILE_URL =
 const PINNED_URL =
   '?utm_source=x&utm_medium=social&utm_campaign=menghuan_202612&utm_content=pinned'
 
+function deferredResponse() {
+  let resolve!: (response: { data: unknown }) => void
+  const promise = new Promise<{ data: unknown }>((resolvePromise) => {
+    resolve = resolvePromise
+  })
+  return { promise, resolve }
+}
+
 describe('acquisition parameters', () => {
   it('accepts only the exact X campaign and maps missing content to unmarked', () => {
     expect(acquisitionUtils.parseAcquisitionParameters(PROFILE_URL)).toEqual({
@@ -205,5 +213,160 @@ describe('explicit first-visit consent', () => {
     })
     await expect(withdrawAcquisitionConsent()).resolves.toBe(true)
     expect(post).toHaveBeenCalledWith('/acquisition/reject', {}, { timeout: 1500 })
+  })
+
+  it.each(['pending', 'denied', 'blocked'])(
+    'ignores a delayed %s touch after consent is granted and allows later touches',
+    async (state) => {
+      const delayedTouch = deferredResponse()
+      post
+        .mockResolvedValueOnce({
+          data: { enabled: true, state: 'pending', token: TOKEN_A, window_days: 30 }
+        })
+        .mockReturnValueOnce(delayedTouch.promise)
+        .mockResolvedValueOnce({ data: { enabled: true, state: 'granted' } })
+
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      const touch = captureAcquisitionTouch({ hostname: 'menghuan.si', search: PINNED_URL })
+      await Promise.resolve()
+      expect(post).toHaveBeenCalledTimes(2)
+      expect(await acceptAcquisitionConsent()).toBe(true)
+
+      delayedTouch.resolve({
+        data: { enabled: true, state, token: TOKEN_B, window_days: 90 }
+      })
+      await touch
+      expect(acquisitionConsentPrompt.visible).toBe(false)
+      expect(acquisitionConsentPrompt.windowDays).toBe(30)
+
+      post.mockResolvedValueOnce({
+        data: { enabled: true, state: 'pending', token: TOKEN_B, window_days: 45 }
+      })
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      expect(post).toHaveBeenCalledTimes(4)
+      expect(post.mock.calls[3]?.[1]).toEqual(expect.objectContaining({ previous_token: undefined }))
+      expect(acquisitionConsentPrompt.visible).toBe(false)
+      expect(acquisitionConsentPrompt.windowDays).toBe(45)
+      expect(await acceptAcquisitionConsent()).toBe(false)
+    }
+  )
+
+  it('keeps a delayed claim single-flight and permits a retry after failure', async () => {
+    const delayedClaim = deferredResponse()
+    post
+      .mockResolvedValueOnce({
+        data: { enabled: true, state: 'pending', token: TOKEN_A, window_days: 30 }
+      })
+      .mockReturnValueOnce(delayedClaim.promise)
+
+    await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+    const claim = acceptAcquisitionConsent()
+    expect(acquisitionConsentPrompt.submitting).toBe(true)
+    expect(await acceptAcquisitionConsent()).toBe(false)
+    expect(post).toHaveBeenCalledTimes(2)
+
+    delayedClaim.resolve({ data: { enabled: true, state: 'pending' } })
+    expect(await claim).toBe(false)
+    expect(acquisitionConsentPrompt.visible).toBe(true)
+    expect(acquisitionConsentPrompt.submitting).toBe(false)
+
+    post.mockRejectedValueOnce(new Error('offline'))
+    expect(await acceptAcquisitionConsent()).toBe(false)
+    expect(acquisitionConsentPrompt.visible).toBe(true)
+    expect(acquisitionConsentPrompt.submitting).toBe(false)
+
+    post.mockResolvedValueOnce({ data: { enabled: true, state: 'granted' } })
+    expect(await acceptAcquisitionConsent()).toBe(true)
+    expect(post).toHaveBeenLastCalledWith(
+      '/acquisition/claim',
+      { token: TOKEN_A, consent: true },
+      { timeout: 1500 }
+    )
+    expect(acquisitionConsentPrompt.visible).toBe(false)
+    expect(acquisitionConsentPrompt.submitting).toBe(false)
+  })
+
+  describe.each([
+    { choice: 'refusal', optOut: rejectAcquisitionConsent },
+    { choice: 'withdrawal', optOut: withdrawAcquisitionConsent }
+  ])('after $choice', ({ optOut }) => {
+    it.each(['pending', 'granted'])(
+      'ignores a delayed %s touch and skips queued and subsequent touches',
+      async (state) => {
+        const delayedTouch = deferredResponse()
+        post
+          .mockResolvedValueOnce({
+            data: { enabled: true, state: 'pending', token: TOKEN_A, window_days: 30 }
+          })
+          .mockReturnValueOnce(delayedTouch.promise)
+          .mockResolvedValueOnce({ data: { enabled: true, state: 'denied' } })
+
+        await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+        const touch = captureAcquisitionTouch({ hostname: 'menghuan.si', search: PINNED_URL })
+        await Promise.resolve()
+        expect(post).toHaveBeenCalledTimes(2)
+        const queuedTouch = captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+        await optOut()
+        expect(acquisitionConsentPrompt.visible).toBe(false)
+
+        delayedTouch.resolve({
+          data: { enabled: true, state, token: TOKEN_B, window_days: 90 }
+        })
+        await Promise.all([touch, queuedTouch])
+        expect(acquisitionConsentPrompt.visible).toBe(false)
+        expect(acquisitionConsentPrompt.windowDays).toBe(30)
+        expect(await acceptAcquisitionConsent()).toBe(false)
+        await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+        expect(post).toHaveBeenCalledTimes(3)
+        expect(post.mock.calls[2]?.[0]).toBe('/acquisition/reject')
+      }
+    )
+
+    it('keeps the local opt-out when persistence fails and an old touch completes', async () => {
+      const delayedTouch = deferredResponse()
+      post
+        .mockResolvedValueOnce({
+          data: { enabled: true, state: 'pending', token: TOKEN_A, window_days: 30 }
+        })
+        .mockReturnValueOnce(delayedTouch.promise)
+        .mockRejectedValueOnce(new Error('offline'))
+
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      const touch = captureAcquisitionTouch({ hostname: 'menghuan.si', search: PINNED_URL })
+      await Promise.resolve()
+      expect(post).toHaveBeenCalledTimes(2)
+      await optOut()
+      delayedTouch.resolve({
+        data: { enabled: true, state: 'pending', token: TOKEN_B, window_days: 30 }
+      })
+      await touch
+
+      expect(acquisitionConsentPrompt.visible).toBe(false)
+      expect(await acceptAcquisitionConsent()).toBe(false)
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      expect(post).toHaveBeenCalledTimes(3)
+    })
+
+    it('ignores a delayed successful claim and keeps the local opt-out', async () => {
+      const delayedClaim = deferredResponse()
+      post
+        .mockResolvedValueOnce({
+          data: { enabled: true, state: 'pending', token: TOKEN_A, window_days: 30 }
+        })
+        .mockReturnValueOnce(delayedClaim.promise)
+        .mockResolvedValueOnce({ data: { enabled: true, state: 'denied' } })
+
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      const claim = acceptAcquisitionConsent()
+      expect(acquisitionConsentPrompt.submitting).toBe(true)
+      await optOut()
+      delayedClaim.resolve({ data: { enabled: true, state: 'granted' } })
+
+      expect(await claim).toBe(false)
+      expect(acquisitionConsentPrompt.visible).toBe(false)
+      expect(acquisitionConsentPrompt.submitting).toBe(false)
+      await captureAcquisitionTouch({ hostname: 'menghuan.si', search: PROFILE_URL })
+      expect(post).toHaveBeenCalledTimes(3)
+    })
   })
 })

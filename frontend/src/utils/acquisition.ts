@@ -46,6 +46,7 @@ export const acquisitionConsentPrompt = reactive({
 
 let pendingToken = ''
 let pageChoice: AcquisitionConsentState = ''
+let consentVersion = 0
 let touchQueue: Promise<void> = Promise.resolve()
 
 function enqueueTouch(task: () => Promise<void>): Promise<void> {
@@ -155,12 +156,16 @@ export async function captureAcquisitionTouch(
     if (pageChoice === 'denied' || pageChoice === 'blocked') {
       return
     }
+    const requestConsentVersion = consentVersion
     try {
       const { data } = await apiClient.post<AcquisitionResponse>(
         '/acquisition/touch',
         { ...parameters, previous_token: pendingToken || undefined },
         { timeout: 1500 }
       )
+      if (requestConsentVersion !== consentVersion) {
+        return
+      }
       applyResponse(data, pageChoice !== 'granted')
     } catch {
       // Attribution is best-effort and never blocks browsing or authentication.
@@ -173,15 +178,17 @@ export async function acceptAcquisitionConsent(): Promise<boolean> {
     return false
   }
   acquisitionConsentPrompt.submitting = true
+  const requestConsentVersion = consentVersion
   try {
     const { data } = await apiClient.post<AcquisitionResponse>(
       '/acquisition/claim',
       { token: pendingToken, consent: true },
       { timeout: 1500 }
     )
-    if (data?.state !== 'granted') {
+    if (requestConsentVersion !== consentVersion || data?.state !== 'granted') {
       return false
     }
+    consentVersion += 1
     pageChoice = 'granted'
     clearPrompt()
     return true
@@ -193,6 +200,7 @@ export async function acceptAcquisitionConsent(): Promise<boolean> {
 }
 
 export async function rejectAcquisitionConsent(): Promise<void> {
+  consentVersion += 1
   pageChoice = 'denied'
   clearPrompt()
   try {
@@ -203,6 +211,7 @@ export async function rejectAcquisitionConsent(): Promise<void> {
 }
 
 export async function withdrawAcquisitionConsent(): Promise<boolean> {
+  consentVersion += 1
   pageChoice = 'denied'
   clearPrompt()
   try {
@@ -237,6 +246,7 @@ export async function getAcquisitionStatus(): Promise<AcquisitionStatus> {
 }
 
 export function resetAcquisitionForTests(): void {
+  consentVersion += 1
   pageChoice = ''
   touchQueue = Promise.resolve()
   acquisitionConsentPrompt.visible = false
