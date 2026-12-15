@@ -66,11 +66,12 @@ registration_rows AS (
     SELECT 'registrations'::text AS report_section,
            to_char(u.created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS beijing_day,
            u.acquisition_content,
-           1::bigint AS registrations
+           count(*)::bigint AS registrations
     FROM attributed_users AS u
     CROSS JOIN params AS p
     WHERE u.created_at >= p.start_at
       AND u.created_at < p.end_at
+    GROUP BY 1, 2, 3
 ),
 normalized_orders AS (
     SELECT o.id,
@@ -93,7 +94,10 @@ normalized_orders AS (
                'unknown'
            ) AS provider_key,
            NULLIF(BTRIM(o.payment_trade_no), '') AS payment_trade_no,
-           NULLIF(BTRIM(o.provider_snapshot ->> 'provider_instance_id'), '') AS provider_instance_id,
+           COALESCE(
+               NULLIF(BTRIM(o.provider_snapshot ->> 'provider_instance_id'), ''),
+               NULLIF(BTRIM(o.provider_instance_id), '')
+           ) AS provider_instance_id,
            NULLIF(BTRIM(o.provider_snapshot ->> 'merchant_id'), '') AS merchant_id,
            NULLIF(UPPER(BTRIM(o.provider_snapshot ->> 'currency')), '') AS snapshot_currency,
            NULLIF(LOWER(BTRIM(COALESCE(
@@ -256,10 +260,10 @@ payment_rows AS (
       AND s.paid_at < p.end_at
     GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
 ),
+-- Each canonical order represents one user's receipt, even when other users
+-- have the same provider reference. Keep that scope for all refund evidence.
 refund_audit_events AS (
-    SELECT c.receipt_identity,
-           c.id AS canonical_order_id,
-           c.user_id,
+    SELECT c.id AS canonical_order_id,
            c.acquisition_content,
            c.amount AS order_amount,
            c.pay_amount,
@@ -297,9 +301,7 @@ refund_audit_events AS (
        OR a.action LIKE 'REFUND_SUCCESS\_%' ESCAPE '\'
 ),
 deduplicated_refund_audits AS (
-    SELECT e.receipt_identity,
-           e.canonical_order_id,
-           e.user_id,
+    SELECT e.canonical_order_id,
            e.acquisition_content,
            e.order_amount,
            e.pay_amount,
@@ -313,23 +315,17 @@ deduplicated_refund_audits AS (
            MAX(e.refund_units) AS refund_units,
            MIN(e.occurred_at) AS occurred_at
     FROM refund_audit_events AS e
-    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 ),
 audit_refund_totals AS (
-    SELECT receipt_identity,
-           SUM(GREATEST(refund_units, 0)) AS audit_refund_units
-    FROM deduplicated_refund_audits
-    GROUP BY receipt_identity
-),
-orders_with_audit_refunds AS (
-    SELECT DISTINCT receipt_identity
+    SELECT canonical_order_id,
+           SUM(refund_units) AS audit_refund_units
     FROM deduplicated_refund_audits
     WHERE refund_units > 0
+    GROUP BY canonical_order_id
 ),
 legacy_refund_events AS (
-    SELECT c.receipt_identity,
-           c.id AS canonical_order_id,
-           c.user_id,
+    SELECT c.id AS canonical_order_id,
            c.acquisition_content,
            c.amount AS order_amount,
            c.pay_amount,
@@ -343,8 +339,8 @@ legacy_refund_events AS (
            GREATEST(c.refund_amount, 0) AS refund_units,
            c.refund_at AS occurred_at
     FROM canonical_success AS c
-    LEFT JOIN orders_with_audit_refunds AS a ON a.receipt_identity = c.receipt_identity
-    WHERE a.receipt_identity IS NULL
+    LEFT JOIN audit_refund_totals AS a ON a.canonical_order_id = c.id
+    WHERE a.canonical_order_id IS NULL
       AND c.refund_at IS NOT NULL
       AND COALESCE(c.refund_amount, 0) > 0
       AND c.order_status IN (
@@ -362,7 +358,7 @@ bounded_refund_events AS (
            LEAST(
                GREATEST(COALESCE(e.order_amount, 0), 0),
                SUM(GREATEST(e.refund_units, 0)) OVER (
-                   PARTITION BY e.receipt_identity
+                   PARTITION BY e.canonical_order_id
                    ORDER BY e.occurred_at, e.refund_unit
                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
                )
@@ -371,7 +367,7 @@ bounded_refund_events AS (
                GREATEST(COALESCE(e.order_amount, 0), 0),
                COALESCE(
                    SUM(GREATEST(e.refund_units, 0)) OVER (
-                       PARTITION BY e.receipt_identity
+                       PARTITION BY e.canonical_order_id
                        ORDER BY e.occurred_at, e.refund_unit
                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
                    ),
@@ -408,7 +404,7 @@ refund_evidence_anomalies AS (
                ELSE NULL
            END AS refund_evidence_reason
     FROM canonical_success AS c
-    LEFT JOIN audit_refund_totals AS t ON t.receipt_identity = c.receipt_identity
+    LEFT JOIN audit_refund_totals AS t ON t.canonical_order_id = c.id
     WHERE c.order_status IN ('REFUNDED', 'PARTIALLY_REFUNDED')
 ),
 refund_rows AS (
