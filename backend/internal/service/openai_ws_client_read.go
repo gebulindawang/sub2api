@@ -16,7 +16,6 @@ import (
 type openAIWSClientReadResult struct {
 	messageType coderws.MessageType
 	payload     []byte
-	err         error
 }
 
 // A socket has one physical reader across turns and account retries. Policy,
