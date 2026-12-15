@@ -175,12 +175,14 @@ func TestMediaBillingJobIntegration_ListLeasesAcrossWorkers(t *testing.T) {
 	ctx := context.Background()
 	fixture := newMediaBillingIntegrationFixture(t, 10)
 	base := fmt.Sprintf("media-lease-%d-", time.Now().UnixNano())
+	// PostgreSQL compares available_at against its own clock when claiming jobs.
+	availableAt := time.Unix(0, 0).UTC()
 	for i := 0; i < 2; i++ {
 		intent := fixture.intent(base+fmt.Sprint(i), 0)
 		_, err := fixture.repo.CreateMediaBillingJob(ctx, &service.MediaBillingJob{
 			ID: base + fmt.Sprint(i), Kind: service.MediaBillingKindImage,
 			UserID: fixture.user.ID, APIKeyID: fixture.apiKey.ID, AccountID: fixture.account.ID, GroupID: fixture.group.ID,
-			Status: service.MediaBillingReady, Intent: intent,
+			Status: service.MediaBillingReady, Intent: intent, AvailableAt: availableAt,
 		})
 		require.NoError(t, err)
 	}
@@ -209,9 +211,12 @@ func TestMediaBillingJobIntegration_ListLeasesAcrossWorkers(t *testing.T) {
 	seen := map[string]struct{}{}
 	for jobs := range results {
 		require.Len(t, jobs, 1)
+		require.NotContains(t, seen, jobs[0].ID, "workers must claim distinct jobs")
 		seen[jobs[0].ID] = struct{}{}
 	}
 	require.Len(t, seen, 2)
+	require.Contains(t, seen, base+"0")
+	require.Contains(t, seen, base+"1")
 
 	leased, err := fixture.repo.ListMediaBillingJobs(ctx, 32)
 	require.NoError(t, err)
