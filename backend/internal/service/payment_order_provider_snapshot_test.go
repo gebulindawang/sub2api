@@ -186,6 +186,23 @@ func TestBuildPaymentOrderProviderSnapshot_IncludesProviderCurrency(t *testing.T
 	}, CreateOrderRequest{})
 	require.Equal(t, "USD", airwallexSnapshot["currency"])
 	require.Equal(t, "acct-78", airwallexSnapshot["merchant_id"])
+
+	epusdtSnapshot := buildPaymentOrderProviderSnapshot(&payment.InstanceSelection{
+		InstanceID:  "79",
+		ProviderKey: payment.TypeEpusdt,
+		Config: map[string]string{
+			"currency":  "cny",
+			"pid":       "merchant-79",
+			"network":   "TRON",
+			"token":     "usdt",
+			"secretKey": "secret",
+		},
+	}, CreateOrderRequest{})
+	require.Equal(t, "CNY", epusdtSnapshot["currency"])
+	require.Equal(t, "merchant-79", epusdtSnapshot["merchant_id"])
+	require.Equal(t, "tron", epusdtSnapshot["network"])
+	require.Equal(t, "USDT", epusdtSnapshot["token"])
+	require.NotContains(t, epusdtSnapshot, "secretKey")
 }
 
 func valueOrEmpty(v *string) string {

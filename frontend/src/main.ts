@@ -8,6 +8,7 @@ import { useAppStore } from '@/stores/app'
 import { applySiteTheme, migrateThemePreferenceToDarkDefault } from '@/composables/useSiteTheme'
 import { updateFavicon } from '@/utils/branding'
 import { applyDocumentTitle } from '@/router/documentTitle'
+import { captureAcquisitionTouch } from '@/utils/acquisition'
 import './styles/fonts.css'
 import './style.css'
 
@@ -36,6 +37,13 @@ async function bootstrap() {
   // on a slow connection each of those is a second or more of blank screen. Start both now and wait for both.
   const localeReady = initI18n()
 
+  void captureAcquisitionTouch()
+  router.afterEach((to) => {
+    const path = to.fullPath.split('#', 1)[0]
+    const queryStart = path.indexOf('?')
+    const search = queryStart >= 0 ? path.slice(queryStart) : ''
+    void captureAcquisitionTouch({ search })
+  })
   app.use(router) // installing the router starts the initial navigation: guards plus the route's lazy component chunk
   app.use(i18n)
   // Nuxt UI (Vue mode): head, router links, bundled icons and its color variables.

@@ -7,6 +7,7 @@ import { applyDocumentTitle, readLoadedAdminCustomMenuItems } from '@/router/doc
 import ConfirmHost from '@/components/common/ConfirmHost.vue'
 import StepUpGate from '@/components/auth/StepUpGate.vue'
 import AppUpdateBanner from '@/components/common/AppUpdateBanner.vue'
+import AcquisitionConsentBanner from '@/components/acquisition/AcquisitionConsentBanner.vue'
 import { useAppUpdate } from '@/composables/useAppUpdate'
 import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 import { stepUpSkipVisible } from '@/composables/useStepUpSkip'
@@ -410,5 +411,6 @@ onMounted(async () => {
     <AppUpdateBanner />
     <AppUpdateDialog v-if="showAppUpdateDialog" />
     <ReleaseChangelogModal v-if="showReleaseChangelogModal" />
+    <AcquisitionConsentBanner />
   </UApp>
 </template>

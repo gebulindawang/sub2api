@@ -203,6 +203,7 @@ docs/*
 !docs/ADMIN_PAYMENT_INTEGRATION_API.md
 !docs/ASYNC_IMAGE_TASKS.md
 !docs/BATCH_IMAGE_MVP.md
+!docs/MENGHUAN_X_ATTRIBUTION.md
 !docs/COMPOSITE_GROUPS.md
 !docs/legal/
 !docs/legal/*.md

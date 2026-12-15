@@ -46,10 +46,23 @@ func RegisterAuthRoutes(
 	}
 
 	// 公开接口
+	acquisitionGroup := v1.Group("/acquisition")
+	acquisitionGroup.Use(servermiddleware.NewMainSiteOnlyMiddleware())
+	{
+		limiter := rateLimiter.LimitWithOptions("acquisition-token", 60, time.Minute, middleware.RateLimitOptions{
+			FailureMode: middleware.RateLimitFailOpen,
+		})
+		acquisitionGroup.GET("/status", limiter, h.Auth.AcquisitionStatus)
+		acquisitionGroup.POST("/touch", limiter, h.Auth.AcquisitionTouch)
+		acquisitionGroup.POST("/claim", limiter, h.Auth.AcquisitionClaim)
+		acquisitionGroup.POST("/reject", limiter, h.Auth.AcquisitionReject)
+	}
+
 	auth := v1.Group("/auth")
 	auth.Use(servermiddleware.BackendModeAuthGuard(settingService))
 	// 认证事件（登录/注册/2FA/token 刷新失败）入审计
 	auth.Use(gin.HandlerFunc(auditLog))
+	auth.Use(h.Auth.AcquisitionContextMiddleware())
 	{
 		// 注册/登录/2FA/验证码发送均属于高风险入口，增加服务端兜底限流（Redis 故障时 fail-close）
 		auth.POST("/register", rateLimiter.LimitWithOptions("auth-register", 5, time.Minute, middleware.RateLimitOptions{

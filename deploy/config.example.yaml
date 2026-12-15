@@ -89,6 +89,19 @@ server:
     max_upload_buffer_per_stream: 524288
 
 # =============================================================================
+# First-touch acquisition attribution (optional)
+# 首次触达归因（可选；默认关闭，先完成迁移和灰度后再开启）
+# =============================================================================
+acquisition:
+  enabled: false
+  # First qualifying visit in the same browser remains eligible for this many
+  # days. Supported range: 1-90; the proposed launch value is 30.
+  window_days: 30
+  # Exact first-party hosts allowed to mint and attach attribution.
+  allowed_hosts:
+    - menghuan.si
+
+# =============================================================================
 # WebAuthn / Passkey Configuration
 # WebAuthn / Passkey 配置
 # =============================================================================

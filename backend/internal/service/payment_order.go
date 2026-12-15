@@ -504,6 +504,12 @@ func buildPaymentOrderProviderSnapshot(sel *payment.InstanceSelection, req Creat
 			snapshot["merchant_id"] = merchantID
 		}
 		snapshot["currency"] = paymentProviderConfigCurrency(providerKey, sel.Config)
+		if network := strings.ToLower(strings.TrimSpace(sel.Config["network"])); network != "" {
+			snapshot["network"] = network
+		}
+		if token := strings.ToUpper(strings.TrimSpace(sel.Config["token"])); token != "" {
+			snapshot["token"] = token
+		}
 	}
 
 	if len(snapshot) == 1 {

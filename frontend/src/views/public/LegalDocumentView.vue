@@ -55,6 +55,9 @@
             &copy; {{ currentYear }} {{ siteName }}. {{ t('home.footer.allRightsReserved') }}
           </p>
         </article>
+        <AcquisitionPrivacyControl
+          v-if="!loading && activeId === 'privacy' && !isAdminComplianceDocument"
+        />
       </main>
     </div>
   </div>
@@ -66,6 +69,7 @@ import { useRoute } from 'vue-router'
 import { marked } from 'marked'
 import { useI18n } from 'vue-i18n'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
+import AcquisitionPrivacyControl from '@/components/acquisition/AcquisitionPrivacyControl.vue'
 import { LEGAL_UPDATED_AT, interpolateLegalMarkdown, mergeLegalDocuments, resolveLegalDocumentId } from '@/legal/catalog'
 import { applyRouteSeoMeta, expandSeoDescription } from '@/router/seo'
 import { sanitizeMarkdownHtml } from '@/utils/sanitize'

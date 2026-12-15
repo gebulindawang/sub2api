@@ -12,6 +12,7 @@ import (
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
+	"github.com/Wei-Shaw/sub2api/internal/acquisition"
 )
 
 // ErrUserSQLNotSingular is returned when a singular user query matches more than one row.
@@ -567,34 +568,7 @@ func insertUserSQL(ctx context.Context, exec UserSQLExecutor, in *User, applyDef
 		}
 	}
 
-	const query = `
-INSERT INTO users (
-	created_at, updated_at, deleted_at,
-	email, password_hash, role, balance, frozen_balance, concurrency, status,
-	username, notes,
-	totp_secret_encrypted, totp_enabled, totp_enabled_at,
-	signup_source, last_login_at, last_active_at,
-	restrict_public_groups,
-	balance_notify_enabled, balance_notify_threshold_type, balance_notify_threshold,
-	balance_notify_extra_emails, balance_notify_primary_email_disabled,
-	total_recharged, rpm_limit,
-	subsite_id, subsite_bound_at, subsite_pre_migration_balance,
-	balance_disabled
-) VALUES (
-	$1, $2, $3,
-	$4, $5, $6, $7, $8, $9, $10,
-	$11, $12,
-	$13, $14, $15,
-	$16, $17, $18,
-	$19,
-	$20, $21, $22,
-	$23, $24,
-	$25, $26,
-	$27, $28, $29,
-	$30
-) RETURNING id`
-
-	rows, err := exec.QueryContext(ctx, query,
+	args := []any{
 		createdAt, updatedAt, userNullTimeArg(in.DeletedAt),
 		in.Email, in.PasswordHash, role, in.Balance, in.FrozenBalance, concurrency, status,
 		in.Username, in.Notes,
@@ -606,7 +580,45 @@ INSERT INTO users (
 		in.TotalRecharged, in.RPMLimit,
 		userNullInt64Arg(in.SubsiteID), userNullTimeArg(in.SubsiteBoundAt), in.SubsitePreMigrationBalance,
 		in.BalanceDisabled,
-	)
+	}
+
+	// Attach consented first-touch evidence only to this insert, inside the
+	// registration transaction. Unattributed users use the original column list.
+	var acquisitionColumns, acquisitionValues string
+	if touch, ok := acquisition.TouchFromContext(ctx); ok {
+		acquisitionColumns = `, acquisition_source, acquisition_medium, acquisition_campaign, acquisition_content, acquisition_first_seen_at`
+		acquisitionValues = `, $31, $32, $33, $34, $35`
+		args = append(args, touch.Source, touch.Medium, touch.Campaign, touch.Content, touch.FirstSeenAt)
+	}
+
+	query := `
+INSERT INTO users (
+	created_at, updated_at, deleted_at,
+	email, password_hash, role, balance, frozen_balance, concurrency, status,
+	username, notes,
+	totp_secret_encrypted, totp_enabled, totp_enabled_at,
+	signup_source, last_login_at, last_active_at,
+	restrict_public_groups,
+	balance_notify_enabled, balance_notify_threshold_type, balance_notify_threshold,
+	balance_notify_extra_emails, balance_notify_primary_email_disabled,
+	total_recharged, rpm_limit,
+	subsite_id, subsite_bound_at, subsite_pre_migration_balance,
+	balance_disabled` + acquisitionColumns + `
+) VALUES (
+	$1, $2, $3,
+	$4, $5, $6, $7, $8, $9, $10,
+	$11, $12,
+	$13, $14, $15,
+	$16, $17, $18,
+	$19,
+	$20, $21, $22,
+	$23, $24,
+	$25, $26,
+	$27, $28, $29,
+	$30` + acquisitionValues + `
+) RETURNING id`
+
+	rows, err := exec.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

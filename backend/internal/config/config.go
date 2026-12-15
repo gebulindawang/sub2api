@@ -162,6 +162,7 @@ type Config struct {
 	AliyunMT                AliyunMachineTranslationConfig `mapstructure:"aliyun_machine_translation"`
 	Backup                  BackupConfig                   `mapstructure:"backup"`
 	Plugins                 PluginConfig                   `mapstructure:"plugins"`
+	Acquisition             AcquisitionConfig              `mapstructure:"acquisition"`
 	Subsite                 SubsiteConfig                  `mapstructure:"subsite"`
 }
 
@@ -170,6 +171,12 @@ type Config struct {
 type AliyunMachineTranslationConfig struct {
 	AccessKeyID     string `mapstructure:"access_key_id"`
 	AccessKeySecret string `mapstructure:"access_key_secret"`
+}
+
+type AcquisitionConfig struct {
+	Enabled      bool     `mapstructure:"enabled"`
+	WindowDays   int      `mapstructure:"window_days"`
+	AllowedHosts []string `mapstructure:"allowed_hosts"`
 }
 
 // SubsiteConfig 控制分站边缘层认证、DNS CNAME 目标、保留域名与 On-Demand TLS 签发限流。
@@ -2759,6 +2766,12 @@ func setDefaults() {
 	viper.SetDefault("server.h2c.max_upload_buffer_per_connection", 2<<20) // 2MB
 	viper.SetDefault("server.h2c.max_upload_buffer_per_stream", 512<<10)   // 512KB
 
+	// Optional first-touch acquisition attribution. Disabled by default so the
+	// migration and binary can roll out before collection is switched on.
+	viper.SetDefault("acquisition.enabled", false)
+	viper.SetDefault("acquisition.window_days", 30)
+	viper.SetDefault("acquisition.allowed_hosts", []string{"menghuan.si"})
+
 	// Log
 	viper.SetDefault("log.level", "info")
 	viper.SetDefault("log.format", "console")
@@ -3555,6 +3568,19 @@ func setEnvReachableDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if c.Acquisition.WindowDays == 0 {
+		c.Acquisition.WindowDays = 30
+	}
+	if c.Acquisition.WindowDays < 1 || c.Acquisition.WindowDays > 90 {
+		return fmt.Errorf("acquisition.window_days must be between 1 and 90")
+	}
+	for _, host := range c.Acquisition.AllowedHosts {
+		host = strings.TrimSpace(host)
+		if host == "" || strings.Contains(host, "://") || strings.ContainsAny(host, "/?#@") {
+			return fmt.Errorf("acquisition.allowed_hosts entries must be hostnames without scheme or path")
+		}
+	}
+
 	if c.Gateway.APIKeyQueue.MaxWaiting < 0 || c.Gateway.APIKeyQueue.MaxWaiting > 10000 || c.Gateway.APIKeyQueue.TimeoutSeconds < 0 || c.Gateway.APIKeyQueue.TimeoutSeconds > 3600 {
 		return fmt.Errorf("gateway.api_key_queue must have 0..10000 waiters and 0..3600 timeout seconds")
 	}
