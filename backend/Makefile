@@ -1,7 +1,8 @@
 .PHONY: build generate test test-unit test-integration test-e2e prepush
 
 VERSION ?= $(shell ./scripts/resolve-version.sh)
-LDFLAGS ?= -s -w -X main.Version=$(VERSION)
+COMMIT ?= $(shell git rev-parse --verify HEAD 2>/dev/null || echo unknown)
+LDFLAGS ?= -s -w -X main.Version=$(VERSION) -X main.Commit=$(COMMIT)
 
 build:
 	CGO_ENABLED=0 go build -tags embed -ldflags="$(LDFLAGS)" -trimpath -o bin/server ./cmd/server

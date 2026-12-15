@@ -2,10 +2,10 @@
 
 # 一键编译前后端。前端必须先生成，后端 release build 才能把 dist
 # 嵌入二进制；否则服务会正常启动但根路径静默返回 404。
-build: build-frontend build-backend
+build: build-frontend
 
 # 编译后端（复用 backend/Makefile）
-build-backend:
+build build-backend:
 	@$(MAKE) -C backend build
 
 # 编译前端（需要已安装依赖）。构建末尾会写 backend/internal/web/dist/frontend-build.json，
@@ -22,7 +22,10 @@ verify-embed:
 verify-spa:
 	@node deploy/spa/verify-spa-bundle.mjs frontend backend/internal/web/dist
 
-release-spa: build-frontend build-backend verify-embed verify-spa
+# 即使启用 make -j，也在 Go 完成嵌入后才核对二进制和 SPA。
+release-spa: build
+	@pnpm --dir frontend run verify:embed --strict --binary ../backend/bin/server --expect-version "$(shell ./backend/scripts/resolve-version.sh)"
+	@$(MAKE) verify-spa
 
 # 运行测试（后端 + 前端）
 # Public repository guard. Run before every commit; CI runs the same script.
