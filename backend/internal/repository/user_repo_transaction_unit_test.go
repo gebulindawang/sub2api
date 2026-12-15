@@ -35,7 +35,7 @@ func TestGetByIDReusesCreditTransaction(t *testing.T) {
 		"balance_notify_extra_emails", "balance_notify_primary_email_disabled",
 		"total_recharged", "rpm_limit",
 		"subsite_id", "subsite_bound_at", "subsite_pre_migration_balance",
-		"balance_disabled",
+		"balance_disabled", "role_version",
 	}
 	mock.ExpectQuery(`SELECT .* FROM users WHERE id = \$1 AND deleted_at IS NULL`).
 		WithArgs(int64(42)).
@@ -50,13 +50,14 @@ func TestGetByIDReusesCreditTransaction(t *testing.T) {
 			"[]", false,
 			0.0, 0,
 			nil, nil, 0.0,
-			false,
+			false, int64(1),
 		))
 	mock.ExpectQuery(`SELECT user_id, group_id FROM user_allowed_groups`).WillReturnRows(sqlmock.NewRows([]string{"user_id", "group_id"}).AddRow(42, 7))
 	user, err := NewUserRepository(client, db).GetByID(dbent.NewTxContext(ctx, tx), 42)
 	require.NoError(t, err)
 	require.EqualValues(t, 42, user.ID)
 	require.Equal(t, 3.5, user.Balance)
+	require.Equal(t, int64(1), user.TokenVersion)
 	require.Equal(t, []int64{7}, user.AllowedGroups)
 	mock.ExpectRollback()
 	require.NoError(t, tx.Rollback())
