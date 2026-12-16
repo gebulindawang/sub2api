@@ -21,17 +21,10 @@ func isDeepSeekChatMaxTokensTarget(account *Account, body []byte) bool {
 	return isDeepSeekModelID(gjson.GetBytes(body, "model").String())
 }
 
-// normalizeDeepSeekChatMaxTokens maps top-level max_completion_tokens onto
-// max_tokens for DeepSeek Chat Completions requests when max_tokens is absent
-// (or null). DeepSeek's /v1/chat/completions endpoint silently ignores
-// max_completion_tokens, causing both direct Chat Completions callers and
-// translated Responses/Messages fallbacks to generate unbounded outputs.
-//
-// Fast path: returns body untouched with zero allocations when
-// "max_completion_tokens" does not appear in body, when the request does not
-// target DeepSeek, or when max_tokens is already specified. Uses sjson
-// surgical edits so the rest of the JSON payload (and its Prompt Cache prefix
-// key ordering) stays byte-identical without full map decode/re-encode.
+// normalizeDeepSeekChatMaxTokens keeps only max_tokens when both top-level
+// limits are present. A non-null max_tokens wins, otherwise a non-null
+// max_completion_tokens supplies the limit. Leave a lone null field as sent.
+// Targeted edits preserve the rest of the payload and Prompt Cache key order.
 func normalizeDeepSeekChatMaxTokens(account *Account, body []byte) []byte {
 	if len(body) == 0 || !bytes.Contains(body, jsonKeyMaxCompletionTokens) {
 		return body
@@ -40,21 +33,21 @@ func normalizeDeepSeekChatMaxTokens(account *Account, body []byte) []byte {
 		return body
 	}
 	mct := gjson.GetBytes(body, "max_completion_tokens")
-	if !mct.Exists() || mct.Type == gjson.Null {
+	if !mct.Exists() {
 		return body
 	}
-	if mt := gjson.GetBytes(body, "max_tokens"); mt.Exists() && mt.Type != gjson.Null {
-		return body
-	}
-	rawVal := strings.TrimSpace(mct.Raw)
-	if rawVal == "" {
+	mt := gjson.GetBytes(body, "max_tokens")
+	if !mt.Exists() && mct.Type == gjson.Null {
 		return body
 	}
 	updated, err := sjson.DeleteBytes(body, "max_completion_tokens")
 	if err != nil {
 		return body
 	}
-	updated, err = sjson.SetRawBytes(updated, "max_tokens", []byte(rawVal))
+	if mt.Type != gjson.Null || mct.Type == gjson.Null {
+		return updated
+	}
+	updated, err = sjson.SetRawBytes(updated, "max_tokens", []byte(mct.Raw))
 	if err != nil {
 		return body
 	}

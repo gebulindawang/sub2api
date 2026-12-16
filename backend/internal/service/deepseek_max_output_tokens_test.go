@@ -309,6 +309,7 @@ func TestDeepSeekChatCompletions_NormalizesMaxCompletionTokensToMaxTokens(t *tes
 		require.Error(t, err)
 		require.NotNil(t, upstream.lastReq)
 		require.True(t, strings.HasSuffix(upstream.lastReq.URL.Path, "/chat/completions"))
+		require.True(t, json.Valid(upstream.lastBody), "invalid outbound JSON: %s", upstream.lastBody)
 		return upstream.lastBody
 	}
 
@@ -324,24 +325,46 @@ func TestDeepSeekChatCompletions_NormalizesMaxCompletionTokensToMaxTokens(t *tes
 		require.True(t, strings.HasPrefix(string(out), expectedPrefix), "got: %s", string(out))
 	})
 
-	t.Run("both max_tokens and max_completion_tokens does not overwrite max_tokens", func(t *testing.T) {
-		body := []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"max_tokens":64,"max_completion_tokens":32,"stream":false}`)
-		out := runChat(t, deepSeekAdaptiveTestAccount(), body)
-		require.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
-	})
+	for _, tc := range []struct {
+		name   string
+		fields string
+		want   string
+	}{
+		{"both fields prefer max_tokens", `"max_tokens":64,"max_completion_tokens":32`, "64"},
+		{"zero max_tokens wins", `"max_tokens":0,"max_completion_tokens":32`, "0"},
+		{"null max_tokens falls back to max_completion_tokens", `"max_tokens":null,"max_completion_tokens":32`, "32"},
+		{"null max_completion_tokens is dropped", `"max_tokens":64,"max_completion_tokens":null`, "64"},
+		{"both null keep only max_tokens", `"max_tokens":null,"max_completion_tokens":null`, "null"},
+		{"max_tokens alone", `"max_tokens":64`, "64"},
+		{"null max_tokens alone", `"max_tokens":null`, "null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],` + tc.fields + `,"stream":false}`)
+			out := runChat(t, deepSeekAdaptiveTestAccount(), body)
+			require.Equal(t, tc.want, gjson.GetBytes(out, "max_tokens").Raw)
+			require.False(t, gjson.GetBytes(out, "max_completion_tokens").Exists(), "got: %s", out)
+		})
+	}
 
-	t.Run("null max_tokens with max_completion_tokens promotes max_completion_tokens", func(t *testing.T) {
-		body := []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"max_tokens":null,"max_completion_tokens":32,"stream":false}`)
-		out := runChat(t, deepSeekAdaptiveTestAccount(), body)
-		require.Equal(t, int64(32), gjson.GetBytes(out, "max_tokens").Int())
-		require.False(t, gjson.GetBytes(out, "max_completion_tokens").Exists())
+	t.Run("OpenGateway mapped DeepSeek UltraFast drops only the top-level max_completion_tokens", func(t *testing.T) {
+		account := openAIChatOnlyRelayTestAccount()
+		account.Credentials["model_mapping"] = map[string]any{"fast-alias": "deepseek/deepseek-v4.1-flash-ultrafast"}
+		body := []byte(`{"model":"fast-alias", "messages":[{"role":"user","content":"hi"}], "metadata":{"max_completion_tokens":8}, "max_completion_tokens":32, "max_tokens":64, "stream":false}`)
+		out := runChat(t, account, body)
+		want := `{"model":"deepseek/deepseek-v4.1-flash-ultrafast", "messages":[{"role":"user","content":"hi"}], "metadata":{"max_completion_tokens":8}, "max_tokens":64, "stream":false}`
+		require.Equal(t, want, string(out))
 	})
 
 	t.Run("null max_completion_tokens is left untouched", func(t *testing.T) {
 		body := []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":null,"stream":false}`)
 		out := runChat(t, deepSeekAdaptiveTestAccount(), body)
 		require.False(t, gjson.GetBytes(out, "max_tokens").Exists())
-		require.Equal(t, gjson.Null, gjson.GetBytes(out, "max_completion_tokens").Type)
+		require.Equal(t, "null", gjson.GetBytes(out, "max_completion_tokens").Raw)
+	})
+
+	t.Run("non-DeepSeek relay preserves both fields byte for byte", func(t *testing.T) {
+		body := []byte(`{"model":"o3","messages":[{"role":"user","content":"hi"}],"max_tokens":64,"max_completion_tokens":32,"stream":false}`)
+		require.Equal(t, body, runChat(t, openAIChatOnlyRelayTestAccount(), body))
 	})
 
 	t.Run("OpenAI-compat relay normalizes deepseek models but leaves OpenAI o1/o3/gpt-5/gpt-6 untouched", func(t *testing.T) {
