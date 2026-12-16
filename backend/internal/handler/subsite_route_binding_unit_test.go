@@ -203,6 +203,7 @@ func TestKeyRouteBinding_SelfOperatedSnapshotAndGuardTransition(t *testing.T) {
 		require.NotNil(t, guard)
 		c.Request = c.Request.WithContext(service.ContextWithBalancePreauthorizationGuard(c.Request.Context(), guard))
 		require.Less(t, ledger.balance(42), 50.0)
+		attempt := openAIUsageAttempt{ctx: c.Request.Context(), input: service.OpenAIRecordUsageInput{APIKey: prevKey}}
 
 		err = bindSelectedKeyRoute(c, gw, nil, preauthSvc, keyRouteBinding{
 			Previous: prevKey, Selected: &selKey, Guard: &guard, Body: body, Model: "gpt-5.1", PricingAt: at,
@@ -211,6 +212,8 @@ func TestKeyRouteBinding_SelfOperatedSnapshotAndGuardTransition(t *testing.T) {
 		require.NotNil(t, guard)
 		require.True(t, guard.MatchesSelfOperatedPolicy(gBonus))
 		require.InDelta(t, 50.0, ledger.balance(42), 1e-9, "old live_wallet hold must be refunded")
+		_, held := service.BalancePreauthorizationGuardFromContext(attempt.billingContext(&selKey, guard))
+		require.False(t, held, "the retained attempt cannot reuse the refunded hold or borrow the backup hold")
 		require.NoError(t, guard.Refund(c.Request.Context()))
 	})
 
@@ -239,12 +242,15 @@ func TestKeyRouteBinding_SelfOperatedSnapshotAndGuardTransition(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, guard)
 		c.Request = c.Request.WithContext(service.ContextWithBalancePreauthorizationGuard(c.Request.Context(), guard))
+		attempt := openAIUsageAttempt{ctx: c.Request.Context(), input: service.OpenAIRecordUsageInput{APIKey: prevKey}}
 
 		err = bindSelectedKeyRoute(c, gw, nil, preauthSvc, keyRouteBinding{
 			Previous: prevKey, Selected: &selKey, Guard: &guard, Body: body, Model: "gpt-5.1", PricingAt: at,
 		})
 		require.NoError(t, err)
 		require.Nil(t, guard)
+		_, held := service.BalancePreauthorizationGuardFromContext(attempt.billingContext(&selKey, guard))
+		require.False(t, held, "the original bonus hold was released even without a replacement")
 		_, hasCtxGuard := service.BalancePreauthorizationGuardFromContext(c.Request.Context())
 		require.False(t, hasCtxGuard, "refunded guard must be cleared from request context")
 		_, hasSnap := service.SubsiteSelfOperatedSnapshotFromContext(c.Request.Context())

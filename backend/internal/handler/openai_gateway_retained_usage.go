@@ -64,9 +64,10 @@ func (a *openAIUsageAttempt) billingContext(current *service.APIKey, activeGuard
 		// The shared route-health state now belongs to the later selection.
 		ctx = service.WithRouteHealthOutcomeSkipped(ctx)
 	}
-	// Same-wallet repricing keeps the original handle. A wallet change refunds
-	// it before installing another guard, which belongs to the later route.
-	if guard, ok := service.BalancePreauthorizationGuardFromContext(ctx); ok && guard != activeGuard {
+	// A request may already carry a hold even when the handler created none.
+	// Detach only a hold this owner released while switching wallets. A stale
+	// handle must still block a second submission after transfer to a worker.
+	if guard, ok := service.BalancePreauthorizationGuardFromContext(ctx); ok && guard != activeGuard && guard.RefundedByOwner() {
 		ctx = service.ContextWithoutBalancePreauthorizationGuard(ctx)
 	}
 	return ctx

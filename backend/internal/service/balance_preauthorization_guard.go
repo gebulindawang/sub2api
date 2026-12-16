@@ -84,6 +84,17 @@ func (g *BalancePreauthorizationGuard) IsTransferred() bool {
 	return g.core.ownerToken != g.ownerToken
 }
 
+// RefundedByOwner distinguishes an explicit release by this handle from
+// a handoff to a worker or a completed zero-cost settlement.
+func (g *BalancePreauthorizationGuard) RefundedByOwner() bool {
+	if g == nil || g.core == nil {
+		return false
+	}
+	g.core.mu.Lock()
+	defer g.core.mu.Unlock()
+	return g.core.ownerToken == g.ownerToken && g.core.terminalState == balancePreauthorizationGuardRefunded
+}
+
 func (g *BalancePreauthorizationGuard) HoldAmount() float64 {
 	if g == nil || g.core == nil {
 		return 0
