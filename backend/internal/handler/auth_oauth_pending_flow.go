@@ -1450,6 +1450,12 @@ func applyPendingOAuthBindingTx(
 		targetUserID = resolvedUserID
 	}
 
+	if overrideUserID != nil && session.Intent == oauthIntentLogin && session.TargetUserID == nil {
+		if err := service.LockPendingOAuthRegistrationUser(ctx, tx, targetUserID); err != nil {
+			return err
+		}
+	}
+
 	adoptedDisplayName := ""
 	if decision != nil && decision.AdoptDisplayName {
 		adoptedDisplayName = normalizeAdoptedOAuthDisplayName(pendingSessionStringValue(session.UpstreamIdentityClaims, "suggested_display_name"))
@@ -2623,11 +2629,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 		if user == nil || user.ID <= 0 {
 			return false
 		}
-		if rollbackErr := h.authService.RollbackOAuthEmailAccountCreation(
-			c.Request.Context(),
-			user.ID,
-			strings.TrimSpace(req.InvitationCode),
-		); rollbackErr != nil {
+		if rollbackErr := h.rollbackPendingOAuthRegistration(regCtx, tokenPair, user, req.InvitationCode); rollbackErr != nil {
 			response.ErrorFrom(c, infraerrors.InternalServer(
 				"PENDING_AUTH_ACCOUNT_ROLLBACK_FAILED",
 				"failed to rollback pending oauth account creation",
@@ -2717,6 +2719,7 @@ func (h *AuthHandler) createPendingOAuthAccount(c *gin.Context, provider string)
 	}
 
 	if err := tx.Commit(); err != nil {
+		_ = tx.Rollback()
 		if rollbackCreatedUser(err) {
 			return
 		}

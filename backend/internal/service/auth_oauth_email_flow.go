@@ -351,6 +351,81 @@ func (s *AuthService) RollbackOAuthEmailAccountCreation(ctx context.Context, use
 	if s == nil || s.userRepo == nil || userID <= 0 {
 		return ErrServiceUnavailable
 	}
+	// The signup has already committed. Keep tenant values, but do not inherit a
+	// canceled request or use the binding transaction for compensation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if s.entClient == nil {
+		return s.removeFailedOAuthRegistration(ctx, userID, invitationCode)
+	}
+	tx, err := s.entClient.Tx(ctx)
+	if err != nil {
+		return fmt.Errorf("begin oauth registration compensation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	ctx = dbent.NewTxContext(ctx, tx)
+	unbound, err := canRollbackOAuthRegistration(ctx, tx.Client(), userID)
+	if err != nil || !unbound {
+		return err
+	}
+	if err := s.removeFailedOAuthRegistration(ctx, userID, invitationCode); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// LockPendingOAuthRegistrationUser makes a competing registration wait for
+// compensation and recheck deleted_at before attaching a provider identity.
+func LockPendingOAuthRegistrationUser(ctx context.Context, tx *dbent.Tx, userID int64) error {
+	query := `SELECT id FROM users WHERE id = $1 AND deleted_at IS NULL`
+	if tx.Client().Dialect() == dbent.DialectPostgres {
+		query += " FOR KEY SHARE"
+	}
+	ids, err := authQueryInt64List(ctx, tx, query, userID)
+	if err != nil {
+		return err
+	}
+	if len(ids) == 0 {
+		return ErrUserNotFound
+	}
+	return nil
+}
+
+// A failed commit acknowledgement can still mean the binding committed. Lock
+// the user first, then inspect identities in a fresh statement so a concurrent
+// binder that held the foreign-key lock is visible before any cleanup.
+func canRollbackOAuthRegistration(ctx context.Context, client *dbent.Client, userID int64) (bool, error) {
+	query := `SELECT ` + UserSQLColumns + ` FROM users WHERE id = $1 AND deleted_at IS NULL`
+	if client.Dialect() == dbent.DialectPostgres {
+		query += " FOR UPDATE"
+	}
+	user, err := QueryUserOnlySQL(ctx, client, query, userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil // Already removed.
+	}
+	if err != nil {
+		return false, fmt.Errorf("check oauth registration owner: %w", err)
+	}
+	if user.Role != RoleUser || user.LastLoginAt != nil {
+		return false, nil
+	}
+	if err := EnsureSubsiteAllowsUser(ctx, user); err != nil {
+		return false, err
+	}
+	identities, err := ListAuthIdentitiesByUserID(ctx, client, userID)
+	if err != nil || len(identities) == 0 {
+		return err == nil, err
+	}
+	// UserRepository.Create inserts the initial email identity in the same
+	// transaction as the user. Preserve every other identity, including a
+	// provider bound by a competing completion request.
+	initial := identities[0]
+	return len(identities) == 1 && initial.ProviderType == "email" && initial.ProviderKey == "email" &&
+		initial.Metadata["source"] == "user_repo_create" && initial.ProviderSubjectHash != nil &&
+		*initial.ProviderSubjectHash == HashAuthIdentitySubject("email", strings.ToLower(strings.TrimSpace(user.Email))), nil
+}
+
+func (s *AuthService) removeFailedOAuthRegistration(ctx context.Context, userID int64, invitationCode string) error {
 	if err := s.restoreOAuthRegistrationInvitation(ctx, invitationCode, userID); err != nil {
 		return err
 	}
@@ -390,10 +465,17 @@ func (s *AuthService) restoreOAuthRegistrationInvitation(ctx context.Context, in
 		return nil
 	}
 
+	if client := s.oauthEmailFlowClient(ctx); client != nil {
+		// Only undo this user's claim, retaining all other code metadata.
+		_, err := client.ExecContext(ctx, `UPDATE redeem_codes SET status = $1, used_by = NULL, used_at = NULL
+            WHERE id = $2 AND type = $3 AND status = $4 AND used_by = $5`,
+			StatusUnused, redeemCode.ID, RedeemTypeInvitation, StatusUsed, userID)
+		return err
+	}
 	redeemCode.Status = StatusUnused
 	redeemCode.UsedBy = nil
 	redeemCode.UsedAt = nil
-	if err := s.updateOAuthRegistrationInvitation(ctx, redeemCode); err != nil {
+	if err := s.redeemRepo.Update(ctx, redeemCode); err != nil {
 		return fmt.Errorf("restore invitation code: %w", err)
 	}
 	return nil
@@ -529,50 +611,6 @@ func (s *AuthService) useOAuthRegistrationInvitation(ctx context.Context, invita
 		return nil
 	}
 	return s.redeemRepo.Use(ctx, invitationID, userID)
-}
-
-func (s *AuthService) updateOAuthRegistrationInvitation(ctx context.Context, code *RedeemCode) error {
-	if code == nil {
-		return nil
-	}
-	if client := s.oauthEmailFlowClient(ctx); client != nil {
-		// 凭据本体不可变：这里绝不 SetCode 回写明文，否则回填过的行会重新长出
-		// 明文卡密。恢复邀请码只需要改状态/使用者/过期时间这些可变字段。
-		var expiresAt, usedBy, usedAt, groupID any
-		if code.ExpiresAt != nil {
-			expiresAt = *code.ExpiresAt
-		}
-		if code.UsedBy != nil {
-			usedBy = *code.UsedBy
-		}
-		if code.UsedAt != nil {
-			usedAt = *code.UsedAt
-		}
-		if code.GroupID != nil {
-			groupID = *code.GroupID
-		}
-		res, err := client.ExecContext(
-			ctx,
-			`UPDATE redeem_codes
-			 SET type = $2, value = $3, status = $4, notes = $5, validity_days = $6,
-			     expires_at = $7, used_by = $8, used_at = $9, group_id = $10
-			 WHERE id = $1`,
-			code.ID, code.Type, code.Value, code.Status, code.Notes, code.ValidityDays,
-			expiresAt, usedBy, usedAt, groupID,
-		)
-		if err != nil {
-			return err
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if affected == 0 {
-			return ErrRedeemCodeNotFound
-		}
-		return nil
-	}
-	return s.redeemRepo.Update(ctx, code)
 }
 
 func (s *AuthService) updateOAuthSignupSource(ctx context.Context, userID int64, signupSource string) {

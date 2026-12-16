@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -589,9 +590,23 @@ type completeThirdPartyOAuthRequest struct {
 type completePendingOAuthRegistrationSpec struct {
 	Provider                  string
 	FallbackUsernameFromEmail bool
-	RollbackNewUserOnError    bool
+	RequireMatchingSubsite    bool
 	PrepareLoginEmail         func(regCtx context.Context, client *dbent.Client, session *service.PendingAuthSession, email string) (string, error)
 	AfterAdopted              func(c *gin.Context, regCtx context.Context, session *service.PendingAuthSession, user *service.User)
+}
+
+// Release only the unpublished token from this attempt. The service checks
+// for a committed binding before compensating a newly created account.
+func (h *AuthHandler) rollbackPendingOAuthRegistration(ctx context.Context, pair *service.TokenPair, created *service.User, invitationCode string) error {
+	if pair != nil && pair.RefreshToken != "" {
+		revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = h.authService.RevokeRefreshToken(revokeCtx, pair.RefreshToken)
+	}
+	if created == nil {
+		return nil
+	}
+	return h.authService.RollbackOAuthEmailAccountCreation(ctx, created.ID, strings.TrimSpace(invitationCode))
 }
 
 func (h *AuthHandler) completePendingOAuthRegistration(c *gin.Context, spec completePendingOAuthRegistrationSpec) {
@@ -704,63 +719,26 @@ func (h *AuthHandler) completePendingOAuthRegistration(c *gin.Context, spec comp
 	affCode := firstNonEmpty(strings.TrimSpace(req.AffCode), pendingOAuthAffiliateCode(session))
 	promoCode := pendingOAuthPromoCode(session)
 
-	var (
-		tokenPair      *service.TokenPair
-		user           *service.User
-		createdNewUser bool
+	tokenPair, user, createdNewUser, err := h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCodeWithCreated(
+		regCtx, loginEmail, username, req.InvitationCode, affCode, promoCode, spec.Provider,
 	)
-	if spec.RollbackNewUserOnError {
-		tokenPair, user, createdNewUser, err = h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCodeWithCreated(
-			regCtx,
-			loginEmail,
-			username,
-			req.InvitationCode,
-			affCode,
-			promoCode,
-			spec.Provider,
-		)
-	} else {
-		tokenPair, user, err = h.authService.LoginOrRegisterOAuthWithTokenPairAndPromoCode(
-			regCtx,
-			loginEmail,
-			username,
-			req.InvitationCode,
-			affCode,
-			promoCode,
-			spec.Provider,
-		)
-	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
-
-	rollbackNewUserIfUnbound := func() {
-		if tokenPair != nil && h.authService != nil && strings.TrimSpace(tokenPair.RefreshToken) != "" {
-			_ = h.authService.RevokeRefreshToken(c.Request.Context(), tokenPair.RefreshToken)
-		}
-		if !spec.RollbackNewUserOnError || !createdNewUser || user == nil || user.ID <= 0 || h.authService == nil {
-			return
-		}
-		hasIdentity, idErr := service.HasAuthIdentityForUser(c.Request.Context(), client, user.ID)
-		if idErr != nil || hasIdentity {
-			return
-		}
-		if rollbackErr := h.authService.RollbackOAuthEmailAccountCreation(
-			c.Request.Context(),
-			user.ID,
-			strings.TrimSpace(req.InvitationCode),
-		); rollbackErr != nil {
-			slog.Warn("failed to rollback oauth user creation", "provider", spec.Provider, "user_id", user.ID, "error", rollbackErr)
-		}
-	}
-
-	if spec.RollbackNewUserOnError && !serviceUserMatchesSubsiteContext(regCtx, user) {
-		if tokenPair != nil && h.authService != nil {
-			_ = h.authService.RevokeRefreshToken(c.Request.Context(), tokenPair.RefreshToken)
-		}
+	if spec.RequireMatchingSubsite && !serviceUserMatchesSubsiteContext(regCtx, user) {
+		_ = h.rollbackPendingOAuthRegistration(regCtx, tokenPair, nil, "")
 		response.ErrorFrom(c, infraerrors.Conflict("AUTH_IDENTITY_OWNERSHIP_CONFLICT", "account belongs to another tenant"))
 		return
+	}
+	rollbackNewUserIfUnbound := func() {
+		var created *service.User
+		if createdNewUser {
+			created = user
+		}
+		if rollbackErr := h.rollbackPendingOAuthRegistration(regCtx, tokenPair, created, req.InvitationCode); rollbackErr != nil {
+			slog.Warn("failed to rollback oauth user creation", "provider", spec.Provider, "user_id", user.ID, "error", rollbackErr)
+		}
 	}
 	if err := h.ensureLoginPolicyAllowsUser(regCtx, user); err != nil {
 		rollbackNewUserIfUnbound()
@@ -769,14 +747,12 @@ func (h *AuthHandler) completePendingOAuthRegistration(c *gin.Context, spec comp
 	}
 
 	handleApplyErr := func(applyErr error) {
-		if spec.RollbackNewUserOnError {
-			if errors.Is(applyErr, service.ErrPendingAuthSessionConsumed) ||
-				errors.Is(applyErr, service.ErrPendingAuthSessionExpired) ||
-				errors.Is(applyErr, service.ErrPendingAuthSessionNotFound) {
-				clearPendingCookies()
-			}
-			rollbackNewUserIfUnbound()
+		if errors.Is(applyErr, service.ErrPendingAuthSessionConsumed) ||
+			errors.Is(applyErr, service.ErrPendingAuthSessionExpired) ||
+			errors.Is(applyErr, service.ErrPendingAuthSessionNotFound) {
+			clearPendingCookies()
 		}
+		rollbackNewUserIfUnbound()
 		respondPendingOAuthBindingApplyError(c, applyErr)
 	}
 

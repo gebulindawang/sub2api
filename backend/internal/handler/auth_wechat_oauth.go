@@ -469,7 +469,7 @@ func (h *AuthHandler) wechatPaymentResumeService() *service.PaymentResumeService
 func (h *AuthHandler) CompleteWeChatOAuthRegistration(c *gin.Context) {
 	h.completePendingOAuthRegistration(c, completePendingOAuthRegistrationSpec{
 		Provider:               "wechat",
-		RollbackNewUserOnError: true,
+		RequireMatchingSubsite: true,
 		PrepareLoginEmail: func(regCtx context.Context, client *dbent.Client, session *service.PendingAuthSession, email string) (string, error) {
 			if isWeChatSyntheticEmail(email) {
 				scopedEmail, ok := scopeWeChatSyntheticEmailForRegistration(regCtx, session, email)

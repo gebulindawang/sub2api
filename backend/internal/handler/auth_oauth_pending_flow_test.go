@@ -17,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/acquisition"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
+	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
@@ -1558,6 +1559,12 @@ func TestCreateOIDCOAuthAccountRollsBackCreatedUserWhenBindingFails(t *testing.T
 }
 
 func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t *testing.T) {
+	t.Run("bind failure", func(t *testing.T) { testOAuthRegistrationAfterBind(t, false, false) })
+	t.Run("request canceled", func(t *testing.T) { testOAuthRegistrationAfterBind(t, true, false) })
+	t.Run("commit acknowledgement lost", func(t *testing.T) { testOAuthRegistrationAfterBind(t, false, true) })
+}
+
+func testOAuthRegistrationAfterBind(t *testing.T, cancelRequest, commitSucceeded bool) {
 	handler, client := newOAuthPendingFlowTestHandlerWithDependencies(t, oauthPendingFlowTestHandlerOptions{
 		emailVerifyEnabled: true,
 		emailCache: &oauthPendingFlowEmailCacheStub{
@@ -1590,6 +1597,8 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	})
 	require.NoError(t, err)
 
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	pendingOAuthCreateAccountPreCommitHook = func(txCtx context.Context, _ *service.PendingAuthSession) error {
 		tx := dbent.TxFromContext(txCtx)
 		require.NotNil(t, tx)
@@ -1597,6 +1606,18 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 			`SELECT COUNT(*) FROM users WHERE email = $1 AND acquisition_content = 'profile'`, "fresh@example.com")
 		require.NoError(t, err)
 		require.Equal(t, 1, attributed)
+		if commitSucceeded {
+			tx.OnCommit(func(next dbent.Committer) dbent.Committer {
+				return dbent.CommitFunc(func(ctx context.Context, tx *dbent.Tx) error {
+					require.NoError(t, next.Commit(ctx, tx))
+					return errors.New("commit acknowledgement lost")
+				})
+			})
+			return nil
+		}
+		if cancelRequest {
+			cancel()
+		}
 		return errors.New("forced post-bind failure")
 	}
 	t.Cleanup(func() {
@@ -1610,7 +1631,7 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	req.Header.Set("Content-Type", "application/json")
 	req.AddCookie(&http.Cookie{Name: oauthPendingSessionCookieName, Value: encodeCookieValue(session.SessionToken)})
 	req.AddCookie(&http.Cookie{Name: oauthPendingBrowserCookieName, Value: encodeCookieValue("create-account-finalize-failure-browser-session-key")})
-	ginCtx.Request = req.WithContext(acquisition.WithTouch(req.Context(), acquisition.Touch{
+	ginCtx.Request = req.WithContext(acquisition.WithTouch(requestCtx, acquisition.Touch{
 		Source: acquisition.SourceX, Medium: acquisition.MediumSocial, Campaign: acquisition.Campaign,
 		Content: acquisition.ContentProfile, FirstSeenAt: time.Now().UTC().Add(-time.Minute),
 	}))
@@ -1621,6 +1642,18 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 
 	userCount, err := service.CountUsersByEmailSQL(ctx, client, "fresh@example.com")
 	require.NoError(t, err)
+	if commitSucceeded {
+		require.NotContains(t, recorder.Body.String(), "PENDING_AUTH_ACCOUNT_ROLLBACK_FAILED")
+		require.Equal(t, 1, userCount)
+		bound, err := testQueryCount(ctx, client, `SELECT COUNT(*) FROM users u JOIN auth_identities a ON a.user_id = u.id
+            WHERE u.acquisition_content = 'profile' AND a.provider_type = 'oidc' AND u.deleted_at IS NULL`)
+		require.NoError(t, err)
+		require.Equal(t, 1, bound)
+		stored, err := service.GetPendingAuthSessionByID(ctx, client, session.ID)
+		require.NoError(t, err)
+		require.NotNil(t, stored.ConsumedAt)
+		return
+	}
 	require.Zero(t, userCount)
 
 	// The report includes soft-deleted users, so a failed signup must leave no attribution.
@@ -1638,6 +1671,153 @@ func TestCreateOIDCOAuthAccountRollsBackPostBindFailureBeforeIdentityCanCommit(t
 	storedSession, err := service.GetPendingAuthSessionByID(ctx, client, session.ID)
 	require.NoError(t, err)
 	require.Nil(t, storedSession.ConsumedAt)
+}
+
+// A failed binding must not claim an invitation or leave a reportable signup.
+// Use the real user repository here: verified emails get a bootstrap identity,
+// while synthetic addresses do not.
+func TestCompleteOAuthRegistrationCompensatesOnlyNewUnboundAccounts(t *testing.T) {
+	for _, tc := range []struct {
+		name, provider                        string
+		complete                              func(*AuthHandler, *gin.Context)
+		existing, bound, failToken, failBegin bool
+	}{
+		{name: "oidc", provider: "oidc", complete: (*AuthHandler).CompleteOIDCOAuthRegistration},
+		{name: "linuxdo", provider: "linuxdo", complete: (*AuthHandler).CompleteLinuxDoOAuthRegistration},
+		{name: "dingtalk", provider: "dingtalk", complete: (*AuthHandler).CompleteDingTalkOAuthRegistration},
+		{name: "existing user", provider: "oidc", complete: (*AuthHandler).CompleteOIDCOAuthRegistration, existing: true},
+		{name: "concurrent binding", provider: "oidc", complete: (*AuthHandler).CompleteOIDCOAuthRegistration, bound: true},
+		{name: "token failure", provider: "oidc", complete: (*AuthHandler).CompleteOIDCOAuthRegistration, failToken: true},
+		{name: "github begin failure", provider: "github", complete: (*AuthHandler).CompleteGitHubOAuthRegistration, failBegin: true},
+		{name: "google begin failure", provider: "google", complete: (*AuthHandler).CompleteGoogleOAuthRegistration, failBegin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			h, client := newOAuthPendingFlowTestHandler(t, true)
+			db := client.DB()
+			require.NoError(t, service.EnsureCoreHubSQLiteTables(ctx, db))
+			repo := repository.NewUserRepository(client, db)
+			inviteID := mustInsertOAuthTestInvitation(t, ctx, client, "RECOVERY")
+			email := "test@" + tc.provider + "-connect.invalid"
+			if tc.failBegin {
+				email = "new@example.test"
+			}
+			touch := acquisition.WithTouch(ctx, acquisition.Touch{
+				Source: acquisition.SourceX, Medium: acquisition.MediumSocial, Campaign: acquisition.Campaign,
+				Content: acquisition.ContentPinned, FirstSeenAt: time.Now().UTC().Add(-time.Minute),
+			})
+			var existing service.User
+			if tc.existing {
+				existing = service.User{Email: email, Username: "old", PasswordHash: "hash", Role: service.RoleUser, Status: service.StatusActive, SignupSource: tc.provider}
+				require.NoError(t, repo.Create(touch, &existing))
+			}
+			session, err := service.CreatePendingAuthSession(ctx, client, &service.PendingAuthSession{
+				SessionToken: "recovery-session", Intent: oauthIntentLogin, ProviderType: tc.provider,
+				ProviderKey: tc.provider, ProviderSubject: testStrPtr("recovery-subject"), ResolvedEmail: email,
+				BrowserSessionKey: "recovery-browser", UpstreamIdentityClaims: map[string]any{"username": "new"},
+				ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+			})
+			require.NoError(t, err)
+			var createdID int64
+			cache := &oauthRegistrationCache{onStore: func(userID int64) error {
+				createdID = userID
+				attributed, err := testQueryCount(ctx, client, `SELECT COUNT(*) FROM users WHERE id = $1 AND acquisition_content='pinned' AND deleted_at IS NULL`, userID)
+				require.NoError(t, err)
+				require.Equal(t, 1, attributed)
+				if tc.failToken {
+					return errors.New("registration token storage failed")
+				}
+				if tc.failBegin {
+					count, err := service.CountAuthIdentitiesByUserID(ctx, client, userID, "email")
+					require.NoError(t, err)
+					require.Equal(t, 1, count)
+					dbent.Driver(&oauthFailNextTxDriver{SQLDriver: client.Driver()})(client)
+				}
+				if tc.bound {
+					_, err := service.CreateAuthIdentity(ctx, client, &service.AuthIdentity{UserID: userID, ProviderType: "github", ProviderKey: "github", ProviderSubject: testStrPtr("winner")})
+					require.NoError(t, err)
+				}
+				return nil
+			}}
+			h.authService = service.NewAuthService(client, repo, repository.NewRedeemCodeRepository(client), cache,
+				&config.Config{JWT: config.JWTConfig{Secret: "test-secret", ExpireHour: 1, RefreshTokenExpireDays: 7}}, h.settingSvc, nil, nil, nil, nil, nil, nil, nil)
+			var attempted bool
+			t.Cleanup(service.SetAuthIdentityCreateHookForTest(func(_ context.Context, identity *service.AuthIdentity) error {
+				if identity.ProviderType == tc.provider {
+					attempted = true
+					return errors.New("forced binding failure")
+				}
+				return nil
+			}))
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			req := httptest.NewRequestWithContext(touch, http.MethodPost, "/api/v1/auth/oauth/"+tc.provider+"/complete-registration",
+				strings.NewReader(`{"password":"secret-123","invitation_code":"RECOVERY"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(&http.Cookie{Name: oauthPendingSessionCookieName, Value: encodeCookieValue(session.SessionToken)})
+			req.AddCookie(&http.Cookie{Name: oauthPendingBrowserCookieName, Value: encodeCookieValue(session.BrowserSessionKey)})
+			c.Request = req
+			tc.complete(h, c)
+			require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
+			require.Positive(t, createdID)
+			require.Equal(t, !tc.failBegin && !tc.failToken, attempted)
+			stored, err := service.GetPendingAuthSessionByID(ctx, client, session.ID)
+			require.NoError(t, err)
+			require.Nil(t, stored.ConsumedAt)
+			invite := mustLoadOAuthTestInvitation(t, ctx, client, inviteID)
+			if tc.bound {
+				require.Equal(t, service.StatusUsed, invite.Status)
+				require.Equal(t, &createdID, invite.UsedBy)
+			} else {
+				require.Equal(t, service.StatusUnused, invite.Status)
+				require.Nil(t, invite.UsedBy)
+				require.Nil(t, invite.UsedAt)
+			}
+			identities, err := service.CountAuthIdentitiesByUserID(ctx, client, createdID, "")
+			require.NoError(t, err)
+			if tc.bound {
+				require.Equal(t, 1, identities)
+			} else {
+				require.Zero(t, identities)
+			}
+			if tc.existing || tc.bound {
+				if tc.existing {
+					require.Equal(t, existing.ID, createdID)
+				}
+				count, err := testQueryCount(ctx, client, `SELECT COUNT(*) FROM users WHERE id = $1 AND deleted_at IS NULL AND acquisition_content='pinned'`, createdID)
+				require.NoError(t, err)
+				require.Equal(t, 1, count)
+			} else {
+				count, err := testQueryCount(ctx, client, `SELECT COUNT(*) FROM users WHERE id = $1 AND deleted_at IS NOT NULL
+                    AND acquisition_source IS NULL AND acquisition_medium IS NULL AND acquisition_campaign IS NULL
+                    AND acquisition_content IS NULL AND acquisition_first_seen_at IS NULL`, createdID)
+				require.NoError(t, err)
+				require.Equal(t, 1, count)
+			}
+		})
+	}
+}
+
+type oauthRegistrationCache struct {
+	oauthPendingFlowRefreshTokenCacheStub
+	onStore func(int64) error
+}
+
+func (c *oauthRegistrationCache) StoreRefreshToken(_ context.Context, _ string, data *service.RefreshTokenData, _ time.Duration) error {
+	return c.onStore(data.UserID)
+}
+
+type oauthFailNextTxDriver struct {
+	dbent.SQLDriver
+	failed bool
+}
+
+func (d *oauthFailNextTxDriver) Tx(ctx context.Context) (dbent.SQLTx, error) {
+	if !d.failed {
+		d.failed = true
+		return nil, errors.New("binding transaction unavailable")
+	}
+	return d.SQLDriver.Tx(ctx)
 }
 
 func TestBindOIDCOAuthLoginBindsExistingUserAndConsumesSession(t *testing.T) {
@@ -3010,8 +3190,12 @@ func (r *oauthPendingFlowUserRepo) UpdateUserLastActiveAt(ctx context.Context, u
 }
 
 func (r *oauthPendingFlowUserRepo) Delete(ctx context.Context, id int64) error {
+	client := r.client
+	if tx := dbent.TxFromContext(ctx); tx != nil {
+		client = tx.Client()
+	}
 	if r.options.rejectDeleteWhileAuthIdentityExists {
-		count, err := service.CountAuthIdentitiesByUserID(ctx, r.client, id, "")
+		count, err := service.CountAuthIdentitiesByUserID(ctx, client, id, "")
 		if err != nil {
 			return err
 		}
@@ -3019,7 +3203,7 @@ func (r *oauthPendingFlowUserRepo) Delete(ctx context.Context, id int64) error {
 			return errors.New("cannot delete user while auth identities still exist")
 		}
 	}
-	return func() error { _, err := service.SoftDeleteUserByIDSQL(ctx, r.client, id); return err }()
+	return func() error { _, err := service.SoftDeleteUserByIDSQL(ctx, client, id); return err }()
 }
 
 func (r *oauthPendingFlowUserRepo) GetUserAvatar(ctx context.Context, userID int64) (*service.UserAvatar, error) {

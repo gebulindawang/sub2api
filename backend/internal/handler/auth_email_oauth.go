@@ -714,6 +714,11 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		return
 	}
 	regCtx = service.WithRegistrationClientIP(regCtx, ip.GetTrustedClientIP(c))
+	client := h.entClient()
+	if client == nil {
+		response.ErrorFrom(c, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready"))
+		return
+	}
 	tokenPair, user, err := h.authService.RegisterVerifiedOAuthEmailAccount(
 		regCtx,
 		strings.TrimSpace(session.ResolvedEmail),
@@ -726,11 +731,16 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		return
 	}
 
-	client := h.entClient()
-	if client == nil {
-		response.ErrorFrom(c, infraerrors.ServiceUnavailable("PENDING_AUTH_NOT_READY", "pending auth service is not ready"))
-		return
-	}
+	// Register before deferring tx.Rollback so a failed binding is released
+	// before cleanup, including when the transaction could not begin.
+	committed := false
+	defer func() {
+		if !committed {
+			if rollbackErr := h.rollbackPendingOAuthRegistration(regCtx, tokenPair, user, req.InvitationCode); rollbackErr != nil {
+				slog.Warn("failed to rollback oauth user creation", "provider", provider, "user_id", user.ID, "error", rollbackErr)
+			}
+		}
+	}()
 	tx, err := client.Tx(regCtx)
 	if err != nil {
 		response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_BIND_APPLY_FAILED", "failed to consume pending oauth session").WithCause(err))
@@ -745,14 +755,10 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 	}
 	decision, err := h.ensurePendingOAuthAdoptionDecision(c, session.ID, oauthAdoptionDecisionRequest{})
 	if err != nil {
-		_ = tx.Rollback()
-		_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 		response.ErrorFrom(c, err)
 		return
 	}
 	if err := applyPendingOAuthBinding(txCtx, client, h.authService, h.userService, &sessionForBinding, decision, &user.ID, true, false); err != nil {
-		_ = tx.Rollback()
-		_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 		respondPendingOAuthBindingApplyError(c, err)
 		return
 	}
@@ -763,32 +769,26 @@ func (h *AuthHandler) completeEmailOAuthRegistration(c *gin.Context, provider st
 		strings.TrimSpace(session.ProviderType),
 		affiliateCode,
 	); err != nil {
-		_ = tx.Rollback()
-		_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 		response.ErrorFrom(c, err)
 		return
 	}
 	crossOriginHandoff := h.requiresCrossOriginSubsiteHandoff(c.Request.Context(), session)
 	if crossOriginHandoff {
 		if err := markPendingOAuthSubsiteHandoffReadyTx(txCtx, tx, session, user.ID, strings.TrimSpace(session.ProviderType)); err != nil {
-			_ = tx.Rollback()
-			_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 			clearCookies()
 			response.ErrorFrom(c, err)
 			return
 		}
 	} else if err := consumePendingOAuthBrowserSessionTx(c.Request.Context(), tx, session); err != nil {
-		_ = tx.Rollback()
-		_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 		clearCookies()
 		response.ErrorFrom(c, err)
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		_ = h.authService.RollbackOAuthEmailAccountCreation(c.Request.Context(), user.ID, strings.TrimSpace(req.InvitationCode))
 		response.ErrorFrom(c, infraerrors.InternalServer("PENDING_AUTH_BIND_APPLY_FAILED", "failed to consume pending oauth session").WithCause(err))
 		return
 	}
+	committed = true
 	if h.subsiteService != nil && user != nil && user.ID > 0 {
 		h.subsiteService.InvalidateUserSubsiteCache(user.ID)
 	}
