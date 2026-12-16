@@ -4,6 +4,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuthStore } from '@/stores/auth'
+import * as chunkLoadError from '@/utils/chunkLoadError'
 import {
   _resetRoutePrefetchRegistryForTests,
   registerRouteDataPrefetcher,
@@ -36,6 +37,71 @@ describe('useRouteIntentPrefetch', () => {
     vi.restoreAllMocks()
     Reflect.deleteProperty(navigator, 'connection')
     setActivePinia(undefined)
+  })
+
+  async function warmRegistration(event: string) {
+    const recover = vi.spyOn(chunkLoadError, 'recoverFromChunkLoadError').mockReturnValue(true)
+    const view = defineComponent({ render: () => h('div') })
+    let rejectPreload!: (error: Error) => void
+    const preload = new Promise<never>((_, reject) => { rejectPreload = reject })
+    // Vite remembers the CSS request. A subsequent import resolves without retrying it.
+    const loader = vi.fn().mockReturnValueOnce(preload).mockResolvedValue(view)
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/home', component: view },
+        { path: '/docs', component: view },
+        { path: '/register', component: loader },
+      ],
+    })
+    await router.push('/home')
+    const wrapper = mount(defineComponent({
+      setup() {
+        useRouteIntentPrefetch(router)
+        return () => h('a', { href: '/register' }, 'Register')
+      },
+    }), { attachTo: document.body, global: { plugins: [router] } })
+    wrapper.get('a').element.dispatchEvent(new MouseEvent(event, { bubbles: true }))
+    expect(loader).toHaveBeenCalledOnce()
+    return { router, wrapper, rejectPreload, recover }
+  }
+
+  it('recovers a CSS preload failure only when entering the affected route', async () => {
+    const { router, wrapper, rejectPreload, recover } = await warmRegistration('pointerover')
+    rejectPreload(new Error('Unable to preload CSS for /assets/RegisterView.css'))
+    await flushPromises()
+    expect(recover).not.toHaveBeenCalled()
+    await router.push('/docs')
+    expect(recover).not.toHaveBeenCalled()
+    await router.push('/register?utm_source=x#signup')
+    expect(recover).toHaveBeenCalledOnce()
+    expect(recover).toHaveBeenCalledWith('/register?utm_source=x#signup')
+    wrapper.unmount()
+  })
+
+  it('recovers when the CSS failure arrives after pointerdown navigation', async () => {
+    const { router, wrapper, rejectPreload, recover } = await warmRegistration('pointerdown')
+    await router.push('/register')
+    expect(recover).not.toHaveBeenCalled()
+    rejectPreload(new Error('Unable to preload CSS for /assets/RegisterView.css'))
+    await flushPromises()
+    expect(recover).toHaveBeenCalledWith('/register')
+    wrapper.unmount()
+  })
+
+  it('ignores unrelated preload errors and late failures after unmount', async () => {
+    const first = await warmRegistration('pointerover')
+    first.rejectPreload(new Error('unrelated preload failure'))
+    await first.router.push('/register')
+    expect(first.recover).not.toHaveBeenCalled()
+    first.wrapper.unmount()
+
+    const second = await warmRegistration('pointerdown')
+    await second.router.push('/register')
+    second.wrapper.unmount()
+    second.rejectPreload(new Error('Unable to preload CSS for /assets/RegisterView.css'))
+    await flushPromises()
+    expect(second.recover).not.toHaveBeenCalled()
   })
 
   it('prefetches lazy route chunks once on pointer hover or keyboard focus and ignores external links', async () => {

@@ -1,4 +1,4 @@
-import { onBeforeUnmount, onMounted, watch } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, watch, watchEffect } from 'vue'
 import { getActivePinia } from 'pinia'
 import type { RouteRecordNormalized, Router } from 'vue-router'
 import { resolveInternalNavigation } from '@/components/layout/navigationLinks'
@@ -6,6 +6,7 @@ import { triggerRouteDataPrefetch } from '@/router/routePrefetchRegistry'
 import { isRestrictedInSimpleMode } from '@/router/simpleMode'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { isViteCssPreloadError, recoverFromChunkLoadError } from '@/utils/chunkLoadError'
 
 type LazyComponentLoader = () => Promise<unknown>
 
@@ -91,6 +92,16 @@ export function useRouteIntentPrefetch(router: Router): void {
 
   const prefetchedLoaders = new WeakSet<LazyComponentLoader>()
   const prefetchedPaths = new Set<string>()
+  const failedStyles = reactive(new WeakSet<RouteRecordNormalized>())
+
+  // Vite marks CSS as seen before it loads. Recover only on an active route,
+  // whether the speculative request failed before or after navigation.
+  watchEffect(() => {
+    const { matched, fullPath } = router.currentRoute.value
+    if (matched.some((record) => failedStyles.has(record.aliasOf ?? record))) {
+      recoverFromChunkLoadError(fullPath)
+    }
+  })
 
   let isMounted = false
   let hoveredAnchor: HTMLAnchorElement | null = null
@@ -142,8 +153,11 @@ export function useRouteIntentPrefetch(router: Router): void {
       if (!isLazyLoader(component) || prefetchedLoaders.has(component)) continue
       prefetchedLoaders.add(component)
       try {
-        void Promise.resolve(component()).catch(() => {
+        void Promise.resolve(component()).catch((error: unknown) => {
           prefetchedLoaders.delete(component)
+          if (isViteCssPreloadError(error)) {
+            failedStyles.add(record.aliasOf ?? record)
+          }
         })
       } catch {
         prefetchedLoaders.delete(component)

@@ -3,6 +3,11 @@ import { sanitizeInternalRedirectPath } from './url'
 const RELOAD_KEY = 'chunk_reload_attempted'
 const RELOAD_COOLDOWN_MS = 10_000
 
+export function isViteCssPreloadError(error: unknown): boolean {
+  const message = (error as { message?: unknown } | null)?.message
+  return typeof message === 'string' && message.startsWith('Unable to preload CSS for ')
+}
+
 export function isChunkLoadError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false
   const err = error as { message?: string; name?: string }
@@ -13,7 +18,7 @@ export function isChunkLoadError(error: unknown): boolean {
     message.includes('error loading dynamically imported module') ||
     message.includes('Loading chunk') ||
     message.includes('Loading CSS chunk') ||
-    message.startsWith('Unable to preload CSS for ')
+    isViteCssPreloadError(error)
   )
 }
 
@@ -26,8 +31,13 @@ export function recoverFromChunkLoadError(targetPath?: string): boolean {
   }
   window.sessionStorage.setItem(RELOAD_KEY, String(now))
   const safeTarget = sanitizeInternalRedirectPath(targetPath, '')
-  const next = safeTarget || `${window.location.pathname}${window.location.search}${window.location.hash}`
-  window.location.replace(next)
+  const current = `${window.location.pathname}${window.location.search}${window.location.hash}`
+  // Replacing the same URL with a fragment can leave the failed document in place.
+  if (!safeTarget || safeTarget === current) {
+    window.location.reload()
+  } else {
+    window.location.replace(safeTarget)
+  }
   return true
 }
 

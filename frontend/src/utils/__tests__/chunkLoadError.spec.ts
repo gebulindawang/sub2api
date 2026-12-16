@@ -24,6 +24,24 @@ describe('chunkLoadError', () => {
     expect(isChunkLoadError(new Error('Unable to preload settings'))).toBe(false)
   })
 
+  it('reloads the same document with its query and fragment only once', () => {
+    const replace = vi.fn()
+    const reload = vi.fn()
+    vi.stubGlobal('location', {
+      ...window.location,
+      pathname: '/register',
+      search: '?utm_source=x',
+      hash: '#signup',
+      replace,
+      reload,
+    })
+    const target = '/register?utm_source=x#signup'
+    expect(recoverFromChunkLoadError(target)).toBe(true)
+    expect(recoverFromChunkLoadError(target)).toBe(false)
+    expect(reload).toHaveBeenCalledTimes(1)
+    expect(replace).not.toHaveBeenCalled()
+  })
+
   it('hard-navigates only once within the ten-second cooldown', () => {
     const replace = vi.fn()
     const now = vi.spyOn(Date, 'now').mockReturnValue(100_000)
@@ -58,15 +76,18 @@ describe('chunkLoadError', () => {
     'https://evil.example/phish',
   ])('refuses unsafe redirect target (%s) during chunk recovery', (maliciousTarget) => {
     const replace = vi.fn()
+    const reload = vi.fn()
     vi.stubGlobal('location', {
       ...window.location,
       origin: 'https://app.example.com',
       replace,
+      reload,
       pathname: '/login',
       search: '',
       hash: '',
     })
     expect(recoverFromChunkLoadError(maliciousTarget)).toBe(true)
-    expect(replace).toHaveBeenCalledWith('/login')
+    expect(reload).toHaveBeenCalledOnce()
+    expect(replace).not.toHaveBeenCalled()
   })
 })
