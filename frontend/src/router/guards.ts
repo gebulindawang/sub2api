@@ -483,15 +483,14 @@ router.afterEach(() => {
  * Navigation guard: Error handling
  * Handles dynamic import failures caused by deployment updates
  */
-router.onError((error) => {
+router.onError((error, to) => {
   if (typeof window === 'undefined') return
   navigationLoading.endNavigation()
   if (!isChunkLoadError(error)) {
     console.error('Router error:', error)
     return
   }
-  const target = router.currentRoute.value?.fullPath || window.location.pathname
-  if (!recoverFromChunkLoadError(target)) {
+  if (!recoverFromChunkLoadError(to.fullPath)) {
     console.error('Chunk load error persists after reload. Please clear browser cache.')
   }
 })

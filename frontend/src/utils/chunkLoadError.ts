@@ -12,7 +12,8 @@ export function isChunkLoadError(error: unknown): boolean {
     message.includes('Failed to fetch dynamically imported module') ||
     message.includes('error loading dynamically imported module') ||
     message.includes('Loading chunk') ||
-    message.includes('Loading CSS chunk')
+    message.includes('Loading CSS chunk') ||
+    message.startsWith('Unable to preload CSS for ')
   )
 }
 

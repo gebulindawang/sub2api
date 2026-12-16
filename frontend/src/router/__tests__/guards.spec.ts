@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { resolveCompletedSetupRedirectPath } from '@/router/setupRedirect'
@@ -520,6 +520,57 @@ describe('路由守卫逻辑', () => {
       }
       const redirect = simulateGuard('/email-verify', { requiresAuth: false }, authState)
       expect(redirect).toBe('/login')
+    })
+  })
+
+  describe('navigation error recovery', () => {
+    afterEach(() => {
+      window.sessionStorage.removeItem('chunk_reload_attempted')
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    })
+
+    function routerWithFailedView(error: Error) {
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/login', component: { template: '<div />' }, meta: { requiresAuth: false } },
+          { path: '/home', component: () => Promise.reject(error), meta: { requiresAuth: false } },
+          { path: '/register', component: () => Promise.reject(error), meta: { requiresAuth: false } },
+        ],
+      })
+      installNavigationGuards(router, false)
+      return router
+    }
+
+    it.each([
+      ['/home?utm_source=x&utm_medium=social&utm_content=pinned#plans', 'Unable to preload CSS for /assets/HomeView-CptIRTAG.css'],
+      ['/register?redirect=%2Fdocs%3Fpage%3Dsetup#email', 'Unable to preload CSS for /assets/RegisterView.css'],
+      ['/register?utm_source=x#form', 'Failed to fetch dynamically imported module: /assets/RegisterView.js'],
+    ])('reloads the failed destination with its query and hash (%s)', async (target, message) => {
+      const replace = vi.fn()
+      vi.stubGlobal('location', { ...window.location, replace, pathname: '/login' })
+      const error = new Error(message)
+      const router = routerWithFailedView(error)
+      await router.push('/login')
+
+      await expect(router.push(target)).rejects.toBe(error)
+      expect(router.currentRoute.value.fullPath).toBe('/login')
+      expect(replace).toHaveBeenCalledTimes(1)
+      expect(replace).toHaveBeenCalledWith(target)
+    })
+
+    it('reports an unrelated failure without consuming the reload attempt', async () => {
+      const replace = vi.fn()
+      vi.stubGlobal('location', { ...window.location, replace })
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const error = new Error('registration unavailable')
+      const router = routerWithFailedView(error)
+
+      await expect(router.push('/register')).rejects.toBe(error)
+      expect(log).toHaveBeenCalledWith('Router error:', error)
+      expect(replace).not.toHaveBeenCalled()
+      expect(window.sessionStorage.getItem('chunk_reload_attempted')).toBeNull()
     })
   })
 

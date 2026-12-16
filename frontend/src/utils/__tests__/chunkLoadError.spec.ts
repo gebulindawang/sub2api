@@ -8,6 +8,7 @@ import {
 describe('chunkLoadError', () => {
   afterEach(() => {
     window.sessionStorage.clear()
+    vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
 
@@ -18,12 +19,25 @@ describe('chunkLoadError', () => {
     expect(isChunkLoadError(null)).toBe(false)
   })
 
-  it('hard-navigates once to recover a stale chunk', () => {
+  it('recognizes Vite CSS preload failures without matching unrelated errors', () => {
+    expect(isChunkLoadError(new Error('Unable to preload CSS for /assets/HomeView-CptIRTAG.css'))).toBe(true)
+    expect(isChunkLoadError(new Error('Unable to preload settings'))).toBe(false)
+  })
+
+  it('hard-navigates only once within the ten-second cooldown', () => {
     const replace = vi.fn()
+    const now = vi.spyOn(Date, 'now').mockReturnValue(100_000)
     vi.stubGlobal('location', { ...window.location, replace, pathname: '/login', search: '', hash: '' })
     expect(recoverFromChunkLoadError('/dashboard')).toBe(true)
     expect(replace).toHaveBeenCalledWith('/dashboard')
     expect(recoverFromChunkLoadError('/dashboard')).toBe(false)
+    now.mockReturnValue(109_999)
+    expect(recoverFromChunkLoadError('/register')).toBe(false)
+    expect(replace).toHaveBeenCalledTimes(1)
+    now.mockReturnValue(110_000)
+    expect(recoverFromChunkLoadError('/register')).toBe(true)
+    expect(replace).toHaveBeenCalledTimes(2)
+    expect(replace).toHaveBeenLastCalledWith('/register')
   })
 
   it('recovers chunk failures from router.push instead of throwing', async () => {
