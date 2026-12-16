@@ -17,8 +17,8 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/acquisition"
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
-	"github.com/Wei-Shaw/sub2api/internal/repository"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/Wei-Shaw/sub2api/internal/testutil/authtest"
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/require"
@@ -1696,7 +1696,7 @@ func TestCompleteOAuthRegistrationCompensatesOnlyNewUnboundAccounts(t *testing.T
 			h, client := newOAuthPendingFlowTestHandler(t, true)
 			db := client.DB()
 			require.NoError(t, service.EnsureCoreHubSQLiteTables(ctx, db))
-			repo := repository.NewUserRepository(client, db)
+			repo, redeemRepo := authtest.NewRegistrationRepositories(client)
 			inviteID := mustInsertOAuthTestInvitation(t, ctx, client, "RECOVERY")
 			email := "test@" + tc.provider + "-connect.invalid"
 			if tc.failBegin {
@@ -1739,7 +1739,7 @@ func TestCompleteOAuthRegistrationCompensatesOnlyNewUnboundAccounts(t *testing.T
 				}
 				return nil
 			}}
-			h.authService = service.NewAuthService(client, repo, repository.NewRedeemCodeRepository(client), cache,
+			h.authService = service.NewAuthService(client, repo, redeemRepo, cache,
 				&config.Config{JWT: config.JWTConfig{Secret: "test-secret", ExpireHour: 1, RefreshTokenExpireDays: 7}}, h.settingSvc, nil, nil, nil, nil, nil, nil, nil)
 			var attempted bool
 			t.Cleanup(service.SetAuthIdentityCreateHookForTest(func(_ context.Context, identity *service.AuthIdentity) error {
