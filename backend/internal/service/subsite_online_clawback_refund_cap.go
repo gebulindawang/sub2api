@@ -60,70 +60,83 @@ func isSQLiteMissingOnlineClawbackTableError(exec PaymentSQLExecutor, err error)
 //
 // PostgreSQL errors fail closed; bespoke SQLite unit tests that manually create
 // only payment_orders without PaymentSQLiteSchemaDDL return 0.
-func sumOnlineClawedBackForPaymentOrder(ctx context.Context, exec PaymentSQLExecutor, orderID int64) (float64, error) {
+func sumOnlineClawedBackExactForPaymentOrder(ctx context.Context, exec PaymentSQLExecutor, orderID int64) (decimal.Decimal, error) {
 	if isNilPaymentSQLExecutor(exec) || orderID <= 0 {
-		return 0, nil
+		return decimal.Zero, nil
 	}
 	rows, err := exec.QueryContext(ctx, `
-		SELECT COALESCE(SUM(amount), 0)
+		SELECT CAST(COALESCE(SUM(amount), 0) AS TEXT)
 		FROM subsite_online_order_clawbacks
 		WHERE source_type = $1
 		  AND source_id = $2
 	`, SubsiteOnlineClawbackSourcePaymentOrder, orderID)
 	if err != nil {
 		if isSQLiteMissingOnlineClawbackTableError(exec, err) {
-			return 0, nil
+			return decimal.Zero, nil
 		}
-		return 0, fmt.Errorf("query online clawed-back total for order %d: %w", orderID, err)
+		return decimal.Zero, fmt.Errorf("query online clawed-back total for order %d: %w", orderID, err)
 	}
 	defer func() { _ = rows.Close() }()
 
-	var raw float64
+	var raw string
 	if rows.Next() {
 		if scanErr := rows.Scan(&raw); scanErr != nil {
-			return 0, fmt.Errorf("scan online clawed-back total for order %d: %w", orderID, scanErr)
+			return decimal.Zero, fmt.Errorf("scan online clawed-back total for order %d: %w", orderID, scanErr)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return 0, fmt.Errorf("iterate online clawed-back total for order %d: %w", orderID, err)
+		return decimal.Zero, fmt.Errorf("iterate online clawed-back total for order %d: %w", orderID, err)
 	}
-	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
-		return 0, nil
+	exact, err := decimal.NewFromString(strings.TrimSpace(raw))
+	if err != nil {
+		return decimal.Zero, fmt.Errorf("parse online clawed-back total for order %d: %w", orderID, err)
 	}
-	out, _ := decimal.NewFromFloat(raw).Truncate(8).Float64()
-	if out < 0 {
-		return 0, nil
+	if !exact.IsPositive() {
+		return decimal.Zero, nil
 	}
-	return out, nil
+	return exact.Truncate(8), nil
 }
 
-// deductOnlineClawbackFromRefundCap subtracts any subsite online balance clawback
-// principal already returned to a subsite owner from an order's remaining
-// gateway-refundable balance so the same order can never be refunded twice.
-func deductOnlineClawbackFromRefundCap(ctx context.Context, exec PaymentSQLExecutor, orderID int64, remainingRefundable float64) (float64, error) {
-	if remainingRefundable <= 0 || orderID <= 0 || isNilPaymentSQLExecutor(exec) {
-		return math.Max(0, remainingRefundable), nil
-	}
-	clawedBack, err := sumOnlineClawedBackForPaymentOrder(ctx, exec, orderID)
+func sumOnlineClawedBackForPaymentOrder(ctx context.Context, exec PaymentSQLExecutor, orderID int64) (float64, error) {
+	exact, err := sumOnlineClawedBackExactForPaymentOrder(ctx, exec, orderID)
 	if err != nil {
 		return 0, err
 	}
-	if clawedBack <= 0 {
-		return remainingRefundable, nil
-	}
-	rem := decimal.NewFromFloat(remainingRefundable).Sub(decimal.NewFromFloat(clawedBack)).Truncate(8)
-	if !rem.IsPositive() {
-		return 0, nil
-	}
-	out, _ := rem.Float64()
+	out, _ := exact.Float64()
 	return out, nil
 }
 
-func refundAmountExceedsClawbackAdjustedCap(requestedAmount, remainingRefundable, remainingBeforeClawback float64, currency string) bool {
-	if remainingRefundable < remainingBeforeClawback {
-		return decimal.NewFromFloat(requestedAmount).Truncate(8).GreaterThan(decimal.NewFromFloat(remainingRefundable).Truncate(8))
+func normalizeClawbackRefundDecimal(amount float64) decimal.Decimal {
+	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return decimal.Zero
 	}
-	return requestedAmount-remainingRefundable > paymentAmountToleranceForCurrency(currency)
+	return decimal.NewFromFloat(amount).Round(8)
+}
+
+// deductOnlineClawbackFromRefundCapExact subtracts any subsite online balance clawback
+// principal already returned to a subsite owner from an order's remaining
+// gateway-refundable balance so the same order can never be refunded twice.
+func deductOnlineClawbackFromRefundCapExact(ctx context.Context, exec PaymentSQLExecutor, orderID int64, remainingBeforeClawback decimal.Decimal) (decimal.Decimal, error) {
+	if !remainingBeforeClawback.IsPositive() || orderID <= 0 || isNilPaymentSQLExecutor(exec) {
+		return decimal.Max(decimal.Zero, remainingBeforeClawback), nil
+	}
+	clawedBack, err := sumOnlineClawedBackExactForPaymentOrder(ctx, exec, orderID)
+	if err != nil {
+		return decimal.Zero, err
+	}
+	if !clawedBack.IsPositive() {
+		return remainingBeforeClawback, nil
+	}
+	return decimal.Max(decimal.Zero, remainingBeforeClawback.Sub(clawedBack)), nil
+}
+
+func refundAmountExceedsClawbackAdjustedCapExact(requestedAmount, remainingRefundable, remainingBeforeClawback decimal.Decimal, currency string) bool {
+	if remainingRefundable.LessThan(remainingBeforeClawback) {
+		return requestedAmount.Truncate(8).GreaterThan(remainingRefundable.Truncate(8))
+	}
+	requested, _ := requestedAmount.Float64()
+	remaining, _ := remainingRefundable.Float64()
+	return requested-remaining > paymentAmountToleranceForCurrency(currency)
 }
 
 // checkOrderOnlineClawbackRefundCap verifies inside a locked order transaction
@@ -138,12 +151,12 @@ func checkOrderOnlineClawbackRefundCap(
 	if o == nil || o.ID <= 0 || o.OrderType != payment.OrderTypeBalance || requestedAmount <= 0 {
 		return nil
 	}
-	remainingBeforeClawback := math.Max(0, o.Amount-priorRefunded)
-	remaining, err := deductOnlineClawbackFromRefundCap(ctx, exec, o.ID, remainingBeforeClawback)
+	remainingBeforeClawback := decimal.Max(decimal.Zero, decimal.NewFromFloat(o.Amount).Sub(normalizeClawbackRefundDecimal(priorRefunded)))
+	remaining, err := deductOnlineClawbackFromRefundCapExact(ctx, exec, o.ID, remainingBeforeClawback)
 	if err != nil {
 		return fmt.Errorf("check online balance clawback cap: %w", err)
 	}
-	if remaining <= 0 || refundAmountExceedsClawbackAdjustedCap(requestedAmount, remaining, remainingBeforeClawback, PaymentOrderCurrency(o)) {
+	if !remaining.IsPositive() || refundAmountExceedsClawbackAdjustedCapExact(decimal.NewFromFloat(requestedAmount), remaining, remainingBeforeClawback, PaymentOrderCurrency(o)) {
 		return infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund amount exceeds remaining refundable order amount")
 	}
 	return nil
@@ -156,12 +169,16 @@ func checkRefundPlanOnlineClawbackCapInTx(ctx context.Context, tx *dbent.Tx, p *
 	if tx == nil || p == nil || p.Order == nil || p.Order.OrderType != payment.OrderTypeBalance {
 		return nil
 	}
-	remainingBeforeClawback := math.Max(0, p.Order.Amount-refundPlanPriorRefunded(p))
-	remaining, err := deductOnlineClawbackFromRefundCap(ctx, tx, p.OrderID, remainingBeforeClawback)
+	priorRefunded := p.priorRefundedExact
+	if !priorRefunded.IsPositive() {
+		priorRefunded = normalizeClawbackRefundDecimal(refundPlanPriorRefunded(p))
+	}
+	remainingBeforeClawback := decimal.Max(decimal.Zero, decimal.NewFromFloat(p.Order.Amount).Sub(priorRefunded))
+	remaining, err := deductOnlineClawbackFromRefundCapExact(ctx, tx, p.OrderID, remainingBeforeClawback)
 	if err != nil {
 		return fmt.Errorf("check online balance clawback cap for refund execution: %w", err)
 	}
-	if remaining <= 0 || refundAmountExceedsClawbackAdjustedCap(p.RefundAmount, remaining, remainingBeforeClawback, PaymentOrderCurrency(p.Order)) {
+	if !remaining.IsPositive() || refundAmountExceedsClawbackAdjustedCapExact(decimal.NewFromFloat(p.RefundAmount), remaining, remainingBeforeClawback, PaymentOrderCurrency(p.Order)) {
 		return infraerrors.Conflict("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund amount exceeds remaining refundable order amount")
 	}
 	return nil

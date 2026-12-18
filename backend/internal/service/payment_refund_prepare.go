@@ -21,6 +21,7 @@ import (
 type refundPrepareSnapshot struct {
 	Order                    *PaymentOrder
 	PriorRefunded            float64
+	PriorRefundedExact       decimal.Decimal
 	Settled                  settledRefundSummary
 	HasSettled               bool
 	ActiveMarker             refundRollbackMarker
@@ -65,6 +66,7 @@ func (s *PaymentService) loadRefundPrepareSnapshot(ctx context.Context, oid, exp
 	switch o.Status {
 	case OrderStatusPartiallyRefunded, OrderStatusRefunded:
 		snap.PriorRefunded = math.Max(0, o.RefundAmount)
+		snap.PriorRefundedExact = normalizeClawbackRefundDecimal(o.RefundAmount)
 		if o.OrderType == payment.OrderTypeSubscription {
 			settled, settledErr := s.settledRefundSummaryWithClient(snapCtx, snapClient, oid)
 			if settledErr != nil {
@@ -81,6 +83,7 @@ func (s *PaymentService) loadRefundPrepareSnapshot(ctx context.Context, oid, exp
 		snap.Settled = settled
 		snap.HasSettled = true
 		snap.PriorRefunded = settled.SettledAmount
+		snap.PriorRefundedExact = settled.SettledAmountExact
 		activeReq, reqErr := latestActiveRefundRequestAuditWithClient(snapCtx, snapClient, oid)
 		if reqErr != nil {
 			return nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect active refund request").WithCause(reqErr)
@@ -91,6 +94,9 @@ func (s *PaymentService) loadRefundPrepareSnapshot(ctx context.Context, oid, exp
 		if activeReq != nil {
 			if activeReq.PriorRefundedAmount > snap.PriorRefunded {
 				snap.PriorRefunded = activeReq.PriorRefundedAmount
+			}
+			if priorExact := normalizeClawbackRefundDecimal(activeReq.PriorRefundedAmount); priorExact.GreaterThan(snap.PriorRefundedExact) {
+				snap.PriorRefundedExact = priorExact
 			}
 			snap.ActiveRequestAuditID = activeReq.AuditID
 			if o.OrderType == payment.OrderTypeBalance && activeReq.HeldBalanceAmount > 0 {
@@ -106,6 +112,7 @@ func (s *PaymentService) loadRefundPrepareSnapshot(ctx context.Context, oid, exp
 		snap.Settled = settled
 		snap.HasSettled = true
 		snap.PriorRefunded = settled.SettledAmount
+		snap.PriorRefundedExact = settled.SettledAmountExact
 		activeMarker, hasActiveMarker, markerErr := s.activeRefundRollbackMarkerWithClient(snapCtx, snapClient, oid)
 		if markerErr != nil {
 			return nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect refund rollback state").WithCause(markerErr)
@@ -114,6 +121,11 @@ func (s *PaymentService) loadRefundPrepareSnapshot(ctx context.Context, oid, exp
 		snap.HasActiveMarker = hasActiveMarker
 		if hasActiveMarker && activeMarker.PriorRefundedAmount > snap.PriorRefunded {
 			snap.PriorRefunded = activeMarker.PriorRefundedAmount
+		}
+		if hasActiveMarker {
+			if priorExact := normalizeClawbackRefundDecimal(activeMarker.PriorRefundedAmount); priorExact.GreaterThan(snap.PriorRefundedExact) {
+				snap.PriorRefundedExact = priorExact
+			}
 		}
 		if hasActiveMarker && o.OrderType == payment.OrderTypeBalance && activeMarker.HeldBalanceAmount > 0 {
 			snap.HeldBalanceAmount = normalizeRefundHoldAmount(activeMarker.HeldBalanceAmount)
@@ -165,11 +177,13 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if hasActiveMarker && (activeMarker.BalanceDeducted > 0 || activeMarker.HeldBalanceAmount > 0 || activeMarker.SubDaysDeducted > 0) && !deduct {
 		return nil, nil, infraerrors.Conflict("REFUND_RETRY_DEDUCTION_REQUIRED", "previous attempt still holds a retained deduction; retry with deduction enabled to settle or release it")
 	}
-	remainingBeforeClawback := math.Max(0, o.Amount-priorRefunded)
-	remainingRefundable, err := deductOnlineClawbackFromRefundCap(ctx, s.entClient, o.ID, remainingBeforeClawback)
+	remainingBeforeClawbackExact := decimal.Max(decimal.Zero, decimal.NewFromFloat(o.Amount).Sub(snap.PriorRefundedExact))
+	remainingRefundableExact, err := deductOnlineClawbackFromRefundCapExact(ctx, s.entClient, o.ID, remainingBeforeClawbackExact)
 	if err != nil {
 		return nil, nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect balance clawback history").WithCause(err)
 	}
+	remainingRefundable, _ := remainingRefundableExact.Float64()
+	clawbackReducedCap := remainingRefundableExact.LessThan(remainingBeforeClawbackExact)
 	if math.IsNaN(amt) || math.IsInf(amt, 0) {
 		return nil, nil, infraerrors.BadRequest("INVALID_AMOUNT", "invalid refund amount")
 	}
@@ -177,11 +191,11 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 		amt = remainingRefundable
 	}
 	orderCurrency := PaymentOrderCurrency(o)
-	if amt <= 0 || refundAmountExceedsClawbackAdjustedCap(amt, remainingRefundable, remainingBeforeClawback, orderCurrency) {
+	if amt <= 0 || refundAmountExceedsClawbackAdjustedCapExact(decimal.NewFromFloat(amt), remainingRefundableExact, remainingBeforeClawbackExact, orderCurrency) {
 		return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
 	}
 	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
-	if remainingRefundable < remainingBeforeClawback {
+	if clawbackReducedCap {
 		ga = calculateProportionalGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
 	}
 	if hasActiveMarker && activeMarker.RefundAmount > 0 &&
@@ -200,6 +214,7 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 		Order:                    o,
 		RefundAmount:             amt,
 		PriorRefundedAmount:      priorRefunded,
+		priorRefundedExact:       snap.PriorRefundedExact,
 		ActiveRequestAuditID:     activeRequestAuditID,
 		ExpectedRequestAuditID:   expectedAuditID,
 		RequireRequestAuditMatch: requireRequestAuditMatch,
@@ -375,6 +390,7 @@ func (s *PaymentService) prepDeductWithSnapshot(ctx context.Context, o *PaymentO
 
 type settledRefundSummary struct {
 	SettledAmount           float64
+	SettledAmountExact      decimal.Decimal
 	SettledSubDaysDeducted  int
 	HasLegacyUnknownSubDays bool
 }
@@ -403,22 +419,20 @@ func (s *PaymentService) settledRefundSummaryWithClient(ctx context.Context, cli
 		return settledRefundSummary{}, err
 	}
 	var out settledRefundSummary
-	sumAmount := 0.0
+	exactTotal := decimal.Zero
 	for _, entry := range entries {
 		var detail struct {
-			RefundAmount           float64 `json:"refundAmount"`
-			CumulativeRefundAmount float64 `json:"cumulativeRefundAmount"`
-			SubDaysDeducted        *int    `json:"subDaysDeducted"`
+			RefundAmount           decimal.Decimal `json:"refundAmount"`
+			CumulativeRefundAmount decimal.Decimal `json:"cumulativeRefundAmount"`
+			SubDaysDeducted        *int            `json:"subDaysDeducted"`
 		}
 		if err := json.Unmarshal([]byte(entry.Detail), &detail); err != nil {
 			continue
 		}
-		if detail.RefundAmount > 0 {
-			sumAmount += detail.RefundAmount
+		if detail.RefundAmount.IsPositive() {
+			exactTotal = exactTotal.Add(detail.RefundAmount.Round(8))
 		}
-		if detail.CumulativeRefundAmount > sumAmount {
-			sumAmount = detail.CumulativeRefundAmount
-		}
+		exactTotal = decimal.Max(exactTotal, detail.CumulativeRefundAmount.Round(8))
 		if detail.SubDaysDeducted != nil {
 			if *detail.SubDaysDeducted > 0 {
 				out.SettledSubDaysDeducted += *detail.SubDaysDeducted
@@ -427,7 +441,8 @@ func (s *PaymentService) settledRefundSummaryWithClient(ctx context.Context, cli
 			out.HasLegacyUnknownSubDays = true
 		}
 	}
-	out.SettledAmount = sumAmount
+	out.SettledAmount, _ = exactTotal.Float64()
+	out.SettledAmountExact = exactTotal
 	return out, nil
 }
 

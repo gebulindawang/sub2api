@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/payment/provider"
+	"github.com/shopspring/decimal"
 )
 
 // --- Order Status Constants ---
@@ -128,6 +129,7 @@ type RefundPlan struct {
 	Order                    *PaymentOrder
 	RefundAmount             float64
 	PriorRefundedAmount      float64
+	priorRefundedExact       decimal.Decimal
 	RefundEventID            string
 	InstallmentID            string
 	PendingAuditID           int64

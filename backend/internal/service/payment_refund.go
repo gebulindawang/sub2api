@@ -819,16 +819,18 @@ func (s *PaymentService) SubmitSubsiteRefundRequest(
 	if settledErr != nil {
 		return nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect settled refund history").WithCause(settledErr)
 	}
-	priorRefunded := settled.SettledAmount
-	if o.Status == OrderStatusPartiallyRefunded && o.RefundAmount > priorRefunded {
-		priorRefunded = o.RefundAmount
+	priorRefundedExact := settled.SettledAmountExact
+	if o.Status == OrderStatusPartiallyRefunded {
+		priorRefundedExact = decimal.Max(priorRefundedExact, normalizeClawbackRefundDecimal(o.RefundAmount))
 	}
-	remainingBeforeClawback := math.Max(0, o.Amount-priorRefunded)
-	remainingRefundable, err := deductOnlineClawbackFromRefundCap(txCtx, tx, orderID, remainingBeforeClawback)
+	priorRefunded, _ := priorRefundedExact.Float64()
+	remainingBeforeClawbackExact := decimal.Max(decimal.Zero, decimal.NewFromFloat(o.Amount).Sub(priorRefundedExact))
+	remainingRefundableExact, err := deductOnlineClawbackFromRefundCapExact(txCtx, tx, orderID, remainingBeforeClawbackExact)
 	if err != nil {
 		return nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect balance clawback history").WithCause(err)
 	}
-	if refundAmountExceedsClawbackAdjustedCap(requestedAmount, remainingRefundable, remainingBeforeClawback, currency) {
+	remainingRefundable, _ := remainingRefundableExact.Float64()
+	if refundAmountExceedsClawbackAdjustedCapExact(decimal.NewFromFloat(requestedAmount), remainingRefundableExact, remainingBeforeClawbackExact, currency) {
 		return nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund request amount exceeds remaining refundable order amount")
 	}
 	if requestedAmount > remainingRefundable {

@@ -30,11 +30,119 @@ func TestRefundAmountExceedsClawbackAdjustedCap(t *testing.T) {
 		{name: "smallest ledger unit after clawback", requested: 40.00000001, remaining: 40, remainingBeforeClawback: 100, wantExceeded: true},
 		{name: "legacy no clawback tolerance", requested: 40.01, remaining: 40, remainingBeforeClawback: 40},
 		{name: "legacy no clawback over tolerance", requested: 40.02, remaining: 40, remainingBeforeClawback: 40, wantExceeded: true},
+		{name: "binary float residue does not reject exact remaining", requested: 23.98, remaining: 23.97999999999999, remainingBeforeClawback: 83.97999999999999},
+		{name: "one cent above noisy remaining", requested: 23.99, remaining: 23.97999999999999, remainingBeforeClawback: 83.97999999999999, wantExceeded: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
-			require.Equal(t, testCase.wantExceeded, refundAmountExceedsClawbackAdjustedCap(testCase.requested, testCase.remaining, testCase.remainingBeforeClawback, "CNY"))
+			require.Equal(t, testCase.wantExceeded, refundAmountExceedsClawbackAdjustedCapExact(
+				decimal.NewFromFloat(testCase.requested), normalizeClawbackRefundDecimal(testCase.remaining),
+				normalizeClawbackRefundDecimal(testCase.remainingBeforeClawback), "CNY"))
 		})
 	}
+}
+
+func TestSubsiteOnlineClawbackRefundCap_UsesDecimalAuditTotalsAfterClawback(t *testing.T) {
+	ctx := context.Background()
+	client := newPaymentConfigServiceTestClient(t)
+	user, err := CreateUserSQL(ctx, client, &User{
+		Email:        "online-decimal@example.test",
+		PasswordHash: "hash",
+		Username:     "online-decimal-user",
+		SubsiteID:    UserPtr[int64](7),
+		Balance:      1000,
+	})
+	require.NoError(t, err)
+	inst, err := CreatePaymentProviderInstance(ctx, client, &PaymentProviderInstance{
+		ProviderKey:     payment.TypeStripe,
+		Name:            "stripe-online-decimal",
+		Config:          "{}",
+		SupportedTypes:  "stripe",
+		Enabled:         true,
+		AllowUserRefund: true,
+		RefundEnabled:   true,
+	})
+	require.NoError(t, err)
+
+	createOrder := func(code string) *PaymentOrder {
+		t.Helper()
+		order, createErr := CreatePaymentOrder(ctx, client, &PaymentOrder{
+			UserID: user.ID, UserEmail: user.Email, UserName: user.Username,
+			SubsiteID: testPtr(int64(7)), Amount: 100, PayAmount: 100, FeeRate: 0,
+			RechargeCode: code, OutTradeNo: "sub2_" + code, PaymentType: payment.TypeStripe,
+			PaymentTradeNo: "pi_" + code, OrderType: payment.OrderTypeBalance,
+			Status: OrderStatusCompleted, ExpiresAt: time.Now().Add(time.Hour),
+			PaidAt: testPtr(time.Now()), ClientIP: "127.0.0.1", SrcHost: "sub7.example.test",
+			ProviderInstanceID: testPtr(strconv.FormatInt(inst.ID, 10)),
+		})
+		require.NoError(t, createErr)
+		return order
+	}
+	seedHistory := func(orderID int64) {
+		t.Helper()
+		for index, detail := range []string{
+			`{"refundAmount":0.01,"reason":"prior partial one"}`,
+			`{"refundAmount":16.01,"cumulativeRefundAmount":16.020000000000003,"reason":"prior partial two"}`,
+		} {
+			_, insertErr := client.ExecContext(ctx,
+				`INSERT INTO payment_audit_logs(order_id, action, detail, operator, created_at) VALUES ($1, $2, $3, 'admin', $4)`,
+				strconv.FormatInt(orderID, 10), "REFUND_SUCCESS_"+strconv.Itoa(index+1), detail, time.Now().UTC())
+			require.NoError(t, insertErr)
+		}
+		_, clawErr := client.ExecContext(ctx, `
+			INSERT INTO subsite_online_order_clawbacks (
+				subsite_id, clawback_id, user_id, source_type, source_id, amount, rebate_reversed
+			) VALUES ($1, $2, $3, $4, $5, $6, 0)`,
+			7, 9001+orderID, user.ID, SubsiteOnlineClawbackSourcePaymentOrder, orderID, 60)
+		require.NoError(t, clawErr)
+	}
+
+	prov := &multiPartialRefundProvider{
+		responses: []*payment.RefundResponse{{Status: payment.ProviderStatusSuccess, RefundID: "re_decimal_exact"}},
+	}
+	restore := replacePaymentProviderFactoryForTest(t, prov)
+	defer restore()
+	svc := &PaymentService{
+		entClient:    client,
+		userRepo:     &m3AvailableBalanceUserRepo{transactionalBalanceUserRepo: &transactionalBalanceUserRepo{client: client}},
+		loadBalancer: &captureLoadBalancer{},
+	}
+
+	pending := createOrder("ONLINE-DECIMAL-PENDING")
+	seedHistory(pending.ID)
+	_, err = client.ExecContext(ctx, `UPDATE payment_orders SET status = $1, refund_amount = $2 WHERE id = $3`,
+		OrderStatusRefundRequested, 23.98, pending.ID)
+	require.NoError(t, err)
+	settled, err := svc.settledRefundSummary(ctx, pending.ID)
+	require.NoError(t, err)
+	require.Equal(t, "16.02", settled.SettledAmountExact.String())
+
+	plan, early, err := svc.PrepareRefund(ctx, pending.ID, 23.98, "exact remaining after decimal audit history", false, false)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.Equal(t, 23.98, plan.RefundAmount)
+	require.Equal(t, 23.98, plan.GatewayAmount)
+	_, _, err = svc.PrepareRefund(ctx, pending.ID, 23.99, "one cent over exact remaining", false, false)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDED", infraerrors.Reason(err))
+	autoPlan, early, err := svc.PrepareRefund(ctx, pending.ID, 0, "automatic exact remaining", false, false)
+	require.NoError(t, err)
+	require.Nil(t, early)
+	require.Equal(t, 23.98, autoPlan.RefundAmount)
+	require.Equal(t, 23.98, autoPlan.GatewayAmount)
+	result, err := svc.ExecuteRefund(ctx, plan)
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	require.Len(t, prov.requests, 1)
+
+	partial := createOrder("ONLINE-DECIMAL-PARTIAL")
+	seedHistory(partial.ID)
+	_, err = client.ExecContext(ctx, `UPDATE payment_orders SET status = $1, refund_amount = $2 WHERE id = $3`,
+		OrderStatusPartiallyRefunded, 16.02, partial.ID)
+	require.NoError(t, err)
+	outcome, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, partial.ID, 23.98, "exact after prior partials", "decimal-exact")
+	require.NoError(t, err)
+	require.False(t, outcome.IdempotentReplay)
+	require.Equal(t, OrderStatusRefundRequested, outcome.Order.Status)
 }
 
 func TestSubsiteOnlineClawbackRefundCap_BlocksDoubleRefundAcrossAllEntrypoints(t *testing.T) {
