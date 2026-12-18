@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { nextTick, reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import DocsView from '../DocsView.vue'
 import { routes as appRoutes } from '@/router/records'
 import english from '@/i18n/locales/en/docs'
 import type { DocsPage } from '@/data/apiDocs'
+import AgentSetupGuide from '@/components/docs/AgentSetupGuide.vue'
+import CreateApiKeyModal from '@/components/keys/CreateApiKeyModal.vue'
+import ApiKeySecretDialog from '@/components/keys/ApiKeySecretDialog.vue'
+import { useEphemeralKeyStore } from '@/stores/ephemeralKeys'
 
 const mocks = vi.hoisted(() => ({
   copy: vi.fn().mockResolvedValue(true),
@@ -20,7 +24,7 @@ const mocks = vi.hoisted(() => ({
       return Boolean(this.cachedPublicSettings?.tenant_isolated) || Number(this.subsiteId || 0) > 0
     },
   },
-  auth: { isAuthenticated: false, isAdmin: false, isAdminObserver: false },
+  auth: { isAuthenticated: false, isAdmin: false, isAdminObserver: false, accountDataEpoch: 0 },
   docs: null as null | (() => unknown),
 }))
 
@@ -117,6 +121,8 @@ async function openDocs(query = 'quick-start', options: { attachTo?: boolean } =
 
 describe('public API documentation page', () => {
   beforeEach(() => {
+    mocks.auth = reactive(mocks.auth)
+    mocks.auth.accountDataEpoch = 0
     localStorage.clear()
     mocks.copy.mockClear()
     mocks.docs = null
@@ -134,6 +140,34 @@ describe('public API documentation page', () => {
     vi.restoreAllMocks()
     document.body.innerHTML = ''
   })
+
+  it.each(['identity switch', 'sign out', 'session expiry'])(
+    'clears displayed keys, local models and key dialogs on %s',
+    async (transition) => {
+      mocks.auth.isAuthenticated = true
+      const { wrapper } = await openDocs('agent-setup')
+      const previousGuide = wrapper.findComponent(AgentSetupGuide).vm
+      const secret = 'synthetic-tenant-a-key-218'
+      wrapper.findComponent(CreateApiKeyModal).vm.$emit('created', {
+        key: { id: 218, name: 'Tenant A', group: { platform: 'openai' } },
+        secret, canSeal: false, authFactor: '', verifiedPassword: '',
+      })
+      await flushPromises()
+      expect(wrapper.findComponent(ApiKeySecretDialog).props('secret')).toBe(secret)
+      useEphemeralKeyStore().clear()
+      mocks.auth.isAuthenticated = transition === 'identity switch'
+      mocks.auth.accountDataEpoch += 1
+      await flushPromises()
+      expect(wrapper.findComponent(AgentSetupGuide).vm).not.toBe(previousGuide)
+      expect(wrapper.html()).not.toContain(secret)
+      expect(wrapper.findComponent(ApiKeySecretDialog).exists()).toBe(mocks.auth.isAuthenticated)
+      if (mocks.auth.isAuthenticated) {
+        expect(wrapper.findComponent(ApiKeySecretDialog).props('secret')).toBe('')
+        expect(wrapper.findComponent(ApiKeySecretDialog).props('show')).toBe(false)
+      }
+      wrapper.unmount()
+    },
+  )
 
   it('renders for a logged-out visitor, searches navigation and copies the selected language', async () => {
     const { wrapper, router } = await openDocs()
