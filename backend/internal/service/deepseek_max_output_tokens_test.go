@@ -476,6 +476,33 @@ func TestDeepSeekChatCompletions_NormalizesMaxCompletionTokensToMaxTokens(t *tes
 	})
 }
 
+func TestNormalizeDeepSeekChatMaxTokensPreservesStrictToolSchema(t *testing.T) {
+	schema := `"parameters":{"type":"object","properties":{"required_key":{"type":"string"},"optional_key":{"type":"string"}},"required":["required_key"]}`
+	for _, tc := range []struct {
+		name       string
+		strictJSON string
+		wantStrict string
+	}{
+		{name: "strict true", strictJSON: `"strict":true,`, wantStrict: "true"},
+		{name: "strict false", strictJSON: `"strict":false,`, wantStrict: "false"},
+		{name: "strict omitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"deepseek-chat","max_tokens":64,"max_completion_tokens":32,"tools":[{"type":"function","function":{"name":"lookup",` + tc.strictJSON + schema + `}}]}`)
+			out := normalizeDeepSeekChatMaxTokens(&Account{Platform: PlatformDeepseek}, body)
+			require.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+			require.False(t, gjson.GetBytes(out, "max_completion_tokens").Exists())
+			require.JSONEq(t, `{"type":"object","properties":{"required_key":{"type":"string"},"optional_key":{"type":"string"}},"required":["required_key"]}`, gjson.GetBytes(out, "tools.0.function.parameters").Raw)
+			strict := gjson.GetBytes(out, "tools.0.function.strict")
+			if tc.wantStrict == "" {
+				require.False(t, strict.Exists())
+			} else {
+				require.Equal(t, tc.wantStrict, strict.Raw)
+			}
+		})
+	}
+}
+
 func TestDeepSeekResponsesNativeAnthropic_LegacyMaxTokensClampsThinkingBudget(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 

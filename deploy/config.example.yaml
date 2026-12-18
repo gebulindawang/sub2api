@@ -704,12 +704,15 @@ gateway:
   client_idle_ttl_seconds: 900
   # Upstream request body gzip compression (auto-probe + optional host allowlist)
   # 上游请求体 gzip 压缩（默认按 origin 自动探测与开启，可叠加静态白名单）
-  # upstream_request_gzip_auto: Auto-probe eligible large JSON requests per origin and transparently fall back to plaintext on rejection (default: true)
-  # upstream_request_gzip_auto: 自动按 origin 探测大 JSON 请求的 gzip 支持，上游不支持时同请求透明回退明文并负缓存（默认 true）
+  # upstream_request_gzip_auto: Auto-probe eligible large JSON per origin. Explicit gzip rejection falls back once, generic 400/422 is not replayed and enters cooldown (default: true)
+  # upstream_request_gzip_auto: 自动按 origin 探测大 JSON 请求的 gzip 支持。明确拒绝时同请求回退，普通 400/422 不重放并进入冷却（默认 true）
   upstream_request_gzip_auto: true
   # upstream_request_gzip_hosts: Optional explicit host allowlist (scheme://host[:port], host:port, or bare host) that always enables gzip even when auto=false
   # upstream_request_gzip_hosts: 可选静态白名单主机（支持 scheme://host[:port]、host:port 或裸主机），优先级高于自动模式
   upstream_request_gzip_hosts: []
+  # upstream_request_gzip_excluded_hosts: Additional exact hosts that must stay plaintext even in auto mode.
+  # upstream_request_gzip_excluded_hosts: 即使自动模式开启也始终走明文的额外精确主机名。两个已确认不兼容的域名由代码默认排除。
+  upstream_request_gzip_excluded_hosts: []
   # upstream_request_gzip_min_bytes: Minimum JSON request body size in bytes before gzip compression is attempted (default: 4096)
   # upstream_request_gzip_min_bytes: 触发上游请求体 gzip 压缩的最小字节阈值（默认 4096）
   upstream_request_gzip_min_bytes: 4096

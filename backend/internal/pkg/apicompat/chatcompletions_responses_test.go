@@ -233,6 +233,57 @@ func TestResponsesTool_StrictFalseIsSerialized(t *testing.T) {
 	assert.JSONEq(t, `{"type":"function","strict":false}`, string(payload))
 }
 
+func TestResponsesToChatCompletions_PreservesFunctionStrictAndOptionalSchema(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object","properties":{"required_key":{"type":"string"},"optional_key":{"type":"string"}},"required":["required_key"]}`)
+	strictTrue, strictFalse := true, false
+	tests := []struct {
+		name       string
+		strict     *bool
+		wantStrict *bool
+	}{
+		{name: "strict true", strict: &strictTrue, wantStrict: &strictTrue},
+		{name: "strict false", strict: &strictFalse, wantStrict: &strictFalse},
+		{name: "strict omitted"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := &ResponsesRequest{
+				Model: "deepseek-chat",
+				Input: json.RawMessage(`"hello"`),
+				Tools: []ResponsesTool{{
+					Type:       "function",
+					Name:       "lookup",
+					Parameters: schema,
+					Strict:     tt.strict,
+				}},
+			}
+
+			chat, err := ResponsesToChatCompletionsRequest(request)
+			require.NoError(t, err)
+			require.Len(t, chat.Tools, 1)
+			require.NotNil(t, chat.Tools[0].Function)
+			assert.Equal(t, tt.wantStrict, chat.Tools[0].Function.Strict)
+			assert.JSONEq(t, string(schema), string(chat.Tools[0].Function.Parameters))
+
+			wire, err := json.Marshal(chat)
+			require.NoError(t, err)
+			var decoded struct {
+				Tools []struct {
+					Function struct {
+						Parameters json.RawMessage `json:"parameters"`
+						Strict     *bool           `json:"strict"`
+					} `json:"function"`
+				} `json:"tools"`
+			}
+			require.NoError(t, json.Unmarshal(wire, &decoded))
+			require.Len(t, decoded.Tools, 1)
+			assert.Equal(t, tt.wantStrict, decoded.Tools[0].Function.Strict)
+			assert.JSONEq(t, string(schema), string(decoded.Tools[0].Function.Parameters))
+		})
+	}
+}
+
 func mustMarshalJSON(t *testing.T, value any) []byte {
 	t.Helper()
 	data, err := json.Marshal(value)

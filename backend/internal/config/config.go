@@ -1535,12 +1535,14 @@ type GatewayConfig struct {
 	ClientIdleTTLSeconds int `mapstructure:"client_idle_ttl_seconds"`
 	// UpstreamRequestGzipAuto: 自动探测并开启上游请求体 gzip 压缩（默认 true）。
 	// 对可重放的大 JSON 请求按 origin（scheme://host:port）自动试探一次 gzip：
-	// 上游接受后按长 TTL 缓存为支持；若上游拒绝或解码失败，同请求透明回退明文并负缓存，
+	// 2xx 按长 TTL 缓存为支持；gzip 明确拒绝时同请求回退明文，普通 400/422 不重放并负缓存。
 	// 无需逐个上游手动配置白名单。设为 false 可退回仅对 UpstreamRequestGzipHosts 启用。
 	UpstreamRequestGzipAuto bool `mapstructure:"upstream_request_gzip_auto"`
 	// UpstreamRequestGzipHosts: 允许发送 Content-Encoding: gzip 压缩 JSON 请求体的上游主机白名单
 	// 每项支持精确 "scheme://host[:port]"、"host:port" 或裸主机名/IP；白名单主机优先启用。
 	UpstreamRequestGzipHosts []string `mapstructure:"upstream_request_gzip_hosts"`
+	// UpstreamRequestGzipExcludedHosts: 禁止发送 gzip 的精确上游主机名；排除优先于自动探测和白名单。
+	UpstreamRequestGzipExcludedHosts []string `mapstructure:"upstream_request_gzip_excluded_hosts"`
 	// UpstreamRequestGzipMinBytes: 触发上游请求体 gzip 压缩的最小字节阈值（默认 4096 字节，设为 0 时回退默认 4096 字节）
 	UpstreamRequestGzipMinBytes int `mapstructure:"upstream_request_gzip_min_bytes"`
 	// ConcurrencySlotTTLMinutes: 并发槽位过期时间（分钟）
@@ -2549,6 +2551,7 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	// 需要像 trusted_proxies 一样显式读取环境变量。
 	imagesExtraPrefixesEnv, imagesExtraPrefixesEnvConfigured := os.LookupEnv("GATEWAY_OPENAI_IMAGES_EXTRA_MODEL_PREFIXES")
 	upstreamRequestGzipHostsEnv, upstreamRequestGzipHostsEnvConfigured := os.LookupEnv("GATEWAY_UPSTREAM_REQUEST_GZIP_HOSTS")
+	upstreamRequestGzipExcludedHostsEnv, upstreamRequestGzipExcludedHostsEnvConfigured := os.LookupEnv("GATEWAY_UPSTREAM_REQUEST_GZIP_EXCLUDED_HOSTS")
 	trustedProxiesConfigured := viper.InConfig("server.trusted_proxies") ||
 		viper.IsSet("server.trusted_proxies") || trustedProxiesEnvConfigured
 
@@ -2569,6 +2572,11 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 		cfg.Gateway.UpstreamRequestGzipHosts = normalizeStringSlice(strings.Split(upstreamRequestGzipHostsEnv, ","))
 	} else {
 		cfg.Gateway.UpstreamRequestGzipHosts = normalizeStringSlice(cfg.Gateway.UpstreamRequestGzipHosts)
+	}
+	if upstreamRequestGzipExcludedHostsEnvConfigured {
+		cfg.Gateway.UpstreamRequestGzipExcludedHosts = normalizeStringSlice(strings.Split(upstreamRequestGzipExcludedHostsEnv, ","))
+	} else {
+		cfg.Gateway.UpstreamRequestGzipExcludedHosts = normalizeStringSlice(cfg.Gateway.UpstreamRequestGzipExcludedHosts)
 	}
 	if honeypotExemptEnv, ok := os.LookupEnv("SECURITY_HONEYPOT_EXEMPT_NETS"); ok {
 		cfg.Security.HoneypotExemptNets = normalizeStringSlice(strings.Split(honeypotExemptEnv, ","))
@@ -3382,6 +3390,7 @@ func setDefaults() {
 	viper.SetDefault("gateway.client_idle_ttl_seconds", 900)
 	viper.SetDefault("gateway.upstream_request_gzip_auto", true)
 	viper.SetDefault("gateway.upstream_request_gzip_hosts", []string{})
+	viper.SetDefault("gateway.upstream_request_gzip_excluded_hosts", []string{})
 	viper.SetDefault("gateway.upstream_request_gzip_min_bytes", 4096)
 	viper.SetDefault("gateway.concurrency_slot_ttl_minutes", 30) // 并发槽位过期时间（支持超长请求）
 	viper.SetDefault("gateway.stream_data_interval_timeout", 180)

@@ -44,6 +44,11 @@ const (
 	upstreamRequestGzipErrorPeekBytes        = 4096
 )
 
+var defaultUpstreamRequestGzipExcludedHosts = []string{
+	"apis.opengateway.ai",
+	"needtoken.shop",
+}
+
 var (
 	errUpstreamGzipBodyTooLarge        = errors.New("upstream request body exceeds gzip size cap")
 	errUpstreamGzipIncompressible      = errors.New("upstream request body is incompressible")
@@ -338,6 +343,7 @@ type upstreamRequestGzipState struct {
 	exactOriginHostPorts map[string]struct{}
 	exactHostPorts       map[string]struct{}
 	bareHosts            map[string]struct{}
+	excludedHosts        map[string]struct{}
 	minBytes             int
 	unsupportedTTL       time.Duration
 	autoSupportedTTL     time.Duration
@@ -477,13 +483,14 @@ func originHostKeyFromCacheKey(cacheKey string) string {
 	return cacheKey
 }
 
-func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled bool) *upstreamRequestGzipState {
+func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled bool, excludedHostEntries ...[]string) *upstreamRequestGzipState {
 	if len(entries) == 0 && !autoEnabled {
 		return nil
 	}
 	exactOriginHostPorts := make(map[string]struct{})
 	exactHostPorts := make(map[string]struct{})
 	bareHosts := make(map[string]struct{})
+	excludedHosts := make(map[string]struct{})
 	for _, raw := range entries {
 		entry := strings.TrimSpace(raw)
 		if entry == "" {
@@ -529,6 +536,18 @@ func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled boo
 			bareHosts[host] = struct{}{}
 		}
 	}
+	for _, raw := range defaultUpstreamRequestGzipExcludedHosts {
+		if host := normalizeGzipExcludedHost(raw); host != "" {
+			excludedHosts[host] = struct{}{}
+		}
+	}
+	for _, entries := range excludedHostEntries {
+		for _, raw := range entries {
+			if host := normalizeGzipExcludedHost(raw); host != "" {
+				excludedHosts[host] = struct{}{}
+			}
+		}
+	}
 	if !autoEnabled && len(exactOriginHostPorts) == 0 && len(exactHostPorts) == 0 && len(bareHosts) == 0 {
 		return nil
 	}
@@ -540,6 +559,7 @@ func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled boo
 		exactOriginHostPorts: exactOriginHostPorts,
 		exactHostPorts:       exactHostPorts,
 		bareHosts:            bareHosts,
+		excludedHosts:        excludedHosts,
 		minBytes:             minBytes,
 		unsupportedTTL:       upstreamRequestGzipUnsupportedTTL,
 		autoSupportedTTL:     upstreamRequestGzipAutoSupportedTTL,
@@ -549,6 +569,27 @@ func newUpstreamRequestGzipState(entries []string, minBytes int, autoEnabled boo
 		nowFn:                time.Now,
 		entries:              make(map[string]*upstreamGzipOriginEntry),
 	}
+}
+
+func normalizeGzipExcludedHost(raw string) string {
+	entry := strings.TrimSpace(raw)
+	if entry == "" || strings.ContainsAny(entry, "* \t\r\n") {
+		return ""
+	}
+	if strings.Contains(entry, "://") {
+		u, err := url.Parse(entry)
+		if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+			return ""
+		}
+		return normalizeGzipAllowlistHost(u.Hostname())
+	}
+	if strings.Contains(entry, "/") {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(entry); err == nil {
+		return normalizeGzipAllowlistHost(host)
+	}
+	return normalizeGzipAllowlistHost(entry)
 }
 
 func (g *upstreamRequestGzipState) now() time.Time {
@@ -590,6 +631,15 @@ func (g *upstreamRequestGzipState) matchURL(u *url.URL) (string, bool) {
 		return hostKey, true
 	}
 	return "", false
+}
+
+func (g *upstreamRequestGzipState) isExcludedURL(u *url.URL) bool {
+	if g == nil || u == nil || len(g.excludedHosts) == 0 {
+		return false
+	}
+	hostname := normalizeGzipAllowlistHost(u.Hostname())
+	_, excluded := g.excludedHosts[hostname]
+	return excluded
 }
 
 func (g *upstreamRequestGzipState) publishSnapshotLocked() {
@@ -656,6 +706,9 @@ func (g *upstreamRequestGzipState) purgeExpired(cacheKey string, nowNano int64) 
 
 func (g *upstreamRequestGzipState) acquireAttempt(u *url.URL) (string, string, upstreamGzipAttemptMode, uint64) {
 	if g == nil || u == nil {
+		return "", "", upstreamGzipAttemptSkip, 0
+	}
+	if g.isExcludedURL(u) {
 		return "", "", upstreamGzipAttemptSkip, 0
 	}
 	nowNano := g.now().UnixNano()
@@ -835,6 +888,7 @@ func (s *httpUpstreamService) getRequestGzipState() *upstreamRequestGzipState {
 			s.cfg.Gateway.UpstreamRequestGzipHosts,
 			s.cfg.Gateway.UpstreamRequestGzipMinBytes,
 			s.cfg.Gateway.UpstreamRequestGzipAuto,
+			s.cfg.Gateway.UpstreamRequestGzipExcludedHosts,
 		)
 	})
 	return s.reqGzip
@@ -1379,10 +1433,7 @@ func shouldFallbackGzipResponse(resp *http.Response) bool {
 }
 
 func isGzipSupportConfirmedStatus(statusCode int) bool {
-	if statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices {
-		return true
-	}
-	return statusCode == http.StatusBadRequest || statusCode == http.StatusUnprocessableEntity
+	return statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices
 }
 
 func shouldFallbackGzipTransportError(err error, elapsed time.Duration) bool {
@@ -1596,8 +1647,23 @@ func (s *httpUpstreamService) executeRequestWithOptionalGzip(client *http.Client
 			return plainFinalReq, plainResp, plainRelease, plainErr
 		}
 
-		// 3. Initial auto-probe succeeded (2xx or normal non-gzip 400/422): cache origin as supported.
-		if attempt.mode == upstreamGzipAttemptProbe && isGzipSupportConfirmedStatus(resp.StatusCode) {
+		// A generic 400/422 does not prove gzip support. Avoid replaying a request
+		// whose upstream may already have processed it, and prefer plaintext for
+		// this origin during the auto-unsupported cooldown. Apply the same guard
+		// to an origin that was previously cached as supported.
+		if attempt.mode != upstreamGzipAttemptAllowlisted &&
+			(resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+			attempt.state.markUnsupported(attempt.cacheKey, false)
+			probeResolved = true
+			slog.Warn("upstream_request_gzip_auto_disabled_after_unclassified_4xx",
+				"origin", attempt.cacheKey,
+				"host", attempt.hostKey,
+				"status", resp.StatusCode,
+				"cooldown_seconds", int64(upstreamRequestGzipAutoUnsupportedTTL.Seconds()),
+				"raw_bytes", attempt.rawBytes,
+				"gzip_bytes", attempt.gzipBytes,
+			)
+		} else if attempt.mode == upstreamGzipAttemptProbe && isGzipSupportConfirmedStatus(resp.StatusCode) {
 			attempt.state.markSupported(attempt.cacheKey)
 			probeResolved = true
 			slog.Info("upstream_request_gzip_auto_enabled",
