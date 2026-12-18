@@ -25,13 +25,7 @@ func LoadCurrentDatabaseConfig() (DatabaseConfig, error) {
 	v.AutomaticEnv()
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 
-	v.SetDefault("database.host", "localhost")
-	v.SetDefault("database.port", 5432)
-	v.SetDefault("database.user", "postgres")
-	v.SetDefault("database.password", "postgres")
-	v.SetDefault("database.dbname", "sub2api")
-	v.SetDefault("database.sslmode", "prefer")
-	v.SetDefault("database.migration_mode", DatabaseMigrationModeApply)
+	setDatabaseConnectionDefaults(v.SetDefault)
 
 	if err := v.ReadInConfig(); err != nil {
 		var notFound viper.ConfigFileNotFoundError
@@ -58,6 +52,16 @@ func LoadCurrentDatabaseConfig() (DatabaseConfig, error) {
 		return DatabaseConfig{}, fmt.Errorf("database.migration_mode must be %q or %q", DatabaseMigrationModeApply, DatabaseMigrationModeValidate)
 	}
 	return db, nil
+}
+
+func setDatabaseConnectionDefaults(setDefault func(string, any)) {
+	setDefault("database.host", "localhost")
+	setDefault("database.port", 5432)
+	setDefault("database.user", "sub2api")
+	setDefault("database.password", "postgres")
+	setDefault("database.dbname", "sub2api-3")
+	setDefault("database.sslmode", "prefer")
+	setDefault("database.migration_mode", DatabaseMigrationModeApply)
 }
 
 // ConnectionEqual reports whether two DatabaseConfig values point to the same

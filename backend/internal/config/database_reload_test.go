@@ -26,6 +26,38 @@ func clearDatabaseEnv(t *testing.T) {
 	}
 }
 
+func TestLoadCurrentDatabaseConfig_DefaultsAndPrecedenceMatchBootstrap(test *testing.T) {
+	for _, scenario := range []struct {
+		name, yaml, user, database string
+		environment              bool
+	}{
+		{name: "defaults", yaml: "{}", user: "sub2api", database: "sub2api-3"},
+		{name: "partial YAML", yaml: "database:\n  host: yaml-host\n", user: "sub2api", database: "sub2api-3"},
+		{name: "explicit YAML", yaml: "database:\n  user: yaml-user\n  dbname: yaml-db\n", user: "yaml-user", database: "yaml-db"},
+		{name: "environment overrides YAML", yaml: "database:\n  user: yaml-user\n  dbname: yaml-db\n", environment: true, user: "env-user", database: "env-db"},
+	} {
+		test.Run(scenario.name, func(test *testing.T) {
+			resetViperWithJWTSecret(test)
+			clearDatabaseEnv(test)
+			path := filepath.Join(test.TempDir(), "config.yaml")
+			require.NoError(test, os.WriteFile(path, []byte(scenario.yaml), 0o600))
+			test.Setenv("CONFIG_FILE", path)
+			if scenario.environment {
+				test.Setenv("DATABASE_USER", scenario.user)
+				test.Setenv("DATABASE_DBNAME", scenario.database)
+			}
+			bootstrap, err := LoadForBootstrap()
+			require.NoError(test, err)
+			current, err := LoadCurrentDatabaseConfig()
+			require.NoError(test, err)
+			require.Equal(test, scenario.user, current.User)
+			require.Equal(test, scenario.database, current.DBName)
+			require.True(test, bootstrap.Database.ConnectionEqual(current))
+			require.Equal(test, bootstrap.Database.MigrationMode, current.MigrationMode)
+		})
+	}
+}
+
 func TestLoadCurrentDatabaseConfig_IsolatesGlobalViper(t *testing.T) {
 	resetViperWithJWTSecret(t)
 	clearDatabaseEnv(t)
