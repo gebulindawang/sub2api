@@ -489,7 +489,11 @@ func (m *Manager) Close() {
 		m.mu.Unlock()
 		for _, session := range sessions {
 			session.mu.Lock()
+			pending := session.pending.Load()
 			session.mu.Unlock()
+			if pending > 0 {
+				m.signal()
+			}
 		}
 		close(m.done)
 	})
