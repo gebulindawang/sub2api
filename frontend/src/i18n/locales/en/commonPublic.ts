@@ -204,6 +204,7 @@ export default {
     buySubscription: 'Recharge Center',
     billing: 'Billing',
     docs: 'Docs',
+    changelog: 'Changelog',
     language: 'Language / 语言',
     myOrders: 'My Orders',
     orderManagement: 'Orders',
@@ -578,13 +579,20 @@ export default {
     refresh: 'Refresh now',
     whatsNew: "What's new",
     changelogTitle: "What's New",
-    changelogDescription: 'Review newly added features, improvements, and fixes in this release.',
+    changelogDescription: 'Browse the latest release and historical feature updates, improvements, and fixes.',
     changelogEmpty: 'No additional release notes are available for this build.',
     changelogLoadError: 'Failed to load release notes. Please retry.',
     changelogRetry: 'Retry',
     changelogClose: 'Close',
     changelogGotIt: 'Got it',
     changelogRefreshToApply: 'Refresh now',
+    changelogLatest: 'Latest',
+    changelogHistoryCount: '{count} releases',
+    changelogItemCount: '{count} changes',
+    changelogExpandAll: 'Expand all',
+    changelogCollapseHistory: 'Collapse older',
+    changelogRefreshList: 'Refresh',
+    changelogVersionEntry: 'Release Update',
     categories: {
       feature: 'New',
       improvement: 'Improved',
@@ -620,7 +628,10 @@ export default {
 
   // Global command palette & keyboard shortcuts (see components/layout/ConsoleNavigationSearch.vue)
   commandPalette: {
+    placeholder: 'Search pages, actions or paths…',
+    currentPage: 'Current page',
     groups: {
+      recent: 'Recently visited',
       navigation: 'Navigation',
       admin: 'Administration',
       quickActions: 'Quick Actions',

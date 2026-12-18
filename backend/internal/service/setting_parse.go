@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
 	"github.com/Wei-Shaw/sub2api/internal/service/captcha"
 	"github.com/Wei-Shaw/sub2api/internal/service/email"
+	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
 )
 
 func parseForwardedClientIPHeadersSetting(value string) ([]string, error) {
@@ -127,6 +128,8 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 		CustomMenuItems:                        settings[SettingKeyCustomMenuItems],
 		CustomEndpoints:                        settings[SettingKeyCustomEndpoints],
 		TicketAdminEmail:                       strings.TrimSpace(settings[SettingKeyTicketAdminEmail]),
+		TicketMinBalance:                       ticket.ParseTicketMinBalance(settings[SettingKeyTicketMinBalance]),
+		TicketDailyLimit:                       ticket.ParseTicketDailyLimit(settings[SettingKeyTicketDailyLimit]),
 		BackendModeEnabled:                     settings[SettingKeyBackendModeEnabled] == "true",
 	}
 	result.TableDefaultPageSize, result.TablePageSizeOptions = parseTablePreferences(
@@ -177,7 +180,11 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	if perInviteeCap, err := strconv.ParseFloat(settings[SettingKeyAffiliateRebatePerInviteeCap], 64); err == nil && perInviteeCap >= 0 {
 		result.AffiliateRebatePerInviteeCap = perInviteeCap
 	}
-	result.AdminRechargeRebateEnabled = settings[SettingKeyAffiliateAdminRechargeEnabled] == "true"
+	if strings.TrimSpace(settings[SettingKeyAffiliateAdminRechargeEnabled]) == "" {
+		result.AdminRechargeRebateEnabled = AdminRechargeRebateEnabledDefault
+	} else {
+		result.AdminRechargeRebateEnabled = !isFalseSettingValue(settings[SettingKeyAffiliateAdminRechargeEnabled])
+	}
 	result.DefaultSubscriptions = parseDefaultSubscriptions(settings[SettingKeyDefaultSubscriptions])
 
 	// 敏感信息直接返回，方便测试连接时使用

@@ -278,8 +278,10 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		} else if requestID := strings.TrimSpace(resp.Header.Get("x-request-id")); requestID != "" {
 			attemptResponseHeaders = http.Header{"X-Request-Id": []string{requestID}}
 		}
+		s.reconcileOpenAIOutboundResponseHeaders(attemptResponseHeaders, c, originalModel, mappedModel)
 	} else if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	}
 	// x-codex-turn-state 不在通用响应头白名单内，按 Codex 协议显式回传：
 	// 客户端会在同回合的后续请求中回带（openai_codex_turn_state.go）。
@@ -861,7 +863,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				s.markOpenAIStreamFinalFailure(c, account, false, upstreamRequestID, false)
 				s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID)
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
+			missingTerminalErr := fmt.Errorf("stream usage incomplete: missing terminal event")
+			if clientDisconnected {
+				return resultWithUsage(), markClientStreamDisconnectedError(missingTerminalErr)
+			}
+			return resultWithUsage(), missingTerminalErr
 		}
 		if sawFailedEvent {
 			if failedRequestScoped {
@@ -884,7 +890,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				result, err := finalizeStream()
 				return result, err, true
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr), true
+			disconnectErr := fmt.Errorf("stream usage incomplete after disconnect: %w", scanErr)
+			if isClientCloseInducedReadError(scanErr) {
+				return resultWithUsage(), markClientStreamDisconnectedError(disconnectErr), true
+			}
+			return resultWithUsage(), disconnectErr, true
 		}
 		if errors.Is(scanErr, errOpenAIFirstOutputScannerLimit) && !firstOutputProgressObserved {
 			logger.LegacyPrintf("service.openai_gateway", "SSE token exceeded guarded first-output limit: account=%d limit=%d error=%v", streamAccountID, openAIFirstOutputStageMaxBytes+openAIFirstOutputScannerFramingAllowance, scanErr)
@@ -1302,6 +1312,14 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				line = prependSSEDataPrefix(restoredData)
 				frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 				eventType = frame.eventType
+			}
+			if !nonBillableUpstreamError {
+				s.observeOpenAICompactionSSEFrame(ctx, account, originalModel, mappedModel, eventType, dataBytes)
+			}
+			if sanitizedData, sanitized := sanitizeOpenAICompactionSSEDataForClient(dataBytes, eventType); sanitized {
+				dataBytes = sanitizedData
+				line = prependSSEDataPrefix(sanitizedData)
+				frame = parseTrustedOpenAISSEDataFrame(dataBytes, eventType)
 			}
 			if eventType == "response.failed" || eventType == "error" {
 				if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClientWithRedaction(
@@ -1721,7 +1739,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if sawTerminalEvent || invalidDelta {
 				return finalizeStream()
 			}
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect timeout")
+			return resultWithUsage(), markClientStreamDisconnectedError(fmt.Errorf("stream usage incomplete after disconnect timeout"))
 
 		case ev, ok := <-pump.Events():
 			// An upstream event and cancellation can become ready together.
@@ -3050,7 +3068,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponse(ctx context.Context, r
 	}
 	body = restoreCodexToolNamesFromContext(c, body)
 	body = InjectResponsesCacheCreation(body, resp.Header)
+	if !nonBillableUpstreamError {
+		s.observeOpenAICompactionResponseJSON(ctx, account, originalModel, mappedModel, body)
+	}
+	if sanitized, changed := sanitizeOpenAICompactionResponseJSONForClient(body); changed {
+		body = sanitized
+	}
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+	s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	if account != nil && account.Platform == PlatformKimi {
 		if five, one, ok := parseCacheCreationBucketsFromJSONBytes(body); ok {
 			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
@@ -3235,6 +3260,7 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 	} else {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
+	s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, originalModel, mappedModel)
 	if account != nil && account.Platform == PlatformKimi && ok {
 		if five, one, parsed := parseCacheCreationBucketsFromJSONBytes(body); parsed {
 			writeSyntheticMSHCacheWriteHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter, five, one)
@@ -3260,6 +3286,24 @@ func (s *OpenAIGatewayService) handleOpenAISSEToJSONCommon(resp *http.Response, 
 		}
 	} else {
 		s.relayOpenAICodexTurnState(c, account, resp.Header)
+	}
+	if !nonBillableUpstreamError {
+		// Always observe the original upstream SSE body (in addition to the
+		// extracted JSON when ok==true) so synthetic compaction emitted in
+		// output_item.done is recorded even if response.completed omits it.
+		s.observeOpenAICompactionSSEBody(c.Request.Context(), account, originalModel, mappedModel, []byte(bodyText))
+	}
+	if ok {
+		if !nonBillableUpstreamError {
+			s.observeOpenAICompactionResponseJSON(c.Request.Context(), account, originalModel, mappedModel, body)
+		}
+		if sanitized, changed := sanitizeOpenAICompactionResponseJSONForClient(body); changed {
+			body = sanitized
+		}
+	} else {
+		if sanitized, changed := sanitizeOpenAICompactionSSEBodyForClient(body); changed {
+			body = sanitized
+		}
 	}
 
 	contentType := "application/json; charset=utf-8"
@@ -3428,6 +3472,12 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 	if responseID == "" {
 		responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	}
+	// 合成的 failed 帧同样写给客户端：容量降载码（server_is_overloaded / slow_down）
+	// 会被 Codex 判为致命，须与透传路径一样改写为可重试码。调用方保留原始
+	// bareErrorPayload 用于监控与账号状态判定，这里只影响下发内容。
+	if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(source); changed {
+		source = rewritten
+	}
 	errorType := strings.TrimSpace(gjson.GetBytes(source, "error.type").String())
 	if errorType == "" {
 		errorType = strings.TrimSpace(gjson.GetBytes(source, "response.error.type").String())
@@ -3438,6 +3488,12 @@ func buildOpenAIResponseFailedSSEWithRedaction(responseID, model string, source 
 	}
 	if code == "" {
 		code = strings.TrimSpace(gjson.GetBytes(source, "code").String())
+	}
+	// 扁平顶层错误（如 {"type":"error","code":"server_is_overloaded","message":"..."}）
+	// 未被嵌套 path 改写时，在此统一把容量降载码归一化为客户端可重试码。
+	switch strings.ToLower(code) {
+	case "server_is_overloaded", "slow_down", "policy_capacity_unavailable":
+		code = openAICapacityShedRetryableClientCode
 	}
 	if code == "" {
 		code = "upstream_error"
@@ -3667,6 +3723,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		}
 		if resp != nil {
 			responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+			s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, "", "")
 		}
 		c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 		errorBody := gin.H{
@@ -3696,6 +3753,7 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 	}
 	if resp != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
+		s.reconcileOpenAIOutboundResponseHeaders(c.Writer.Header(), c, "", "")
 	}
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusBadGateway, gin.H{
@@ -3705,6 +3763,52 @@ func (s *OpenAIGatewayService) writeOpenAINonStreamingProtocolError(resp *http.R
 		},
 	})
 	return fmt.Errorf("non-streaming openai protocol error: %s", message)
+}
+
+func groupHasLocalCodexModelsFilter(group *Group) bool {
+	if group == nil {
+		return false
+	}
+	return group.ModelAllowlistEnabled() ||
+		group.HasSubsiteModelRestrictions() ||
+		group.CodexModelsManifestConfig.Enabled
+}
+
+// reconcileOpenAIOutboundResponseHeaders keeps client-facing Codex/OpenAI
+// response headers consistent with gateway policies:
+//  1. X-Models-Etag: overrides raw upstream ETag with the locally cached
+//     filtered group catalog ETag (when available and not force-removed). On a
+//     cache miss, strips raw upstream X-Models-Etag whenever local catalog
+//     filtering is active (allowlist / subsite blacklist / pinned manifest) to
+//     prevent subsite leakage and Codex infinite model-refresh loops.
+//  2. Openai-Model: restores originalModel whenever model mapping rewrote the
+//     requested model, preventing upstream mapped model names from leaking.
+func (s *OpenAIGatewayService) reconcileOpenAIOutboundResponseHeaders(
+	dst http.Header,
+	c *gin.Context,
+	originalModel, mappedModel string,
+) {
+	if dst == nil {
+		return
+	}
+	var group *Group
+	if apiKey := getAPIKeyFromContext(c); apiKey != nil {
+		group = apiKey.Group
+	}
+	if s != nil && group != nil && !s.IsResponseHeaderForceRemoved("X-Models-Etag") {
+		if etag := strings.TrimSpace(s.CachedGroupCodexModelsETag(group)); etag != "" {
+			if dst.Get("X-Models-Etag") != "" {
+				dst.Set("X-Models-Etag", etag)
+			}
+		} else if groupHasLocalCodexModelsFilter(group) {
+			dst.Del("X-Models-Etag")
+		}
+	}
+	if orig := strings.TrimSpace(originalModel); orig != "" && orig != strings.TrimSpace(mappedModel) {
+		if dst.Get("Openai-Model") != "" {
+			dst.Set("Openai-Model", orig)
+		}
+	}
 }
 
 func extractCodexFinalResponse(body string) ([]byte, bool) {

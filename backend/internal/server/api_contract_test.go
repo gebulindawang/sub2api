@@ -839,6 +839,8 @@ func TestAPIContracts(t *testing.T) {
 					"smtp_relays": [],
 					"smtp_relay_statuses": [],
 					"ticket_admin_email": "",
+					"ticket_min_balance": 20,
+					"ticket_daily_limit": 1,
 					"turnstile_enabled": true,
 					"turnstile_site_key": "site-key",
 					"turnstile_secret_key_configured": true,
@@ -968,7 +970,7 @@ func TestAPIContracts(t *testing.T) {
 					"affiliate_rebate_freeze_hours": 0,
 					"affiliate_rebate_duration_days": 0,
 					"affiliate_rebate_per_invitee_cap": 0,
-					"affiliate_admin_recharge_enabled": false,
+					"affiliate_admin_recharge_enabled": true,
 					"default_user_rpm_limit": 0,
 					"default_subscriptions": [],
 					"enable_model_fallback": false,
@@ -1235,6 +1237,8 @@ func TestAPIContracts(t *testing.T) {
 					"smtp_relays": [],
 					"smtp_relay_statuses": [],
 					"ticket_admin_email": "",
+					"ticket_min_balance": 20,
+					"ticket_daily_limit": 1,
 					"turnstile_enabled": false,
 					"turnstile_site_key": "",
 					"turnstile_secret_key_configured": false,
@@ -1336,7 +1340,7 @@ func TestAPIContracts(t *testing.T) {
 					"affiliate_rebate_freeze_hours": 0,
 					"affiliate_rebate_duration_days": 0,
 					"affiliate_rebate_per_invitee_cap": 0,
-					"affiliate_admin_recharge_enabled": false,
+					"affiliate_admin_recharge_enabled": true,
 					"default_user_rpm_limit": 0,
 					"default_subscriptions": [],
 					"enable_model_fallback": false,
@@ -2904,7 +2908,7 @@ func (r *stubUsageLogRepo) GetDailyStatsAggregated(ctx context.Context, userID i
 func (r *stubUsageLogRepo) GetBatchUserUsageStats(ctx context.Context, userIDs []int64, startTime, endTime time.Time) (map[int64]*usagestats.BatchUserUsageStats, error) {
 	return nil, errors.New("not implemented")
 }
-func (r *stubUsageLogRepo) GetBatchUserUsageStatsWithOptions(ctx context.Context, userIDs []int64, startTime, endTime time.Time, includePlatformBreakdown bool) (map[int64]*usagestats.BatchUserUsageStats, error) {
+func (r *stubUsageLogRepo) GetBatchUserUsageStatsWithOptions(ctx context.Context, userIDs []int64, startTime, endTime time.Time, includePlatformBreakdown, includeCumulativeSpend bool) (map[int64]*usagestats.BatchUserUsageStats, error) {
 	return nil, errors.New("not implemented")
 }
 

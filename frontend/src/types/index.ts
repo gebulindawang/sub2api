@@ -104,6 +104,8 @@ export interface User {
   role: 'admin' | 'observer' | 'user' // User role for authorization
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
+  total_recharged?: number // Cumulative recharge net of settled balance refunds
+  refunded_amount?: number // Settled cumulative balance-order refund total
   concurrency: number // Allowed concurrent requests
   rpm_limit?: number // User-level RPM cap (0 = unlimited); effective as fallback when group has no rpm_limit
   status: 'active' | 'disabled' // Account status
@@ -223,6 +225,64 @@ export interface UserAffiliateCodeQuota {
 export interface AffiliateTransferResponse {
   transferred_quota: number
   balance: number
+}
+
+export type AffiliateRecordAction = 'accrue' | 'transfer' | 'refund_reversal'
+export type AffiliateRecordSourceType =
+  | 'payment_order'
+  | 'redeem_code'
+  | 'sub_user_transfer'
+  | 'adjustment'
+  | 'transfer'
+export type AffiliateRecordStatus = 'frozen' | 'available' | 'reversed' | 'transferred'
+
+export interface UserAffiliateRecord {
+  id: number
+  action: AffiliateRecordAction
+  source_type: AffiliateRecordSourceType
+  status: AffiliateRecordStatus
+  /** Signed delta: accrue > 0, transfer < 0, refund_reversal < 0 */
+  amount: number
+  /** Principal / credit amount (NEVER gateway pay_amount) */
+  order_amount?: number | null
+  source_user_id?: number | null
+  invitee_email: string
+  invitee_username: string
+  /** Non-null RFC3339 only when status === 'frozen' */
+  frozen_until?: string | null
+  balance_after?: number | null
+  available_quota_after?: number | null
+  frozen_quota_after?: number | null
+  history_quota_after?: number | null
+  snapshot_available: boolean
+  created_at: string
+}
+
+export interface UserAffiliateRecordSummary {
+  total_accrued: number
+  total_transferred: number
+  total_reversed: number
+  frozen_amount: number
+  available_amount: number
+}
+
+export interface UserAffiliateRecordsResponse extends PaginatedResponse<UserAffiliateRecord> {
+  summary?: UserAffiliateRecordSummary
+}
+
+export interface ListUserAffiliateRecordsParams {
+  page?: number
+  page_size?: number
+  action?: AffiliateRecordAction | ''
+  source_type?: AffiliateRecordSourceType | ''
+  status?: AffiliateRecordStatus | ''
+  source_user_id?: number
+  search?: string
+  start_at?: string
+  end_at?: string
+  timezone?: string
+  sort_by?: 'created_at' | 'amount' | 'order_amount' | 'frozen_until'
+  sort_order?: 'asc' | 'desc'
 }
 
 export interface SendVerifyCodeRequest {
@@ -780,6 +840,9 @@ export interface AdminGroup extends Group {
   // 上游错误脱敏打码开关（仅 OpenAI 分组默认开启）
   redact_upstream_errors?: boolean
 
+  // 上游倍率变动自动重排优先级开关（默认关闭）
+  auto_priority_by_rate_enabled?: boolean
+
   // MCP XML 协议注入（仅 antigravity 平台使用）
   mcp_xml_inject: boolean
 
@@ -1165,6 +1228,7 @@ export interface CreateGroupRequest {
   claude_code_only?: boolean
   save_response_msg_id?: boolean
   redact_upstream_errors?: boolean
+  auto_priority_by_rate_enabled?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1249,6 +1313,7 @@ export interface UpdateGroupRequest {
   claude_code_only?: boolean
   save_response_msg_id?: boolean
   redact_upstream_errors?: boolean
+  auto_priority_by_rate_enabled?: boolean
   fallback_group_id?: number | null
   fallback_group_id_on_invalid_request?: number | null
   mcp_xml_inject?: boolean
@@ -1408,7 +1473,7 @@ export interface TempUnschedulableStatus {
 }
 
 export interface UpstreamBillingData {
-  object: 'sub2api.key_billing'
+  object?: 'sub2api.key_billing' | string
   schema_version: 1
   billing_scope: 'token'
   group_rate_multiplier: number
@@ -1450,10 +1515,10 @@ export interface UpstreamBillingProbeSnapshot {
   balance?: UpstreamBalanceSnapshot
 }
 
-export type UpstreamKind = 'sub2api' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
+export type UpstreamKind = 'sub2api' | 'standard_relay' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
 
 // Which upstream endpoint produced the balance (UpstreamBalanceSource* in upstream_kind_probe.go).
-export type UpstreamBalanceSource = 'sub2api_usage' | 'newapi_token_usage' | 'openai_billing_subscription' | 'custom_usage'
+export type UpstreamBalanceSource = 'sub2api_usage' | 'standard_usage' | 'newapi_token_usage' | 'openai_billing_subscription' | 'custom_usage'
 
 export interface UpstreamBalanceWindow {
   window: string
@@ -1727,6 +1792,8 @@ export interface Account {
     antigravity_credits_overages?: Record<string, { activated_at: string; active_until: string }>
     upstream_billing_probe_enabled?: boolean
     upstream_billing_rate_sync_enabled?: boolean
+    upstream_billing_probe_interval_minutes?: number | null
+    upstream_billing_probe_balance_interval_minutes?: number | null
     upstream_billing_probe?: UpstreamBillingProbeSnapshot
     upstream_rate_guard?: UpstreamRateGuardConfig
     upstream_rate_guard_pause?: UpstreamRateGuardPause
@@ -2112,6 +2179,9 @@ export interface CreateAccountRequest {
   expires_at?: number | null
   auto_pause_on_expired?: boolean
   upstream_billing_probe_enabled?: boolean
+  upstream_billing_rate_sync_enabled?: boolean
+  upstream_billing_probe_interval_minutes?: number
+  upstream_billing_probe_balance_interval_minutes?: number
   confirm_mixed_channel_risk?: boolean
 }
 
@@ -2133,6 +2203,9 @@ export interface UpdateAccountRequest {
   auto_pause_on_expired?: boolean
   upstream_billing_probe_enabled?: boolean
   upstream_billing_rate_sync_enabled?: boolean
+  upstream_billing_probe_interval_minutes?: number
+  upstream_billing_probe_balance_interval_minutes?: number
+  skip_auto_probe?: boolean
   confirm_mixed_channel_risk?: boolean
 }
 
@@ -2395,12 +2468,15 @@ export interface UsageLog {
 export interface UsageLogAccountSummary {
   id: number
   name: string
+  upstream_host?: string
 }
 
 export interface UsageUserSummary {
   id: number
   email: string
   username?: string
+  balance?: number | null
+  bonus_balance?: number | null
   deleted_at?: string | null
 }
 
@@ -2437,8 +2513,14 @@ export interface AdminUsageLog extends UsageLog {
   account?: UsageLogAccountSummary
   account_summary?: UsageLogAccountSummary
 
+  // 分站后台：是否为分站自营流量（true=自营，false=分销）；仅分站用量接口返回
+  is_self_operated?: boolean
+
   // 分站后台：分站自身成本（自营=自有上游成本，分销=批发价）；仅分站用量接口返回
   owner_cost?: number | null
+
+  // 分站后台：站主为该用户设置的备注；仅分站用量接口返回
+  user_note?: string | null
 }
 
 export interface UsageCleanupFilters {
@@ -3106,19 +3188,33 @@ export interface TotpLogin2FARequest {
 
 // ==================== Scheduled Test Types ====================
 
+export interface TextProbe {
+  id?: string
+  prompt: string
+  expect: string
+  pattern?: string
+  match: 'equals' | 'contains' | 'regex' | 'not_contains'
+  case_sensitive?: boolean
+  max_output_tokens?: number
+  weight?: number
+  critical?: boolean
+}
+
 export interface ChanshuiQualityConfig {
   base_url: string
   protocol: 'auto' | 'chat' | 'anthropic' | 'openai'
   timeout: number
   sections: string[]
+  probes?: TextProbe[]
   stop_condition?: ChanshuiStopCondition
 }
 
 export interface ChanshuiStopRule {
-  type: 'fingerprint_mismatch' | 'total_score_below' | 'section_status'
+  type: 'fingerprint_mismatch' | 'total_score_below' | 'section_status' | 'probe_failed'
   threshold?: number | null
   section?: string
   status?: string
+  min_failed?: number | null
 }
 export interface ChanshuiStopCondition {
   match: 'any' | 'all'
@@ -3137,7 +3233,7 @@ export interface ScheduledTestPlan {
   max_results: number
   auto_recover: boolean
   quality_check_enabled: boolean
-  quality_provider?: 'pelican' | 'chanshui'
+  quality_provider?: 'pelican' | 'chanshui' | 'probe'
   quality_config?: ChanshuiQualityConfig
   active_audit?: { id: string; status: string; started_at: string; expires_at: number }
   last_run_at: string | null
@@ -3168,7 +3264,7 @@ export interface CreateScheduledTestPlanRequest {
   max_results?: number
   auto_recover?: boolean
   quality_check_enabled?: boolean
-  quality_provider?: 'pelican' | 'chanshui'
+  quality_provider?: 'pelican' | 'chanshui' | 'probe'
   quality_config?: ChanshuiQualityConfig
 }
 
@@ -3181,7 +3277,7 @@ export interface UpdateScheduledTestPlanRequest {
   max_results?: number
   auto_recover?: boolean
   quality_check_enabled?: boolean
-  quality_provider?: 'pelican' | 'chanshui'
+  quality_provider?: 'pelican' | 'chanshui' | 'probe'
   quality_config?: ChanshuiQualityConfig
 }
 

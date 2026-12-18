@@ -28,7 +28,6 @@ import { useI18n } from 'vue-i18n'
 import { modelFamilies, modelFamilyId, plazaSeo } from '@/data/publicSeo'
 import '@/styles/console-signal.css'
 import '@/styles/console-studio.css'
-import '@/styles/console-elevation.css'
 const AppLayout = defineAsyncComponent(() => import('@/components/layout/AppLayout.vue'))
 import PlazaNavBar from '@/components/modelPlaza/PlazaNavBar.vue'
 import ModelPlazaContent from '@/components/modelPlaza/ModelPlazaContent.vue'

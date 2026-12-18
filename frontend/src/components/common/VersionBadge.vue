@@ -115,6 +115,17 @@
               <div v-else-if="hasUpdate && !isReleaseBuild" class="space-y-2">
                 <!-- Source build hint -->
                 <UAlert color="info" variant="subtle" icon="i-lucide-info" :description="t('version.sourceModeHint')" />
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-lucide-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
               </div>
 
               <!-- Priority 4: Update available for release build - show update button -->
@@ -145,9 +156,32 @@
                   :label="updating ? t('version.updating') : t('version.updateNow')"
                   @click="handleUpdate"
                 />
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-lucide-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
               </div>
               <!-- Priority 5: Up to date - version rollback -->
               <div v-else class="space-y-2">
+                <UButton
+                  type="button"
+                  color="neutral"
+                  variant="subtle"
+                  size="xs"
+                  block
+                  icon="i-lucide-history"
+                  :label="t('appUpdate.whatsNew')"
+                  data-testid="version-badge-open-changelog"
+                  @click="() => handleOpenChangelog()"
+                />
+
                 <!-- Version rollback entry -->
                 <UCollapsible :open="rollbackPanelOpen" class="pt-1">
                   <UButton
@@ -275,14 +309,18 @@
       </template>
     </UPopover>
 
-    <!-- Read-only users see the public version without system API requests. -->
-    <span
+    <!-- Read-only users can click the public version badge to browse historical release notes without admin API requests. -->
+    <button
       v-else-if="version"
-      class="block truncate text-[11px] leading-4 text-muted tabular-nums"
-      :title="formatVersion(version)"
+      type="button"
+      data-testid="version-badge-changelog-trigger"
+      class="inline-flex max-w-full cursor-pointer items-center truncate rounded text-[11px] leading-4 text-muted tabular-nums transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
+      :title="t('appUpdate.whatsNew')"
+      :aria-label="`${formatVersion(version)} — ${t('appUpdate.whatsNew')}`"
+      @click="() => handleOpenChangelog()"
     >
-      {{ formatVersion(version) }}
-    </span>
+      <span class="truncate">{{ formatVersion(version) }}</span>
+    </button>
   </div>
 </template>
 
@@ -298,6 +336,7 @@ import {
   type RollbackVersionInfo
 } from '@/api/admin/system'
 import { useClipboard } from '@/composables/useClipboard'
+import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
 
 const adminReleaseCoords = ref<{ GITHUB_REPO: string; DOCKER_IMAGE: string } | null>(null)
 
@@ -314,6 +353,15 @@ const props = defineProps<{
 
 const authStore = useAuthStore()
 const appStore = useAppStore()
+const { openChangelog } = useReleaseChangelog()
+
+function handleOpenChangelog() {
+  dropdownOpen.value = false
+  if (typeof appStore.setMobileOpen === 'function') {
+    appStore.setMobileOpen(false)
+  }
+  void openChangelog()
+}
 
 const isSubsite = computed(() => appStore.isSubsite || authStore.isSubsiteUser)
 const canManageSystem = computed(() => !isSubsite.value && authStore.isAdmin && !authStore.isAdminObserver && !authStore.isDelegatedAdmin)

@@ -600,8 +600,85 @@ func createTestPayload(modelID string, prompts ...string) (map[string]any, error
 	}, nil
 }
 
-// TestAccountConnection tests an account's connection by sending a test request
-// All account types use full Claude Code client characteristics, only auth header differs
+// isOfficialAnthropicAPIBaseURL reports whether baseURL targets Anthropic's
+// official API host (api.anthropic.com) or is empty (which defaults to it).
+// Custom third-party relay hosts return false so relays that enforce Claude
+// Code client validation continue receiving the Claude Code probe.
+func isOfficialAnthropicAPIBaseURL(baseURL string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return true
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	return host == "api.anthropic.com"
+}
+
+func shouldUseStandardAnthropicAPIKeyProbe(account *Account) bool {
+	if account == nil || account.Type != AccountTypeAPIKey {
+		return false
+	}
+	return isOfficialAnthropicAPIBaseURL(account.GetBaseURL())
+}
+
+func createClaudeAccountTestPayload(account *Account, modelID string, prompts ...string) (map[string]any, error) {
+	if shouldUseStandardAnthropicAPIKeyProbe(account) {
+		prompt := "hi"
+		if len(prompts) > 0 && strings.TrimSpace(prompts[0]) != "" {
+			prompt = strings.TrimSpace(prompts[0])
+		}
+		maxTokens := 128
+		if prompt != "hi" {
+			maxTokens = 8192
+		}
+		return map[string]any{
+			"model":      modelID,
+			"messages":   []map[string]any{{"role": "user", "content": prompt}},
+			"max_tokens": maxTokens,
+			"stream":     true,
+		}, nil
+	}
+	return createTestPayload(modelID, prompts...)
+}
+
+func applyClaudeAccountTestHeaders(req *http.Request, account *Account, authToken string) {
+	if req == nil || account == nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("anthropic-version", "2023-06-01")
+
+	if account.IsOAuth() {
+		for key, value := range claude.DefaultHeaders {
+			req.Header.Set(key, value)
+		}
+		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
+		req.Header.Set("Authorization", "Bearer "+authToken)
+	} else {
+		if !shouldUseStandardAnthropicAPIKeyProbe(account) {
+			// Third-party Anthropic-compatible relays (e.g. Claude Code-only
+			// relays or cascaded Sub2API groups) often enforce Claude Code
+			// client headers and beta tokens.
+			for key, value := range claude.DefaultHeaders {
+				req.Header.Set(key, value)
+			}
+			req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
+		}
+		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
+		// 其余保持 extra/default 行为。
+		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
+	}
+
+	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
+}
+
+// TestAccountConnection tests an account's connection by sending a test request.
+// Official Anthropic API keys (api.anthropic.com) use standard API probes;
+// OAuth and third-party Anthropic relays retain Claude Code probes.
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional - "compact" routes OpenAI accounts to the /responses/compact probe path
 // opts is optional media (image/audio data URLs for real generation / STT).
@@ -650,6 +727,13 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		case APIProtocolAnthropic:
 			return s.testCNProviderAnthropicConnection(c, account, modelID, prompt)
 		}
+	}
+
+	// Custom Gemini relays without an explicit OpenAI-compatible api_protocol
+	// keep native /v1beta forwarding on the gateway (UsesNativeGeminiUpstream).
+	// Test them through the native Gemini path instead of the OpenAI probe.
+	if account.IsGemini() && account.UsesNativeGeminiUpstream() {
+		return s.testGeminiAccountConnection(c, account, modelID, prompt)
 	}
 
 	if account.IsOpenAI() || account.IsGeminiOpenAIProtocol() {
@@ -755,8 +839,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer.Flush()
 
-	// Create Claude Code style payload (same for all account types)
-	payload, err := createTestPayload(testModelID, prompt)
+	payload, err := createClaudeAccountTestPayload(account, testModelID, prompt)
 	if err != nil {
 		return s.sendErrorAndEnd(c, "Failed to create test payload")
 	}
@@ -774,28 +857,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	// Set common headers
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	// Apply Claude Code client headers
-	for key, value := range claude.DefaultHeaders {
-		req.Header.Set(key, value)
-	}
-
-	// Set authentication header
-	if account.IsOAuth() {
-		req.Header.Set("anthropic-beta", claude.DefaultBetaHeader)
-		req.Header.Set("Authorization", "Bearer "+authToken)
-	} else {
-		req.Header.Set("anthropic-beta", claude.APIKeyBetaHeader)
-		// Ollama Cloud Anthropic 兼容端点按实际 base_url 强制 Bearer，
-		// 其余保持 extra/default 行为。
-		setAnthropicAPIKeyAuthHeader(req.Header, account, authToken, account.GetBaseURL())
-	}
-
-	// 账号级请求头覆写：测试请求与真实转发保持一致的最终头
-	account.ApplyHeaderOverrides(req.Context(), req.Header)
+	applyClaudeAccountTestHeaders(req, account, authToken)
 
 	// Get proxy URL (fail-closed)
 	proxyURL, err := s.resolveTestProxyURL(ctx, account)
@@ -1137,7 +1199,13 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 	if isOAuth {
 		upstreamTestModelID = normalizeOpenAIModelForUpstream(credentialAccount, testModelID)
 	}
+	// A standard Platform API connectivity test must not identify as Codex:
+	// an organization can have Responses access without Codex API-key access.
+	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
 	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth, prompt)
+	if officialAPIKey {
+		delete(payload, "instructions")
+	}
 	payloadBytes, _ := json.Marshal(payload)
 	payloadBytes, policyErr := s.applyAccountTestReasoningEffortPolicy(ctx, payloadBytes, reasoningEffortProtocolOpenAIResponses, upstreamTestModelID)
 	if policyErr != nil {
@@ -1159,9 +1227,11 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
 
 	// Set common headers
 	req.Header.Set("Content-Type", "application/json")
-	if !isOAuth {
-		applyOpenAICodexProbeHeaders(req.Header)
-	}
+	// Plain API Key connectivity tests must stay standard OpenAI requests:
+	// injecting a synthetic Codex identity makes official Keys backed by
+	// ChatGPT subscription API-credit promos fail with
+	// codex_byok_restricted_by_api_credit_promo (#9506). OAuth accounts get
+	// their Codex identity in the OAuth branch below.
 	if credentialAccount.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := buildAgentIdentityAuthenticationHeadersWithProxyRepo(ctx, s.accountRepo, s.proxyRepository(), s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount)
 		if authErr != nil {
@@ -2671,6 +2741,27 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Upstream returned 2xx without a compaction output item (native remote compaction v2 unsupported on this chain)")
 	}
 
+	if match, synthetic := inspectOpenAISyntheticCompactionInCompactProbeBody(body); synthetic {
+		autoAvoid := false
+		if s.openaiGatewayService != nil {
+			autoAvoid = s.openaiGatewayService.isOpenAICapabilityAutoDetectEnabled(ctx)
+			s.openaiGatewayService.RecordOpenAISyntheticCompaction(ctx, account, testModelID, testModelID, match)
+		}
+		probeMsg := fmt.Sprintf("Compact probe succeeded, but upstream returned synthetic compaction (%s); cross-upstream portability is limited", match.Prefix)
+		if autoAvoid {
+			probeMsg = fmt.Sprintf("Compact probe succeeded, but upstream returned synthetic compaction (%s); native compaction accounts will be preferred", match.Prefix)
+		}
+		s.sendEvent(c, TestEvent{
+			Type: "content",
+			Text: probeMsg,
+		})
+		s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
+		return nil
+	}
+	if s.openaiGatewayService != nil && openAICompactProbeHasNativeEncryptedContent(body) {
+		s.openaiGatewayService.ClearOpenAISyntheticCompaction(ctx, account.ID)
+	}
+
 	s.sendEvent(c, TestEvent{Type: "content", Text: "Compact probe succeeded (native remote compaction v2)"})
 	s.sendEvent(c, TestEvent{Type: "test_complete", Success: true})
 	return nil
@@ -2963,10 +3054,26 @@ func (s *AccountTestService) buildCodeAssistRequest(ctx context.Context, accessT
 	return req, nil
 }
 
+// isGeminiImageTestModel reports whether a Gemini model should use the
+// image-generation test payload. Besides the built-in Gemini image models it
+// recognizes common custom relay aliases (for example gemini-nano-banana-2.1)
+// that the allowlist-based billing helper intentionally does not match.
+func isGeminiImageTestModel(modelID string) bool {
+	if isGeminiImageModelOrAction(modelID) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	lower = strings.TrimPrefix(lower, "models/")
+	return strings.Contains(lower, "image") ||
+		strings.Contains(lower, "banana") ||
+		strings.Contains(lower, "flux") ||
+		strings.Contains(lower, "diffusion")
+}
+
 // createGeminiTestPayload creates a minimal test payload for Gemini API.
 // Image models use the image-generation path so the frontend can preview the returned image.
 func createGeminiTestPayload(modelID string, prompt string) []byte {
-	if isImageGenerationModel(modelID) {
+	if isGeminiImageTestModel(modelID) {
 		imagePrompt := strings.TrimSpace(prompt)
 		if imagePrompt == "" {
 			imagePrompt = defaultGeminiImageTestPrompt
@@ -3140,7 +3247,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool, prompts ...string) ma
 		payload["store"] = false
 	}
 
-	// All accounts require instructions for Responses API
+	// Codex and compatible upstreams use the default Codex instructions.
 	payload["instructions"] = openai.DefaultInstructions
 
 	return payload

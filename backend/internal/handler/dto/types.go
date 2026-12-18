@@ -32,6 +32,7 @@ type User struct {
 	BalanceNotifyThreshold     *float64           `json:"balance_notify_threshold"`
 	BalanceNotifyExtraEmails   []NotifyEmailEntry `json:"balance_notify_extra_emails"`
 	TotalRecharged             float64            `json:"total_recharged"`
+	RefundedAmount             float64            `json:"refunded_amount,omitempty"`
 
 	// RPMLimit 用户级每分钟请求数上限（0 = 不限制），仅在所用分组未设置 rpm_limit 时作为兜底生效。
 	RPMLimit int `json:"rpm_limit"`
@@ -273,6 +274,8 @@ type AdminGroup struct {
 	SaveResponseMsgID bool `json:"save_response_msg_id"`
 	// RedactUpstreamErrors controls whether upstream error bodies/messages are redacted for clients.
 	RedactUpstreamErrors bool `json:"redact_upstream_errors"`
+	// AutoPriorityByRateEnabled controls whether bound accounts are auto-reordered by cost rate on rate changes.
+	AutoPriorityByRateEnabled bool `json:"auto_priority_by_rate_enabled"`
 	// 搜索上游配置仅供主管理员读取，普通分组及其嵌套 DTO 不携带。
 	// 密钥本身永不返回，只暴露是否已配置。
 	SearchProviderBaseURL   *string `json:"search_provider_base_url"`
@@ -853,10 +856,12 @@ type UsageLog struct {
 
 // UsageUserSummary is the minimum user identity needed by usage list rows.
 type UsageUserSummary struct {
-	ID        int64      `json:"id"`
-	Email     string     `json:"email"`
-	Username  string     `json:"username,omitempty"`
-	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	ID           int64      `json:"id"`
+	Email        string     `json:"email"`
+	Username     string     `json:"username,omitempty"`
+	Balance      *float64   `json:"balance,omitempty"`
+	BonusBalance *float64   `json:"bonus_balance,omitempty"`
+	DeletedAt    *time.Time `json:"deleted_at,omitempty"`
 }
 
 // UsageAPIKeySummary is the minimum API key identity needed by usage list rows.
@@ -967,8 +972,9 @@ type UsageCleanupTask struct {
 // AccountSummary is a minimal account info for usage log display.
 // It intentionally excludes sensitive fields like Credentials, Proxy, etc.
 type AccountSummary struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	UpstreamHost string `json:"upstream_host,omitempty"`
 }
 
 type Setting struct {

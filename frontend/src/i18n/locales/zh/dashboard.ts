@@ -202,6 +202,8 @@ export default {
     statusLabel: '状态',
     selectStatus: '选择状态',
     saving: '保存中...',
+    noMatchingKeys: '没有符合筛选条件的密钥',
+    clearFilters: '清除筛选',
     noKeysYet: '暂无 API 密钥',
     createFirstKey: '创建您的第一个 API 密钥以开始使用 API。',
     keyCreatedSuccess: 'API 密钥创建成功',
@@ -770,6 +772,8 @@ export default {
     type: '类型',
     tokens: 'Token',
     cost: '费用',
+    currentBalance: '当前余额',
+    currentBalanceTooltip: '当前个人账户剩余余额',
     inflightReservedHint: '不是最终价格，只是预留余额',
     inflightRunning: '正在请求',
     inflightFold: '在途请求',
@@ -1117,6 +1121,8 @@ export default {
       customReferenceHint: '本分组为该模型配置了自定义价格；参考价列显示你的自定义起步价，长上下文阶梯仍沿用官方预设。',
       rate: '折扣倍率',
       unitPerMillion: '$ / 1M token',
+      unitPerMillionCny: '¥ / 1M token',
+      unitPerMillionNeutral: '/ 1M token',
       perUnitRequest: '/ 次',
       perUnitImage: '/ 张',
       perUnitVideo: '/ 秒',
@@ -1139,7 +1145,9 @@ export default {
       maxOutputHint: '单次回复的最大输出长度（tokens）',
       reasoning: '思考',
       imageInput: '图片输入',
+      audioInput: '音频输入',
       videoInput: '视频输入',
+      pdfInput: '文档输入',
       toolCall: '工具调用',
       descriptionToggle: '简介',
       descriptionHide: '收起'
@@ -1182,14 +1190,70 @@ export default {
       empty: '当前没有可转入额度',
       success: '已转入余额：{amount}'
     },
+    tabs: {
+      records: '返利明细',
+      invitees: '邀请记录'
+    },
+    records: {
+      title: '返利明细',
+      description: '查看每一笔返利入账、转入余额与退款回扣流水',
+      actions: {
+        all: '全部',
+        accrue: '返利入账',
+        transfer: '转入余额',
+        refund_reversal: '退款回扣'
+      },
+      sources: {
+        payment_order: '在线充值',
+        redeem_code: '余额兑换码',
+        sub_user_transfer: '余额划转',
+        adjustment: '返利调整',
+        transfer: '转入余额'
+      },
+      statuses: {
+        all: '全部状态',
+        available: '已入账',
+        frozen: '冻结中',
+        transferred: '已转出',
+        reversed: '已回扣'
+      },
+      filters: {
+        searchPlaceholder: '搜索完整邮箱、脱敏邮箱或用户名...',
+        statusAriaLabel: '按返利状态筛选',
+        clearDateRange: '清除日期',
+        filteredByInvitee: '仅看被邀请人：{target}',
+        clearInviteeFilter: '清除筛选',
+        resetFilters: '重置筛选'
+      },
+      columns: {
+        typeSource: '类型与来源',
+        invitee: '被邀请人',
+        principal: '关联本金 / 变动快照',
+        amount: '返利变动',
+        status: '状态',
+        createdAt: '时间'
+      },
+      selfTransferLabel: '转入本人账户余额',
+      principalLabel: '充值本金',
+      balanceAfter: '转后余额',
+      availableAfter: '转后可用',
+      snapshotUnavailable: '无变动快照',
+      frozenUntilShort: '预计 {time} 解冻',
+      frozenTooltip: '该笔返利处于冻结期，预计将于 {time} 自动解冻为可转额度',
+      empty: '暂无返利明细记录',
+      emptyFiltered: '当前筛选条件下没有匹配的返利记录',
+      loadFailed: '加载返利明细失败',
+      viewInviteeRecords: '查看返利'
+    },
     invitees: {
       title: '已邀请用户',
       empty: '暂无邀请记录',
       columns: {
         email: '邮箱',
         username: '用户名',
-        rebate: '返利明细',
-        joinedAt: '注册时间'
+        rebate: '累计返利',
+        joinedAt: '注册时间',
+        actions: '操作'
       }
     },
     customCodes: {

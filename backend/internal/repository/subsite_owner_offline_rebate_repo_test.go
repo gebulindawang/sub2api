@@ -133,7 +133,7 @@ func TestAffiliateRepo_AccrueSubsiteOwnerOfflineRebate_AntiArbitrageLocks(t *tes
 		mock.ExpectQuery(`(?s)FROM payment_orders po.*order_type = 'balance'.*IN \('COMPLETED', 'PARTIALLY_REFUNDED'\).*deposit_transactions d.*d\.status <> 'credited' OR d\.revoked_at IS NOT NULL OR d\.provisional = TRUE`).
 			WithArgs(int64(10)).
 			WillReturnRows(sqlmock.NewRows([]string{"net"}).AddRow("200.00000000"))
-		mock.ExpectQuery(`(?s)FROM redeem_codes.*subsite_id IS NULL.*type = 'balance'.*NOT LIKE 'pay-%'.*NOT LIKE 'crypto-%'`).
+		mock.ExpectQuery(`(?s)FROM redeem_codes.*subsite_id IS NULL.*type IN \('balance', 'admin_balance'\).*NOT LIKE 'pay-%'.*NOT LIKE 'crypto-%'`).
 			WithArgs(int64(10)).
 			WillReturnRows(sqlmock.NewRows([]string{"net"}).AddRow("50.00000000"))
 		mock.ExpectQuery(`(?s)FROM subsite_owner_funding_rebates.*WHERE owner_user_id = \$1`).
@@ -378,6 +378,8 @@ func TestSubsiteRepoClawback_Lock3_ProportionalAtomicReversalAndWaterfall(t *tes
 		// Total rebate to claw back = 2.25.
 		// Owner affiliate state: avail=0.50, frozen=1.00, history=3.00 -> frozenTake=1.00, availTake=0.50, balanceTake=0.75 (from users.balance!).
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(false))
 		// Advisory lock FIRST, then Lock 0: user_affiliates(owner=10) FOR UPDATE
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).
@@ -495,6 +497,8 @@ func TestSubsiteRepoClawback_Lock3_ProportionalAtomicReversalAndWaterfall(t *tes
 		// Owner holds aff_quota=3.00 AND unrelated aff_frozen_quota=10.00 (from another invitee's 72h-frozen deposit).
 		// Must take 3.00 from aff_quota and leave aff_frozen_quota=10.00 UNTOUCHED!
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(false))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
@@ -575,6 +579,8 @@ func TestSubsiteRepoClawback_Lock3_ProportionalAtomicReversalAndWaterfall(t *tes
 		//   3) otherFrozenTake = 0.75 (rem 0.25)
 		//   4) balanceTake     = 0.25 (from owner users.balance)
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(false))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
@@ -651,6 +657,8 @@ func TestSubsiteRepoClawback_Lock3_ProportionalAtomicReversalAndWaterfall(t *tes
 		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
 
 		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(false))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).
 			WillReturnResult(sqlmock.NewResult(0, 1))

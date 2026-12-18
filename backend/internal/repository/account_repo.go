@@ -900,7 +900,7 @@ func (r *accountRepository) updateLockedAccount(
 	if err := validateAccountInput(account); err != nil {
 		return nil, err
 	}
-	extra, balancePauseCleared, err := lockAndMergeAccountProbeExtraDetailed(ctx, client, account, explicitProbeEnabled, explicitRateSyncEnabled)
+	extra, balancePauseCleared, err := lockAndMergeAccountProbeExtraWithOptions(ctx, client, account, explicitProbeEnabled, explicitRateSyncEnabled, explicitRateMultiplier != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1070,6 +1070,17 @@ func lockAndMergeAccountProbeExtraDetailed(
 	explicitProbeEnabled *bool,
 	explicitRateSyncEnabled *bool,
 ) (map[string]any, bool, error) {
+	return lockAndMergeAccountProbeExtraWithOptions(ctx, client, account, explicitProbeEnabled, explicitRateSyncEnabled, false)
+}
+
+func lockAndMergeAccountProbeExtraWithOptions(
+	ctx context.Context,
+	client *dbent.Client,
+	account *service.Account,
+	explicitProbeEnabled *bool,
+	explicitRateSyncEnabled *bool,
+	manualRateEdit bool,
+) (map[string]any, bool, error) {
 	credentials, err := credentialsCASParam(account.Credentials)
 	if err != nil {
 		return nil, false, err
@@ -1179,7 +1190,7 @@ func lockAndMergeAccountProbeExtraDetailed(
 	}
 	extra := service.MergeOpenAICodexTicketExtra(copyJSONMap(normalizeJSONMap(account.Extra)), currentExtra)
 	// Runtime quality & scheduling-pause ownership is not editable through ordinary account forms.
-	for _, key := range []string{"local_reasoning_quality_pauses", "local_reasoning_model_pauses", service.OAuthAdmissionPauseKey, accounttimer.ManualOffExtraKey, accounttimer.RateGuardPauseExtraKey, accounttimer.BalancePauseExtraKey} {
+	for _, key := range []string{"local_reasoning_quality_pauses", "local_reasoning_model_pauses", service.ChanshuiQualityPausesExtraKey, service.OAuthAdmissionPauseKey, accounttimer.ManualOffExtraKey, accounttimer.RateGuardPauseExtraKey, accounttimer.BalancePauseExtraKey} {
 		delete(extra, key)
 		if owned, exists := currentExtra[key]; exists {
 			extra[key] = owned
@@ -1217,6 +1228,7 @@ func lockAndMergeAccountProbeExtraDetailed(
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,
 		service.UpstreamBillingProbeExtraKey,
+		service.UpstreamBillingRateSyncRebaselineExtraKey,
 		service.OllamaCloudUsageSessionExtraKey,
 		service.OllamaCloudUsageAutoRefreshExtraKey,
 		service.OllamaCloudUsageSnapshotExtraKey,
@@ -1224,6 +1236,12 @@ func lockAndMergeAccountProbeExtraDetailed(
 		delete(extra, key)
 	}
 	probeAccount := service.IsUpstreamBillingProbeIdentity(account.Platform, account.Type)
+	if !probeAccount {
+		delete(extra, service.UpstreamBillingProbeIntervalMinutesExtraKey)
+		delete(extra, service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+	} else if err := service.ValidateAndNormalizeUpstreamBillingProbeIntervalsExtra(extra); err != nil {
+		return nil, false, err
+	}
 	probeEnabled := false
 	probeEnabledPresent := false
 	if probeAccount {
@@ -1271,11 +1289,28 @@ func lockAndMergeAccountProbeExtraDetailed(
 	}
 	probeExplicitlyDisabled := probeEnabledPresent && !probeEnabled
 	extraOriginsUnchanged := !service.UpstreamExtraOriginsChanged(currentExtra, extra)
+	nowUTC := time.Now().UTC()
 	if identityUnchanged && extraOriginsUnchanged && !probeExplicitlyDisabled {
 		if snapshot, ok, err := decodeAccountExtraJSON(currentSnapshot); err != nil {
 			return nil, false, err
 		} else if ok {
+			prevRateInt, _ := service.ExtractUpstreamBillingProbeIntervalOverride(currentExtra, service.UpstreamBillingProbeIntervalMinutesExtraKey)
+			nextRateInt, _ := service.ExtractUpstreamBillingProbeIntervalOverride(extra, service.UpstreamBillingProbeIntervalMinutesExtraKey)
+			prevBalInt, _ := service.ExtractUpstreamBillingProbeIntervalOverride(currentExtra, service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+			nextBalInt, _ := service.ExtractUpstreamBillingProbeIntervalOverride(extra, service.UpstreamBillingProbeBalanceIntervalMinutesExtraKey)
+			if (nextRateInt != prevRateInt || nextBalInt != prevBalInt) && (nextRateInt > 0 || nextBalInt > 0) {
+				if clamped, changed := service.ClampUpstreamBillingProbeSnapshotDeadlines(snapshot, nextRateInt, nextBalInt, nowUTC); changed {
+					snapshot = clamped
+				}
+			}
 			extra[service.UpstreamBillingProbeExtraKey] = snapshot
+		}
+		if probeAccount && rateSyncEnabled && !manualRateEdit && service.UpstreamBillingRateSyncRebaselinePendingAt(currentExtra, nowUTC) {
+			extra[service.UpstreamBillingRateSyncRebaselineExtraKey] = currentExtra[service.UpstreamBillingRateSyncRebaselineExtraKey]
+		}
+	} else {
+		if probeAccount && rateSyncEnabled && !manualRateEdit && (!identityUnchanged || !extraOriginsUnchanged) {
+			extra[service.UpstreamBillingRateSyncRebaselineExtraKey] = service.NewUpstreamBillingRateSyncRebaselineDeadline(nowUTC)
 		}
 	}
 	// Rotating credentials/origin or disabling billing probe invalidates any
@@ -1298,7 +1333,7 @@ func lockAndMergeAccountProbeExtraDetailed(
 			}
 		}
 	}
-	if !identityUnchanged {
+	if !identityUnchanged || !extraOriginsUnchanged {
 		// Clearing the probe snapshot on credential/identity changes must also
 		// drop any stale upstream_billing_user_id carried over from the old key
 		// so a re-probed replacement key cannot join the previous user's wallet.
@@ -1592,6 +1627,11 @@ func (r *accountRepository) updateCredentialsAtRest(ctx context.Context, id int6
 			extraChanged = true
 			delete(extra, service.UpstreamBillingProbeExtraKey)
 			delete(extra, service.UpstreamBillingUserIDExtraKey)
+			probeOn, _ := extra[service.UpstreamBillingProbeEnabledExtraKey].(bool)
+			syncOn, _ := extra[service.UpstreamBillingRateSyncEnabledExtraKey].(bool)
+			if probeOn && syncOn {
+				extra[service.UpstreamBillingRateSyncRebaselineExtraKey] = service.NewUpstreamBillingRateSyncRebaselineDeadline(time.Now().UTC())
+			}
 		}
 	}
 
@@ -1872,6 +1912,7 @@ func (r *accountRepository) accountListFilteredBaseBuilder(ctx context.Context, 
 	}
 	if status != "" {
 		now := time.Now()
+		isPostgres := isEntPostgresClient(r.client)
 		switch status {
 		case service.StatusActive:
 			wb.eq("status", status)
@@ -1885,6 +1926,9 @@ func (r *accountRepository) accountListFilteredBaseBuilder(ctx context.Context, 
 			wb.add("rate_limit_reset_at > " + wb.arg(now))
 			pTemp := wb.arg(now)
 			wb.add("(temp_unschedulable_until IS NULL OR temp_unschedulable_until <= " + pTemp + ")")
+		case "overloaded":
+			wb.eq("status", service.StatusActive)
+			wb.add("(overload_until IS NOT NULL AND overload_until > " + wb.arg(now) + ")")
 		case "temp_unschedulable":
 			wb.eq("status", service.StatusActive)
 			wb.add("(temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until > " + wb.arg(now) + ")")
@@ -1895,6 +1939,101 @@ func (r *accountRepository) accountListFilteredBaseBuilder(ctx context.Context, 
 			wb.add("(rate_limit_reset_at IS NULL OR rate_limit_reset_at <= " + pRate + ")")
 			pTemp := wb.arg(now)
 			wb.add("(temp_unschedulable_until IS NULL OR temp_unschedulable_until <= " + pTemp + ")")
+		case "expired":
+			wb.add("(expires_at IS NOT NULL AND expires_at <= " + wb.arg(now) + ")")
+		case "rate_sync_enabled":
+			wb.eq("type", service.AccountTypeAPIKey)
+			if isPostgres {
+				wb.add(`COALESCE(extra ->> 'upstream_billing_rate_sync_enabled', '') = 'true'`)
+			} else {
+				wb.add(`json_extract(extra, '$.upstream_billing_rate_sync_enabled') IN (1, 'true')`)
+			}
+		case "probe_enabled":
+			wb.eq("type", service.AccountTypeAPIKey)
+			if isPostgres {
+				wb.add(`COALESCE(extra ->> 'upstream_billing_probe_enabled', '') = 'true'`)
+			} else {
+				wb.add(`json_extract(extra, '$.upstream_billing_probe_enabled') IN (1, 'true')`)
+			}
+		case "rate_sync_anomaly":
+			wb.eq("type", service.AccountTypeAPIKey)
+			if isPostgres {
+				wb.add(`COALESCE(extra -> 'upstream_billing_probe' ->> 'rate_sync_rejected_reason', '') <> ''`)
+			} else {
+				wb.add(`COALESCE(CAST(json_extract(extra, '$.upstream_billing_probe.rate_sync_rejected_reason') AS TEXT), '') <> ''`)
+			}
+		case "rate_guard_paused":
+			wb.eq("schedulable", false)
+			if isPostgres {
+				wb.add(`(extra ? 'upstream_rate_guard_pause' AND jsonb_typeof(extra -> 'upstream_rate_guard_pause') = 'object')`)
+			} else {
+				wb.add(`json_type(extra, '$.upstream_rate_guard_pause') = 'object'`)
+			}
+		case "balance_paused":
+			wb.eq("schedulable", false)
+			if isPostgres {
+				wb.add(`(extra ? 'upstream_balance_pause' AND jsonb_typeof(extra -> 'upstream_balance_pause') = 'object')`)
+			} else {
+				wb.add(`json_type(extra, '$.upstream_balance_pause') = 'object'`)
+			}
+		case "balance_alerting":
+			wb.eq("type", service.AccountTypeAPIKey)
+			if isPostgres {
+				wb.add(`COALESCE(extra -> 'upstream_balance_alert_state' ->> 'alerting', '') = 'true'`)
+			} else {
+				wb.add(`json_extract(extra, '$.upstream_balance_alert_state.alerting') IN (1, 'true')`)
+			}
+		case "quality_paused":
+			wb.eq("schedulable", false)
+			if isPostgres {
+				wb.add(`(extra ? 'chanshui_quality_pauses' AND jsonb_typeof(extra -> 'chanshui_quality_pauses') = 'object' AND extra -> 'chanshui_quality_pauses' <> '{}'::jsonb)`)
+			} else {
+				wb.add(`(json_type(extra, '$.chanshui_quality_pauses') = 'object' AND CAST(json_extract(extra, '$.chanshui_quality_pauses') AS TEXT) <> '{}')`)
+			}
+		case "pool_mode":
+			if isPostgres {
+				wb.add(`COALESCE(credentials ->> 'pool_mode', '') = 'true'`)
+			} else {
+				wb.add(`json_extract(credentials, '$.pool_mode') IN (1, 'true')`)
+			}
+		case "rate_probe_failed":
+			wb.eq("type", service.AccountTypeAPIKey)
+			if isPostgres {
+				wb.add(`COALESCE(extra -> 'upstream_billing_probe' ->> 'status', '') = 'failed'`)
+			} else {
+				wb.add(`COALESCE(CAST(json_extract(extra, '$.upstream_billing_probe.status') AS TEXT), '') = 'failed'`)
+			}
+		case "anomalous":
+			pNow := wb.arg(now)
+			if isPostgres {
+				wb.add(`(` +
+					`status = 'error'` +
+					` OR (status = 'active' AND rate_limit_reset_at > ` + pNow + `)` +
+					` OR (status = 'active' AND overload_until IS NOT NULL AND overload_until > ` + pNow + `)` +
+					` OR (status = 'active' AND temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until > ` + pNow + `)` +
+					` OR (expires_at IS NOT NULL AND expires_at <= ` + pNow + `)` +
+					` OR (type = 'apikey' AND COALESCE(extra -> 'upstream_billing_probe' ->> 'rate_sync_rejected_reason', '') <> '')` +
+					` OR (type = 'apikey' AND COALESCE(extra -> 'upstream_billing_probe' ->> 'status', '') = 'failed')` +
+					` OR (schedulable = false AND extra ? 'upstream_rate_guard_pause' AND jsonb_typeof(extra -> 'upstream_rate_guard_pause') = 'object')` +
+					` OR (schedulable = false AND extra ? 'upstream_balance_pause' AND jsonb_typeof(extra -> 'upstream_balance_pause') = 'object')` +
+					` OR (type = 'apikey' AND COALESCE(extra -> 'upstream_balance_alert_state' ->> 'alerting', '') = 'true')` +
+					` OR (schedulable = false AND extra ? 'chanshui_quality_pauses' AND jsonb_typeof(extra -> 'chanshui_quality_pauses') = 'object' AND extra -> 'chanshui_quality_pauses' <> '{}'::jsonb)` +
+					`)`)
+			} else {
+				wb.add(`(` +
+					`status = 'error'` +
+					` OR (status = 'active' AND rate_limit_reset_at > ` + pNow + `)` +
+					` OR (status = 'active' AND overload_until IS NOT NULL AND overload_until > ` + pNow + `)` +
+					` OR (status = 'active' AND temp_unschedulable_until IS NOT NULL AND temp_unschedulable_until > ` + pNow + `)` +
+					` OR (expires_at IS NOT NULL AND expires_at <= ` + pNow + `)` +
+					` OR (type = 'apikey' AND COALESCE(CAST(json_extract(extra, '$.upstream_billing_probe.rate_sync_rejected_reason') AS TEXT), '') <> '')` +
+					` OR (type = 'apikey' AND COALESCE(CAST(json_extract(extra, '$.upstream_billing_probe.status') AS TEXT), '') = 'failed')` +
+					` OR (schedulable = 0 AND json_type(extra, '$.upstream_rate_guard_pause') = 'object')` +
+					` OR (schedulable = 0 AND json_type(extra, '$.upstream_balance_pause') = 'object')` +
+					` OR (type = 'apikey' AND json_extract(extra, '$.upstream_balance_alert_state.alerting') IN (1, 'true'))` +
+					` OR (schedulable = 0 AND json_type(extra, '$.chanshui_quality_pauses') = 'object' AND CAST(json_extract(extra, '$.chanshui_quality_pauses') AS TEXT) <> '{}')` +
+					`)`)
+			}
 		default:
 			wb.eq("status", status)
 		}
@@ -4079,6 +4218,7 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 
 	clearProbeSnapshot := upstreamBillingProbeExplicitlyDisabled(updates) || upstreamBillingProbeSnapshotClearRequested(updates)
 	clearBalanceAlertState := clearProbeSnapshot || service.UpstreamBalanceAlertExplicitlyDisabled(updates)
+	clearRebaseline := clearProbeSnapshot || upstreamBillingRateSyncExplicitlyDisabled(updates) || upstreamBillingRateSyncRebaselineClearRequested(updates)
 	durableSchedulerChange := shouldEnqueueSchedulerOutboxForExtraUpdates(updates) || clearProbeSnapshot
 	baseCtx := ctx
 	contextTx := dbent.TxFromContext(ctx)
@@ -4102,6 +4242,9 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	}
 	if clearBalanceAlertState {
 		extraExpression = "(" + extraExpression + ") - 'upstream_balance_alert_state'"
+	}
+	if clearRebaseline {
+		extraExpression = "(" + extraExpression + ") - 'upstream_billing_rate_sync_rebaseline'"
 	}
 	if service.ShouldEnsureCodexFingerprintSeedForExtraUpdates(updates) {
 		extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
@@ -4238,10 +4381,18 @@ func (r *accountRepository) updateUpstreamBillingProbeSnapshotInTx(
 		proxyID = *account.ProxyID
 	}
 	expectedRateMultiplier := account.BillingRateMultiplier()
+	clearRebaseline := rateMultiplier != nil ||
+		(snapshot != nil && (snapshot.Status == service.UpstreamBillingProbeStatusOK ||
+			snapshot.Status == service.UpstreamBillingProbeStatusUnsupported ||
+			strings.TrimSpace(snapshot.RateSyncRejectedReason) != ""))
+	extraSetSQL := "COALESCE(extra, '{}'::jsonb) || $1::jsonb"
+	if clearRebaseline {
+		extraSetSQL = "(COALESCE(extra, '{}'::jsonb) - 'upstream_billing_rate_sync_rebaseline') || $1::jsonb"
+	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
-			extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
+			extra = `+extraSetSQL+`,
 			rate_multiplier = CASE
 				WHEN $10::numeric IS NOT NULL
 					AND extra @> '{"upstream_billing_probe_enabled": true}'::jsonb
@@ -4436,6 +4587,16 @@ func upstreamBillingProbeExplicitlyDisabled(extra map[string]any) bool {
 
 func upstreamBillingProbeSnapshotClearRequested(extra map[string]any) bool {
 	value, ok := extra[service.UpstreamBillingProbeExtraKey]
+	return ok && value == nil
+}
+
+func upstreamBillingRateSyncExplicitlyDisabled(extra map[string]any) bool {
+	enabled, ok := extra[service.UpstreamBillingRateSyncEnabledExtraKey].(bool)
+	return ok && !enabled
+}
+
+func upstreamBillingRateSyncRebaselineClearRequested(extra map[string]any) bool {
+	value, ok := extra[service.UpstreamBillingRateSyncRebaselineExtraKey]
 	return ok && value == nil
 }
 
@@ -4635,6 +4796,11 @@ func (r *accountRepository) bulkMergeCredentialsAtRest(
 				delete(extra, service.UpstreamBillingProbeExtraKey)
 				delete(extra, service.UpstreamBillingUserIDExtraKey)
 				delete(extra, service.UpstreamBalanceAlertStateExtraKey)
+				probeOn, _ := extra[service.UpstreamBillingProbeEnabledExtraKey].(bool)
+				syncOn, _ := extra[service.UpstreamBillingRateSyncEnabledExtraKey].(bool)
+				if probeOn && syncOn {
+					extra[service.UpstreamBillingRateSyncRebaselineExtraKey] = service.NewUpstreamBillingRateSyncRebaselineDeadline(nowUTC)
+				}
 				if preservedAlertState != nil {
 					extra[service.UpstreamBalanceAlertStateExtraKey] = preservedAlertState
 				}
@@ -4909,6 +5075,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe' - 'upstream_balance_alert_state'"
 			} else if service.UpstreamBalanceAlertExplicitlyDisabled(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'upstream_balance_alert_state'"
+			}
+			if upstreamBillingProbeExplicitlyDisabled(updates.Extra) ||
+				upstreamBillingRateSyncExplicitlyDisabled(updates.Extra) ||
+				upstreamBillingRateSyncRebaselineClearRequested(updates.Extra) ||
+				updates.RateMultiplier != nil {
+				extraExpression = "(" + extraExpression + ") - 'upstream_billing_rate_sync_rebaseline'"
 			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
@@ -6177,6 +6349,159 @@ func (r *accountRepository) ListBySubsiteIDWithFilters(ctx context.Context, subs
 	return outAccounts, pageRes, nil
 }
 
+// ListOverviewProjectionBySubsiteID loads a lightweight read-only projection of a subsite's
+// self-operated accounts for overview anomaly and cached upstream balance summaries.
+// It never selects credentials or credentials_cipher, performs zero AES decryption, and never loads proxies.
+func (r *accountRepository) ListOverviewProjectionBySubsiteID(ctx context.Context, subsiteID int64, limit int) ([]service.Account, error) {
+	if subsiteID <= 0 {
+		return []service.Account{}, nil
+	}
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	client := clientFromContext(ctx, r.client)
+	isPostgres := isEntPostgresClient(client)
+	rawURLExpr := `COALESCE(
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.base_url') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.api_base_urls.chat_completions') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(credentials, '$.api_base_urls.responses') AS TEXT)), ''),
+		NULLIF(TRIM(CAST(json_extract(extra, '$.upstream_billing_site') AS TEXT)), '')
+	)`
+	extraExpr := `COALESCE(CAST(extra AS TEXT), '{}')`
+	if isPostgres {
+		rawURLExpr = `COALESCE(
+			NULLIF(BTRIM(credentials ->> 'base_url'), ''),
+			NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'chat_completions'), ''),
+			NULLIF(BTRIM(credentials -> 'api_base_urls' ->> 'responses'), ''),
+			NULLIF(BTRIM(extra ->> 'upstream_billing_site'), '')
+		)`
+		extraExpr = `COALESCE(extra, '{}'::jsonb)::text`
+	}
+
+	wb := &sqlCondBuilder{}
+	wb.eq("subsite_id", subsiteID)
+	wb.add(softDeleteClause(ctx, ""))
+	args := append([]any{}, wb.args...)
+	args = append(args, limit)
+	query := `SELECT id, name, platform, type, status, schedulable, subsite_id,
+		COALESCE(error_message, ''), rate_limit_reset_at, overload_until,
+		temp_unschedulable_until, COALESCE(temp_unschedulable_reason, ''),
+		expires_at, ` + extraExpr + `, ` + rawURLExpr + `
+		FROM accounts` + wb.whereSQL() + ` ORDER BY id ASC LIMIT $` + strconv.Itoa(len(args))
+
+	rows, err := client.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	accounts := make([]service.Account, 0)
+	accountIDs := make([]int64, 0)
+	idxByID := make(map[int64]int)
+	for rows.Next() {
+		var (
+			acc            service.Account
+			subID          sql.NullInt64
+			errMsg         string
+			rateLimitReset sql.NullTime
+			overloadUntil  sql.NullTime
+			tempUnsched    sql.NullTime
+			tempReason     string
+			expiresAt      sql.NullTime
+			extraRaw       sql.NullString
+			rawUpstreamURL sql.NullString
+		)
+		if scanErr := rows.Scan(
+			&acc.ID,
+			&acc.Name,
+			&acc.Platform,
+			&acc.Type,
+			&acc.Status,
+			&acc.Schedulable,
+			&subID,
+			&errMsg,
+			&rateLimitReset,
+			&overloadUntil,
+			&tempUnsched,
+			&tempReason,
+			&expiresAt,
+			&extraRaw,
+			&rawUpstreamURL,
+		); scanErr != nil {
+			return nil, scanErr
+		}
+		if subID.Valid {
+			v := subID.Int64
+			acc.SubsiteID = &v
+		}
+		acc.ErrorMessage = errMsg
+		if rateLimitReset.Valid {
+			t := rateLimitReset.Time
+			acc.RateLimitResetAt = &t
+		}
+		if overloadUntil.Valid {
+			t := overloadUntil.Time
+			acc.OverloadUntil = &t
+		}
+		if tempUnsched.Valid {
+			t := tempUnsched.Time
+			acc.TempUnschedulableUntil = &t
+		}
+		acc.TempUnschedulableReason = tempReason
+		if expiresAt.Valid {
+			t := expiresAt.Time
+			acc.ExpiresAt = &t
+		}
+		if extraRaw.Valid && extraRaw.String != "" && extraRaw.String != "null" {
+			var extraMap map[string]any
+			if unmarshalErr := json.Unmarshal([]byte(extraRaw.String), &extraMap); unmarshalErr == nil {
+				acc.Extra = extraMap
+			}
+		}
+		if rawUpstreamURL.Valid {
+			acc.UpstreamHost = service.NormalizeAccountUpstreamHostDisplay(rawUpstreamURL.String)
+		}
+		idxByID[acc.ID] = len(accounts)
+		accountIDs = append(accountIDs, acc.ID)
+		accounts = append(accounts, acc)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(accountIDs) == 0 {
+		return accounts, nil
+	}
+
+	// Single batched query for owned self-operated group bindings (never leaks main-site/other-subsite groups).
+	gwb := &sqlCondBuilder{}
+	gwb.inInt64("ag.account_id", accountIDs)
+	gwb.eq("g.subsite_id", subsiteID)
+	gwb.add("g.deleted_at IS NULL")
+	groupRows, gErr := client.QueryContext(
+		ctx,
+		`SELECT ag.account_id, ag.group_id FROM account_groups ag JOIN groups g ON g.id = ag.group_id`+gwb.whereSQL()+` ORDER BY ag.account_id ASC, ag.group_id ASC`,
+		gwb.args...,
+	)
+	if gErr != nil {
+		return nil, gErr
+	}
+	defer func() { _ = groupRows.Close() }()
+
+	for groupRows.Next() {
+		var accID, grpID int64
+		if scanErr := groupRows.Scan(&accID, &grpID); scanErr != nil {
+			return nil, scanErr
+		}
+		if idx, ok := idxByID[accID]; ok {
+			accounts[idx].GroupIDs = append(accounts[idx].GroupIDs, grpID)
+		}
+	}
+	if err := groupRows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 func (r *accountRepository) ListAllSelfOperated(ctx context.Context, subsiteID *int64, params pagination.PaginationParams, platform, accountType, status, search string) ([]service.Account, *pagination.PaginationResult, error) {
 	wb := r.accountListFilteredBaseBuilder(ctx, platform, accountType, status, search, 0, "")
 	if subsiteID != nil && *subsiteID > 0 {
@@ -6203,6 +6528,31 @@ func (r *accountRepository) GetByIDForSubsite(ctx context.Context, id, subsiteID
 	)
 	if err != nil {
 		return nil, translatePersistenceError(err, service.ErrAccountNotFound, nil)
+	}
+	var proxyIDs []int64
+	if out.ProxyID != nil && *out.ProxyID > 0 {
+		proxyIDs = append(proxyIDs, *out.ProxyID)
+	}
+	if out.ProxyFallbackOriginID != nil && *out.ProxyFallbackOriginID > 0 {
+		proxyIDs = append(proxyIDs, *out.ProxyFallbackOriginID)
+	}
+	if len(proxyIDs) > 0 {
+		proxyMap, pErr := r.loadProxies(ctx, proxyIDs)
+		if pErr != nil {
+			return nil, pErr
+		}
+		if out.ProxyID != nil {
+			if proxy, ok := proxyMap[*out.ProxyID]; ok && proxy != nil && service.ProxySubsiteIDEqual(out.SubsiteID, proxy.SubsiteID) {
+				copied := *proxy
+				out.Proxy = &copied
+			}
+		}
+		if out.ProxyFallbackOriginID != nil {
+			if originProxy, ok := proxyMap[*out.ProxyFallbackOriginID]; ok && originProxy != nil && service.ProxySubsiteIDEqual(out.SubsiteID, originProxy.SubsiteID) {
+				name := originProxy.Name
+				out.ProxyFallbackOriginName = &name
+			}
+		}
 	}
 	groupsByAccount, _, accountGroupsByAccount, err := r.loadAccountGroups(ctx, []int64{out.ID})
 	if err != nil {

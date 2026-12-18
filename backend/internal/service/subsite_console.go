@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -327,6 +328,7 @@ type SubsiteOverviewResult struct {
 	ActiveGroupsCount   int
 	OpenTicketsCount    int64
 	TwoFactorEnabled    bool
+	SelfOperatedSummary *SubsiteSelfOperatedOverviewSummary
 }
 
 func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *Subsite) (*SubsiteOverviewResult, error) {
@@ -410,6 +412,7 @@ func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *S
 	}
 
 	cnameTarget, _, _ := s.subsiteService.ResolveCnameTarget(ctx)
+	selfOperatedSummary := s.buildOwnerSelfOperatedOverviewSummary(ctx, subsite, now)
 	return &SubsiteOverviewResult{
 		Subsite:             subsite,
 		Wallet:              wallet,
@@ -423,6 +426,7 @@ func (s *SubsiteConsoleService) GetOwnerOverview(ctx context.Context, subsite *S
 		ActiveGroupsCount:   activeGroupsCount,
 		OpenTicketsCount:    openTicketsCount,
 		TwoFactorEnabled:    twoFactorEnabled,
+		SelfOperatedSummary: selfOperatedSummary,
 	}, nil
 }
 
@@ -2218,6 +2222,55 @@ func (s *SubsiteConsoleService) UpdateOwnerUserStatus(ctx context.Context, subsi
 	return s.GetOwnerUser(ctx, subsite, targetUserID)
 }
 
+// SubsiteUserNoteWriter updates one tenant-scoped owner note for a downstream user.
+type SubsiteUserNoteWriter interface {
+	UpdateSubsiteUserNote(ctx context.Context, subsiteID, userID int64, note string, updatedBy int64) error
+}
+
+// SubsiteUserNoteReader batch-reads tenant-scoped owner notes for usage display.
+type SubsiteUserNoteReader interface {
+	ListSubsiteUserNotes(ctx context.Context, subsiteID int64, userIDs []int64) (map[int64]string, error)
+}
+
+const subsiteMaxUserNoteRunes = 500
+
+// UpdateOwnerUserNote sets or clears the subsite owner's private note for a downstream user.
+func (s *SubsiteConsoleService) UpdateOwnerUserNote(ctx context.Context, subsite *Subsite, actorUserID, targetUserID int64, note string) (*SubsiteUserSummary, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
+		return nil, err
+	}
+	noteWriter, ok := repo.(SubsiteUserNoteWriter)
+	if !ok || noteWriter == nil {
+		return nil, ErrServiceUnavailable
+	}
+	cleanNote := SanitizeSubsitePlainText(note, subsiteMaxUserNoteRunes)
+	if err := noteWriter.UpdateSubsiteUserNote(ctx, subsite.ID, targetUserID, cleanNote, actorUserID); err != nil {
+		return nil, err
+	}
+	return s.GetOwnerUser(ctx, subsite, targetUserID)
+}
+
+// ListOwnerUserNotes batch-reads owner notes for subsite users (empty map on unavailable repo).
+func (s *SubsiteConsoleService) ListOwnerUserNotes(ctx context.Context, subsite *Subsite, userIDs []int64) map[int64]string {
+	if s == nil || subsite == nil || subsite.ID <= 0 || len(userIDs) == 0 {
+		return nil
+	}
+	repo := s.repo()
+	reader, ok := repo.(SubsiteUserNoteReader)
+	if !ok || reader == nil {
+		return nil
+	}
+	res, err := reader.ListSubsiteUserNotes(ctx, subsite.ID, userIDs)
+	if err != nil {
+		return nil
+	}
+	return res
+}
+
 func (s *SubsiteConsoleService) UpdateOwnerUserAllowedGroups(ctx context.Context, subsite *Subsite, targetUserID int64, allowedGroups *[]int64) (*SubsiteUserSummary, error) {
 	repo := s.repo()
 	if repo == nil || subsite == nil {
@@ -2541,13 +2594,88 @@ func (s *SubsiteConsoleService) TransferCommissionToOwnerBalance(ctx context.Con
 	}, nil
 }
 
+// SubsiteUserEmailResolver looks up a downstream user belonging to a subsite by email.
+type SubsiteUserEmailResolver interface {
+	GetSubsiteUserByEmail(ctx context.Context, subsiteID int64, email string) (*SubsiteUserSummary, error)
+}
+
 type SubsiteBalanceTransferResult struct {
 	TransferID               int64
 	UserID                   int64
+	UserEmail                string
 	Amount                   float64
 	UserBalanceAfter         float64
 	OwnerBalanceAfter        *float64
 	AvailableCommissionAfter *float64
+}
+
+func isValidSubsiteTransferEmail(email string) bool {
+	if email == "" || len(email) > 255 || hasUnsafeSubsiteChars(email) {
+		return false
+	}
+	return ValidateRegistrationEmailFormat(strings.ToLower(email)) == nil
+}
+
+// ResolveOwnerTransferTargetUser resolves a downstream transfer recipient from user_id and/or email.
+// Strictly scoped to the owner's subsite and returns ErrSubsiteUserNotMember when not found (no cross-tenant oracle).
+func (s *SubsiteConsoleService) ResolveOwnerTransferTargetUser(
+	ctx context.Context,
+	subsite *Subsite,
+	userID int64,
+	rawEmail string,
+) (int64, string, error) {
+	repo := s.repo()
+	if repo == nil || subsite == nil {
+		return 0, "", ErrServiceUnavailable
+	}
+	email := strings.TrimSpace(rawEmail)
+	if userID < 0 {
+		return 0, "", infraerrors.BadRequest("INVALID_REQUEST", "invalid user_id")
+	}
+	if userID == 0 && email == "" {
+		return 0, "", infraerrors.BadRequest("INVALID_REQUEST", "user_id or email is required")
+	}
+	if email != "" && !isValidSubsiteTransferEmail(email) {
+		return 0, "", infraerrors.BadRequest("INVALID_REQUEST", "invalid email address")
+	}
+	if userID > 0 {
+		if email == "" {
+			return userID, "", nil
+		}
+		u, err := repo.GetSubsiteUserByID(ctx, subsite.ID, userID)
+		if err != nil {
+			return 0, "", err
+		}
+		if !strings.EqualFold(strings.TrimSpace(u.Email), email) {
+			return 0, "", infraerrors.BadRequest("INVALID_REQUEST", "user_id and email do not match")
+		}
+		return u.ID, strings.TrimSpace(u.Email), nil
+	}
+
+	if resolver, ok := repo.(SubsiteUserEmailResolver); ok && resolver != nil {
+		u, err := resolver.GetSubsiteUserByEmail(ctx, subsite.ID, email)
+		if err != nil {
+			return 0, "", err
+		}
+		if u == nil || u.ID <= 0 {
+			return 0, "", ErrSubsiteUserNotMember
+		}
+		return u.ID, strings.TrimSpace(u.Email), nil
+	}
+
+	items, _, err := repo.ListSubsiteUsers(ctx, subsite.ID, SubsiteUserFilter{
+		Search:           email,
+		PaginationParams: pagination.PaginationParams{Page: 1, PageSize: 20},
+	})
+	if err != nil {
+		return 0, "", err
+	}
+	for i := range items {
+		if strings.EqualFold(strings.TrimSpace(items[i].Email), email) {
+			return items[i].ID, strings.TrimSpace(items[i].Email), nil
+		}
+	}
+	return 0, "", ErrSubsiteUserNotMember
 }
 
 func (s *SubsiteConsoleService) TransferOwnerToSubUser(
@@ -2568,7 +2696,8 @@ func (s *SubsiteConsoleService) TransferOwnerToSubUser(
 	if err := s.ensureNonAdminSubsiteTarget(ctx, subsite, targetUserID); err != nil {
 		return nil, err
 	}
-	if _, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID); err != nil {
+	subUser, err := repo.GetSubsiteUserByID(ctx, subsite.ID, targetUserID)
+	if err != nil {
 		return nil, err
 	}
 	if math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 || amount > SubsiteMaxMonetaryAmount {
@@ -2625,9 +2754,15 @@ func (s *SubsiteConsoleService) TransferOwnerToSubUser(
 		UserID:     targetUserID,
 		Amount:     amtFloat,
 	}
+	if subUser != nil {
+		res.UserEmail = strings.TrimSpace(subUser.Email)
+	}
 	if s.userRepo != nil {
 		if target, tErr := s.userRepo.GetByID(ctx, targetUserID); tErr == nil && target != nil {
 			res.UserBalanceAfter = target.Balance
+			if res.UserEmail == "" {
+				res.UserEmail = strings.TrimSpace(target.Email)
+			}
 		}
 		if owner, oErr := s.userRepo.GetByID(ctx, subsite.OwnerUserID); oErr == nil && owner != nil {
 			bal := owner.Balance
@@ -3101,14 +3236,106 @@ func (s *SubsiteConsoleService) CreateOwnerTicketWithAttachments(ctx context.Con
 		return nil, err
 	}
 	dbPriority := normalizeSubsiteTicketPriority(priority)
+	dailyLimit := ticket.DefaultTicketDailyLimit
+	if s.settingService != nil {
+		if raw, rErr := s.settingService.GetRawSetting(ctx, SettingKeyTicketDailyLimit); rErr == nil {
+			dailyLimit = ticket.ParseTicketDailyLimit(raw)
+		}
+	}
+	createCtx := ticket.WithTicketDailyLimit(ctx, dailyLimit)
 	if len(normalizedIDs) > 0 {
 		attRepo, ok := repo.(SubsiteTicketAttachmentRepository)
 		if !ok {
 			return nil, ErrServiceUnavailable
 		}
-		return attRepo.CreateSubsiteOwnerTicketWithAttachments(ctx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority, normalizedIDs, imageOnly)
+		return attRepo.CreateSubsiteOwnerTicketWithAttachments(createCtx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority, normalizedIDs, imageOnly)
 	}
-	return repo.CreateSubsiteOwnerTicket(ctx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority)
+	return repo.CreateSubsiteOwnerTicket(createCtx, subsite.ID, subsite.OwnerUserID, cleanSubject, cleanContent, dbPriority)
+}
+
+// SubsiteTicketSettingsView exposes a subsite's optional overrides and resolved effective ticket limits.
+type SubsiteTicketSettingsView struct {
+	MinBalance          *float64 `json:"min_balance"`
+	DailyLimit          *int     `json:"daily_limit"`
+	EffectiveMinBalance float64  `json:"effective_min_balance"`
+	EffectiveDailyLimit int      `json:"effective_daily_limit"`
+	GlobalMinBalance    float64  `json:"global_min_balance"`
+	GlobalDailyLimit    int      `json:"global_daily_limit"`
+}
+
+func (s *SubsiteConsoleService) resolveGlobalTicketPolicy(ctx context.Context) (float64, int) {
+	globalMin := ticket.DefaultTicketMinCreateBalance
+	globalDaily := ticket.DefaultTicketDailyLimit
+	if s == nil || s.settingService == nil {
+		return globalMin, globalDaily
+	}
+	if raw, err := s.settingService.GetRawSetting(ctx, SettingKeyTicketMinBalance); err == nil {
+		globalMin = ticket.ParseTicketMinBalance(raw)
+	}
+	if raw, err := s.settingService.GetRawSetting(ctx, SettingKeyTicketDailyLimit); err == nil {
+		globalDaily = ticket.ParseTicketDailyLimit(raw)
+	}
+	return globalMin, globalDaily
+}
+
+func buildSubsiteTicketSettingsView(cfg ticket.SubsiteTicketSettings, globalMin float64, globalDaily int) *SubsiteTicketSettingsView {
+	effMin := globalMin
+	if cfg.MinBalance != nil {
+		effMin = *cfg.MinBalance
+	}
+	effDaily := globalDaily
+	if cfg.DailyLimit != nil {
+		effDaily = *cfg.DailyLimit
+	}
+	return &SubsiteTicketSettingsView{
+		MinBalance:          cfg.MinBalance,
+		DailyLimit:          cfg.DailyLimit,
+		EffectiveMinBalance: effMin,
+		EffectiveDailyLimit: effDaily,
+		GlobalMinBalance:    globalMin,
+		GlobalDailyLimit:    globalDaily,
+	}
+}
+
+// GetOwnerTicketSettings returns the subsite's ticket threshold/daily-limit overrides and effective values.
+func (s *SubsiteConsoleService) GetOwnerTicketSettings(ctx context.Context, subsite *Subsite) (*SubsiteTicketSettingsView, error) {
+	if s == nil || subsite == nil || subsite.ID <= 0 {
+		return nil, ErrServiceUnavailable
+	}
+	globalMin, globalDaily := s.resolveGlobalTicketPolicy(ctx)
+	var cfg ticket.SubsiteTicketSettings
+	if s.settingService != nil {
+		if raw, err := s.settingService.GetRawSetting(ctx, ticket.SubsiteTicketSettingsKey(subsite.ID)); err == nil {
+			cfg = ticket.ParseSubsiteTicketSettings(raw)
+		}
+	}
+	return buildSubsiteTicketSettingsView(cfg, globalMin, globalDaily), nil
+}
+
+// UpdateOwnerTicketSettings validates and saves per-subsite ticket thresholds (nil inherits default; 0 disables).
+func (s *SubsiteConsoleService) UpdateOwnerTicketSettings(ctx context.Context, subsite *Subsite, input ticket.SubsiteTicketSettings) (*SubsiteTicketSettingsView, error) {
+	if s == nil || subsite == nil || subsite.ID <= 0 || s.settingService == nil {
+		return nil, ErrServiceUnavailable
+	}
+	if input.MinBalance != nil {
+		if err := ticket.ValidateTicketMinBalance(*input.MinBalance); err != nil {
+			return nil, err
+		}
+	}
+	if input.DailyLimit != nil {
+		if err := ticket.ValidateTicketDailyLimit(*input.DailyLimit); err != nil {
+			return nil, err
+		}
+	}
+	encoded, err := json.Marshal(input)
+	if err != nil {
+		return nil, fmt.Errorf("marshal subsite ticket settings: %w", err)
+	}
+	if err := s.settingService.SetRawSetting(ctx, ticket.SubsiteTicketSettingsKey(subsite.ID), string(encoded)); err != nil {
+		return nil, err
+	}
+	globalMin, globalDaily := s.resolveGlobalTicketPolicy(ctx)
+	return buildSubsiteTicketSettingsView(input, globalMin, globalDaily), nil
 }
 
 func (s *SubsiteConsoleService) ReplyOwnerTicket(ctx context.Context, subsite *Subsite, ticketID int64, content string) (*SubsiteTicketMessageItem, error) {
@@ -4592,4 +4819,21 @@ func (s *SubsiteConsoleService) DeleteOwnerUserAffiliateRate(ctx context.Context
 	s.subsiteService.InvalidateCaches(ctx)
 	s.invalidateAuthCache(ctx, targetUserID)
 	return nil
+}
+
+// ListOwnerAffiliateRecords returns paginated rebate accrual/reversal ledger
+// rows strictly scoped to subsite.ID along with filter-scoped summary totals.
+func (s *SubsiteConsoleService) ListOwnerAffiliateRecords(
+	ctx context.Context,
+	subsite *Subsite,
+	filter SubsiteAffiliateRecordFilter,
+) ([]SubsiteAffiliateRecord, int64, *SubsiteAffiliateRecordSummary, error) {
+	if subsite == nil || subsite.ID <= 0 {
+		return nil, 0, nil, ErrSubsiteNotFound
+	}
+	affSvc := s.affiliate()
+	if affSvc == nil {
+		return nil, 0, nil, ErrServiceUnavailable
+	}
+	return affSvc.ListSubsiteAffiliateRecords(ctx, subsite.ID, filter)
 }

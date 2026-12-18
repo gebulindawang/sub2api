@@ -462,7 +462,23 @@ describe('local demo API contracts', () => {
         items: [], has_more: false, page: 2, page_size: 20, retention_days: 7,
       })
       expect(api.handle('GET', '/api/v1/admin/affiliates/invites', query())).toMatchObject({ items: [], total: 0 })
-      expect(api.handle('GET', '/api/v1/admin/affiliates/rebates', query())).toMatchObject({ items: [], total: 0 })
+      const adminRebates = api.handle('GET', '/api/v1/admin/affiliates/rebates', query()) as {
+        items: Array<{ action: string; source_type: string; order_id: number }>
+        total: number
+      }
+      expect(adminRebates.total).toBeGreaterThanOrEqual(4)
+      expect(adminRebates.items.some((item) => item.order_id === 0 && item.source_type === 'redeem_code')).toBe(true)
+      expect(
+        (api.handle('GET', '/api/v1/admin/affiliates/rebates', query('action=refund_reversal')) as { items: Array<{ action: string }> }).items.every(
+          (item) => item.action === 'refund_reversal',
+        ),
+      ).toBe(true)
+      for (const alias of ['order', 'inviter', 'invitee', 'order_id', 'inviter_id', 'invitee_id']) {
+        const sortedRebates = api.handle('GET', '/api/v1/admin/affiliates/rebates', query(`sort_by=${alias}&sort_order=asc`)) as {
+          items: Array<{ order_id: number }>
+        }
+        expect(sortedRebates.items.length).toBeGreaterThanOrEqual(4)
+      }
       expect(api.handle('GET', '/api/v1/admin/affiliates/transfers', query())).toMatchObject({ items: [], total: 0 })
 
       expect(fetchSpy).not.toHaveBeenCalled()
@@ -1132,6 +1148,43 @@ describe('local custom usage fixtures', () => {
     expect(affCfg.enabled).toBe(true)
     expect(api.handle('PUT', '/api/v1/subsite-admin/affiliate-config', query(), { enabled: true, rate_percent: 6.5 })).toMatchObject({ rate_percent: 6.5 })
     expect(api.handle('PUT', '/api/v1/subsite-admin/users/910001/affiliate-rate', query(), { rate_percent: 9 })).toMatchObject({ rate_percent: 9 })
+    const subsiteRecords = api.handle('GET', '/api/v1/subsite-admin/affiliate-records', query()) as {
+      items: Array<{ id: number; action: string; platform_amount: number; subsite_owner_excess_amount: number; rebate_amount: number }>
+      total: number
+      summary: { total_accrued: number; total_reversed: number; platform_amount: number; subsite_owner_excess_amount: number }
+    }
+    expect(subsiteRecords.total).toBeGreaterThanOrEqual(5)
+    expect(JSON.stringify(subsiteRecords)).not.toMatch(/kedaya|sub2api/i)
+    for (const item of subsiteRecords.items) {
+      expect(Number((item.platform_amount + item.subsite_owner_excess_amount).toFixed(2))).toBe(
+        Number(item.rebate_amount.toFixed(2)),
+      )
+    }
+    expect(subsiteRecords.summary.total_accrued).toBeGreaterThan(0)
+    expect(subsiteRecords.summary.total_reversed).toBeGreaterThan(0)
+
+    const userRecords = api.handle('GET', '/api/v1/user/aff/records', query()) as {
+      items: Array<{ id: number; action: string; source_type: string; status: string; amount: number; source_user_id?: number | null }>
+      total: number
+      summary: { total_accrued: number; total_transferred: number; total_reversed: number }
+    }
+    expect(userRecords.total).toBeGreaterThanOrEqual(6)
+    expect(JSON.stringify(userRecords)).not.toMatch(/kedaya|sub2api|out_trade_no|pay_amount|platform_amount/i)
+    const filteredByInvitee = api.handle('GET', '/api/v1/user/aff/records', query('source_user_id=900101')) as {
+      items: Array<{ source_user_id?: number | null }>
+    }
+    expect(filteredByInvitee.items.length).toBeGreaterThan(0)
+    expect(filteredByInvitee.items.every((item) => item.source_user_id === 900101)).toBe(true)
+    expect(() => api.handle('GET', '/api/v1/user/aff/records', query('action=invalid_enum'))).toThrow()
+    const beforeTransferTotal = userRecords.total
+    api.handle('POST', '/api/v1/user/aff/transfer', query(), {})
+    const afterTransfer = api.handle('GET', '/api/v1/user/aff/records', query()) as {
+      items: Array<{ action: string; amount: number; snapshot_available: boolean }>
+      total: number
+    }
+    expect(afterTransfer.total).toBe(beforeTransferTotal + 1)
+    expect(afterTransfer.items[0]).toMatchObject({ action: 'transfer', snapshot_available: true })
+    expect(afterTransfer.items[0].amount).toBeLessThan(0)
 
     const createdAcc = api.handle('POST', '/api/v1/subsite-admin/self-operated/accounts', query(), {
       name: 'Mock Anthropic',
@@ -2003,5 +2056,49 @@ describe('local custom usage fixtures', () => {
       zero_output_cancel_guard_hourly_threshold: 150,
       zero_output_cancel_guard_ratio_threshold: 0.75,
     })
+  })
+
+  it('supports self-service crypto deposit tx verification and syncs history and balance', () => {
+    const api = createMockApi(date)
+    const beforeBalance = (api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance
+    const validHash = '0x' + 'a9'.repeat(32)
+
+    expect(() => api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: 'bad-hash' }))
+      .toThrow(expect.objectContaining({ status: 400 }))
+    expect(() => api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'solana', tx_hash: validHash }))
+      .toThrow(expect.objectContaining({ status: 400 }))
+
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '0000' }))
+      .toMatchObject({ status: 'not_found_yet', chain: 'bsc' })
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '1111' }))
+      .toMatchObject({ status: 'below_min', chain: 'bsc', reason: 'below_min' })
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '2222' }))
+      .toMatchObject({ status: 'pending', chain: 'bsc', confirmations: 1, required_confirmations: 3 })
+
+    const provisional = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: validHash }) as {
+      status: string
+      credited: number
+      provisional: boolean
+    }
+    expect(provisional).toMatchObject({ status: 'provisional', provisional: true })
+    expect(provisional.credited).toBeGreaterThan(0)
+
+    const afterBalance = (api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance
+    expect(afterBalance).toBeCloseTo(beforeBalance + provisional.credited, 3)
+
+    const history = (api.handle('GET', '/api/v1/crypto/deposit-history', query()) as { data: Array<{ tx_hash: string; status: string }> }).data
+    expect(history[0]).toMatchObject({ tx_hash: validHash, status: 'provisional' })
+
+    const duplicate = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: validHash })
+    expect(duplicate).toMatchObject({ status: 'already_credited', tx_hash: validHash })
+
+    // Seeded history entries are also deduplicated (no duplicate credit on already-seeded hashes).
+    const seededCreditedHash = '0x' + 'c3'.repeat(32)
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'ethereum', tx_hash: seededCreditedHash }))
+      .toMatchObject({ status: 'already_credited', chain: 'ethereum', tx_hash: seededCreditedHash, credited: 670 })
+    const seededPendingHash = '0x' + 'b2'.repeat(32)
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: seededPendingHash }))
+      .toMatchObject({ status: 'pending', chain: 'bsc', tx_hash: seededPendingHash, confirmations: 1, required_confirmations: 3 })
+    expect((api.handle('GET', '/api/v1/auth/me', query()) as { balance: number }).balance).toBeCloseTo(afterBalance, 3)
   })
 })

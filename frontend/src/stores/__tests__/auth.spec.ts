@@ -582,6 +582,7 @@ describe('useAuthStore', () => {
         await vi.advanceTimersByTimeAsync(0)
 
         expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        expect(mockGetCurrentUser).toHaveBeenCalledWith({ fresh: true })
         expect(store.user?.balance).toBe(55)
       })
 
@@ -593,6 +594,7 @@ describe('useAuthStore', () => {
         await vi.advanceTimersByTimeAsync(0)
 
         expect(mockGetCurrentUser).toHaveBeenCalledTimes(1)
+        expect(mockGetCurrentUser).toHaveBeenCalledWith({ fresh: true })
         expect(store.user?.balance).toBe(55)
       })
 

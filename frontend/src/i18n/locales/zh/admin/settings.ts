@@ -178,7 +178,7 @@ export default {
           enabled: '启用邀请返利',
           enabledHint: '关闭后用户菜单中的邀请页面入口隐藏、注册时忽略邀请码、新充值不再产生返利。已有返利额度仍可转入余额。',
           adminRechargeRebate: '管理员充值参与返利',
-          adminRechargeRebateHint: '开启后，通过“用户管理 > 充值”增加的余额会产生邀请返利；设置余额和扣款不参与返利。',
+          adminRechargeRebateHint: '默认开启。管理员加余额或通过“设置余额”上调余额时，会自动按净增额产生邀请返利（并计入分站长真金上限）；扣减或通过“设置余额”下调余额时，会自动按比例扣回对应邀请返利及超限分站长线下返利。',
           rebateRate: '全局返利比例',
           rebateRateHint: '充值后返给邀请人的默认比例（0-100%，例如填写 10 表示返利 10%）。',
           freezeHours: '返利冻结期（小时）',
@@ -592,6 +592,14 @@ export default {
         defaultPlatformQuotas: '默认平台限额（注册时分配）',
         defaultPlatformQuotasHint: '新用户注册时自动写入平台限额记录；已有用户不受影响。留空 = 该平台该窗口不限制。',
         platformQuotaNotice: '月限额为 30 天滚动窗口，非自然月',
+      },
+      tickets: {
+        title: '工单发起限制',
+        description: '控制普通用户发起新工单的余额门槛与每日上限（分站可在分站后台单独覆盖）',
+        minBalance: '工单最低余额门槛（元）',
+        minBalanceHint: '用户余额低于此值时不可新建工单，默认 20；设为 0 表示关闭余额门槛（0–100000）',
+        dailyLimit: '单用户每日新建工单上限',
+        dailyLimitHint: '按北京时间自然日统计（含已关闭工单），默认 1；设为 0 表示不限每日次数（仍保留每分钟防刷限流，0–100）',
       },
       platformQuota: {
         platform:    '平台',

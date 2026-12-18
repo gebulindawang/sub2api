@@ -235,6 +235,18 @@ func TestSubsiteRepo_P0_3_TicketPreviewTruncatesByRunesValidUTF8(t *testing.T) {
 	repo := NewSubsiteRepository(db)
 
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO support_ticket_user_locks`)).
+		WithArgs(int64(10)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT user_id FROM support_ticket_user_locks WHERE user_id = $1 FOR UPDATE`)).
+		WithArgs(int64(10)).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(10)))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets WHERE user_id = \$1`).
+		WithArgs(int64(10)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO support_ticket_rate_limits`)).
+		WithArgs(int64(10)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO support_tickets`)).
 		WithArgs(int64(10), int64(1), "中文主题", "normal", sqlmock.AnyArg(), preview).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(77)))
@@ -449,12 +461,12 @@ func TestSubsiteRepo_P2_2_CloseSubsiteAtomicSingleTxExcludesAdmins(t *testing.T)
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "owner_user_id", "email", "username", "status",
 			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
-			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains",
+			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains", "allow_online_balance_clawback",
 			"rebate_mode", "main_site_aff_policy", "invite_rebate_enabled", "invite_rebate_rate_percent",
 			"max_markup_ratio", "commission_freeze_days", "daily_transfer_limit", "group_auto_sync_rule",
 			"admin_note", "approved_at", "approved_by", "suspended_at", "closed_at", "created_at", "updated_at",
 		}).AddRow(int64(3), int64(30), "o@e.test", "o", service.SubsiteStatusClosed,
-			"Site", "", "", "", "", "", true, true, false, false,
+			"Site", "", "", "", "", "", true, true, false, false, false,
 			service.SubsiteRebateModeSpreadOnly, service.SubsiteMainSiteAffPolicyKeepMainSite, false, nil, 3.0, 7, 1000.0, []byte(`{}`),
 			"violation", nil, nil, nil, now, now, now))
 	mock.ExpectExec(regexp.QuoteMeta(`UPDATE subsite_domains`)).
@@ -965,7 +977,7 @@ func TestSubsiteRepo_UpdateSubsiteAdminConfig_UpdatesSiteName(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "owner_user_id", "email", "username", "status",
 			"site_name", "site_subtitle", "logo_url", "contact_url", "footer_text",
-			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains",
+			"model_plaza_description", "show_main_announcements", "show_self_operated_monitor", "usage_ranking_public_enabled", "auto_approve_domains", "allow_online_balance_clawback",
 			"rebate_mode", "main_site_aff_policy", "invite_rebate_enabled", "invite_rebate_rate_percent",
 			"max_markup_ratio", "commission_freeze_days",
 			"daily_transfer_limit", "group_auto_sync_rule", "admin_note",
@@ -974,7 +986,7 @@ func TestSubsiteRepo_UpdateSubsiteAdminConfig_UpdatesSiteName(t *testing.T) {
 		}).AddRow(
 			int64(9), int64(42), "owner@example.test", "owner42", service.SubsiteStatusActive,
 			newName, "", "", "", "", "",
-			true, true, false, autoApprove,
+			true, true, false, autoApprove, false,
 			mode, service.SubsiteMainSiteAffPolicyKeepMainSite, true, nil, 3.0, 7,
 			1000.0, []byte(`{}`), "",
 			nil, nil, nil, nil,
@@ -1662,6 +1674,18 @@ func TestSubsiteRepo_CreateSubsiteOwnerTicketWithAttachments_RollsBackOnIDOR(t *
 	require.True(t, ok)
 
 	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO support_ticket_user_locks`)).
+		WithArgs(int64(20)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT user_id FROM support_ticket_user_locks WHERE user_id = $1 FOR UPDATE`)).
+		WithArgs(int64(20)).
+		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(20)))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM support_tickets WHERE user_id = \$1`).
+		WithArgs(int64(20)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO support_ticket_rate_limits`)).
+		WithArgs(int64(20)).
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	mock.ExpectQuery(regexp.QuoteMeta(`INSERT INTO support_tickets`)).
 		WithArgs(int64(20), int64(2), "subject", "normal", sqlmock.AnyArg(), service.TicketImageOnlyContent).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(88)))

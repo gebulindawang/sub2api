@@ -179,7 +179,7 @@ export default {
           enabled: 'Enable Affiliate',
           enabledHint: 'When off, the affiliate menu is hidden, the aff parameter is ignored at signup, and new recharges generate no rebate. Existing rebate balances can still be transferred.',
           adminRechargeRebate: 'Rebate Admin Deposits',
-          adminRechargeRebateHint: 'When enabled, balance added through User Management > Deposit generates affiliate rebates. Setting a balance or withdrawing funds does not.',
+          adminRechargeRebateHint: 'Enabled by default. Adding balance or raising balance via Set Balance accrues affiliate rebates on the net increase (and counts toward subsite owner external cash headroom); deducting or lowering balance via Set Balance automatically claws back proportional affiliate rebates and excess subsite owner offline rebates.',
           rebateRate: 'Global Rebate Rate',
           rebateRateHint: 'Default percentage given back to the inviter on recharges (0-100, e.g. 10 = 10%).',
           freezeHours: 'Rebate Freeze Period (hours)',
@@ -597,6 +597,14 @@ export default {
         defaultPlatformQuotas: 'Default Platform Quotas (on signup)',
         defaultPlatformQuotasHint: 'Automatically assigned to new users on signup; existing users are not affected. Leave blank = unlimited.',
         platformQuotaNotice: 'Monthly quota uses a 30-day rolling window, not a calendar month.',
+      },
+      tickets: {
+        title: 'Support Ticket Limits',
+        description: 'Control the minimum balance and daily ticket creation cap for regular users (subsites can override in their own console)',
+        minBalance: 'Minimum Balance for New Tickets (¥)',
+        minBalanceHint: 'Users with balance below this threshold cannot open new tickets (default 20; set 0 to disable, 0–100000)',
+        dailyLimit: 'Daily New Tickets per User',
+        dailyLimitHint: 'Counted per UTC+8 calendar day including closed tickets (default 1; set 0 for unlimited daily cap while keeping per-minute rate limit, 0–100)',
       },
       platformQuota: {
         platform:    'Platform',

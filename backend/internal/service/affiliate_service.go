@@ -184,13 +184,17 @@ type AffiliateAdminEntry struct {
 }
 
 type AffiliateRecordFilter struct {
-	Search   string
-	Page     int
-	PageSize int
-	StartAt  *time.Time
-	EndAt    *time.Time
-	SortBy   string
-	SortDesc bool
+	Search       string
+	Action       string
+	SourceType   string
+	Status       string
+	Page         int
+	PageSize     int
+	StartAt      *time.Time
+	EndAt        *time.Time
+	EndExclusive bool
+	SortBy       string
+	SortDesc     bool
 }
 
 type AffiliateInviteRecord struct {
@@ -206,20 +210,28 @@ type AffiliateInviteRecord struct {
 }
 
 type AffiliateRebateRecord struct {
-	OrderID         int64     `json:"order_id"`
-	OutTradeNo      string    `json:"out_trade_no"`
-	InviterID       int64     `json:"inviter_id"`
-	InviterEmail    string    `json:"inviter_email"`
-	InviterUsername string    `json:"inviter_username"`
-	InviteeID       int64     `json:"invitee_id"`
-	InviteeEmail    string    `json:"invitee_email"`
-	InviteeUsername string    `json:"invitee_username"`
-	OrderAmount     float64   `json:"order_amount"`
-	PayAmount       float64   `json:"pay_amount"`
-	RebateAmount    float64   `json:"rebate_amount"`
-	PaymentType     string    `json:"payment_type"`
-	OrderStatus     string    `json:"order_status"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID                       int64      `json:"id"`
+	Action                   string     `json:"action"`
+	SourceType               string     `json:"source_type"`
+	Status                   string     `json:"status"`
+	FrozenUntil              *time.Time `json:"frozen_until,omitempty"`
+	SubsiteID                *int64     `json:"subsite_id,omitempty"`
+	PlatformAmount           float64    `json:"platform_amount"`
+	SubsiteOwnerExcessAmount float64    `json:"subsite_owner_excess_amount"`
+	OrderID                  int64      `json:"order_id"`
+	OutTradeNo               string     `json:"out_trade_no"`
+	InviterID                int64      `json:"inviter_id"`
+	InviterEmail             string     `json:"inviter_email"`
+	InviterUsername          string     `json:"inviter_username"`
+	InviteeID                int64      `json:"invitee_id"`
+	InviteeEmail             string     `json:"invitee_email"`
+	InviteeUsername          string     `json:"invitee_username"`
+	OrderAmount              float64    `json:"order_amount"`
+	PayAmount                float64    `json:"pay_amount"`
+	RebateAmount             float64    `json:"rebate_amount"`
+	PaymentType              string     `json:"payment_type"`
+	OrderStatus              string     `json:"order_status"`
+	CreatedAt                time.Time  `json:"created_at"`
 }
 
 type AffiliateTransferRecord struct {
@@ -550,17 +562,18 @@ func (s *AffiliateService) validateInviterBinding(ctx context.Context, inviteeUs
 // clawback across affiliate frozen quota, available quota, inviter balance, and
 // any proportional refund back to a subsite owner's commission/balance.
 type AffiliateRebateReversalDetail struct {
-	InviterID               int64
-	SubsiteID               *int64
-	OwnerUserID             int64
-	Accrued                 float64
-	AlreadyReversed         float64
-	TotalReversed           float64
-	QuotaDeducted           float64
-	FrozenDeducted          float64
-	BalanceDeducted         float64
-	OwnerCommissionRefunded float64
-	OwnerBalanceRefunded    float64
+	InviterID                int64
+	SubsiteID                *int64
+	OwnerUserID              int64
+	Accrued                  float64
+	AlreadyReversed          float64
+	TotalReversed            float64
+	QuotaDeducted            float64
+	FrozenDeducted           float64
+	BalanceDeducted          float64
+	OwnerCommissionRefunded  float64
+	OwnerBalanceRefunded     float64
+	ExtraOwnerBalanceRefunds []AffiliateOwnerBalanceRefund
 }
 
 // AffiliateSubsiteSplitAccrualInput carries split-funded accrual inputs when an
@@ -1462,7 +1475,11 @@ func (s *AffiliateService) AdminListRebateRecords(ctx context.Context, filter Af
 	if s == nil || s.repo == nil {
 		return nil, 0, infraerrors.ServiceUnavailable("SERVICE_UNAVAILABLE", "affiliate service unavailable")
 	}
-	return s.repo.ListAffiliateRebateRecords(ctx, normalizeAffiliateRecordFilter(filter))
+	normalized, err := normalizeAdminAffiliateRebateFilter(filter)
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.repo.ListAffiliateRebateRecords(ctx, normalized)
 }
 
 func (s *AffiliateService) AdminListTransferRecords(ctx context.Context, filter AffiliateRecordFilter) ([]AffiliateTransferRecord, int64, error) {
@@ -1537,15 +1554,7 @@ func (s *AffiliateService) AdminGetUserOverview(ctx context.Context, userID int6
 }
 
 func normalizeAffiliateRecordFilter(filter AffiliateRecordFilter) AffiliateRecordFilter {
-	if filter.Page <= 0 {
-		filter.Page = 1
-	}
-	if filter.PageSize <= 0 {
-		filter.PageSize = 20
-	}
-	if filter.PageSize > 100 {
-		filter.PageSize = 100
-	}
+	filter.Page, filter.PageSize = normalizeAffiliatePagination(filter.Page, filter.PageSize)
 	filter.Search = strings.TrimSpace(filter.Search)
 	filter.SortBy = strings.TrimSpace(filter.SortBy)
 	return filter

@@ -202,6 +202,8 @@ export default {
     statusLabel: 'Status',
     selectStatus: 'Select status',
     saving: 'Saving...',
+    noMatchingKeys: 'No keys match your filters',
+    clearFilters: 'Clear filters',
     noKeysYet: 'No API keys yet',
     createFirstKey: 'Create your first API key to get started with the API.',
     keyCreatedSuccess: 'API key created successfully',
@@ -766,6 +768,8 @@ export default {
     type: 'Type',
     tokens: 'Tokens',
     cost: 'Cost',
+    currentBalance: 'Remaining Balance',
+    currentBalanceTooltip: 'Current remaining balance of your personal account',
     inflightReservedHint: 'Not the final price. Reserved balance only.',
     inflightRunning: 'In progress',
     inflightFold: 'In-flight requests',
@@ -1114,6 +1118,8 @@ export default {
       customReferenceHint: 'This group has a custom price for this model; the reference column shows your custom base price, while long-context tiers still follow the official preset.',
       rate: 'Rate',
       unitPerMillion: '$ / 1M tokens',
+      unitPerMillionCny: '¥ / 1M tokens',
+      unitPerMillionNeutral: '/ 1M tokens',
       perUnitRequest: '/ request',
       perUnitImage: '/ image',
       perUnitVideo: '/ s',
@@ -1136,7 +1142,9 @@ export default {
       maxOutputHint: 'Maximum output tokens per response',
       reasoning: 'Thinking',
       imageInput: 'Image input',
+      audioInput: 'Audio input',
       videoInput: 'Video input',
+      pdfInput: 'PDF input',
       toolCall: 'Tool calls',
       descriptionToggle: 'Details',
       descriptionHide: 'Hide'
@@ -1179,14 +1187,70 @@ export default {
       empty: 'No available rebate quota',
       success: '{amount} has been transferred to your balance'
     },
+    tabs: {
+      records: 'Rebate Details',
+      invitees: 'Invite Records'
+    },
+    records: {
+      title: 'Rebate Details',
+      description: 'Inspect every rebate accrual, balance transfer, and refund reversal',
+      actions: {
+        all: 'All',
+        accrue: 'Rebate Accrued',
+        transfer: 'Transfer to Balance',
+        refund_reversal: 'Refund Reversal'
+      },
+      sources: {
+        payment_order: 'Online Recharge',
+        redeem_code: 'Redeem Code',
+        sub_user_transfer: 'Balance Transfer',
+        adjustment: 'Rebate Adjustment',
+        transfer: 'Transfer to Balance'
+      },
+      statuses: {
+        all: 'All Statuses',
+        available: 'Credited',
+        frozen: 'Frozen',
+        transferred: 'Transferred',
+        reversed: 'Reversed'
+      },
+      filters: {
+        searchPlaceholder: 'Search full email, masked email, or username...',
+        statusAriaLabel: 'Filter by rebate status',
+        clearDateRange: 'Clear dates',
+        filteredByInvitee: 'Filtered by invitee: {target}',
+        clearInviteeFilter: 'Clear filter',
+        resetFilters: 'Reset filters'
+      },
+      columns: {
+        typeSource: 'Type & Source',
+        invitee: 'Invitee',
+        principal: 'Principal / Snapshot',
+        amount: 'Rebate Change',
+        status: 'Status',
+        createdAt: 'Time'
+      },
+      selfTransferLabel: 'Transferred to own balance',
+      principalLabel: 'Recharge principal',
+      balanceAfter: 'Balance after',
+      availableAfter: 'Available after',
+      snapshotUnavailable: 'Snapshot unavailable',
+      frozenUntilShort: 'Unlocks {time}',
+      frozenTooltip: 'This rebate is in its freeze period and is scheduled to unlock at {time}',
+      empty: 'No rebate records yet',
+      emptyFiltered: 'No rebate records match the current filters',
+      loadFailed: 'Failed to load rebate records',
+      viewInviteeRecords: 'View rebates'
+    },
     invitees: {
       title: 'Invited Users',
       empty: 'No invited users yet',
       columns: {
         email: 'Email',
         username: 'Username',
-        rebate: 'Rebate',
-        joinedAt: 'Joined At'
+        rebate: 'Total Rebate',
+        joinedAt: 'Joined At',
+        actions: 'Actions'
       }
     },
     customCodes: {

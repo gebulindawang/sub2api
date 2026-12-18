@@ -624,6 +624,32 @@
           </UCheckbox>
         </div>
 
+        <div class="space-y-2 rounded-xl border border-default bg-muted/20 px-3.5 py-3">
+          <div class="flex items-start justify-between gap-4">
+            <div class="min-w-0 flex-1 space-y-0.5">
+              <span class="block text-sm font-medium text-default">
+                {{ t('subsiteAdmin.selfOperated.groups.autoPriorityByRateLabel') }}
+              </span>
+              <span class="block text-xs leading-relaxed text-muted">
+                {{ t('subsiteAdmin.selfOperated.groups.autoPriorityByRateHint') }}
+              </span>
+            </div>
+            <USwitch
+              v-model="groupForm.auto_priority_by_rate_enabled"
+              class="mt-0.5 shrink-0"
+              data-testid="self-operated-group-auto-priority-switch"
+            />
+          </div>
+          <p
+            v-if="groupForm.auto_priority_by_rate_enabled"
+            class="flex items-start gap-1.5 text-xs leading-relaxed text-warning"
+            data-testid="self-operated-group-auto-priority-warning"
+          >
+            <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0" />
+            <span>{{ t('subsiteAdmin.selfOperated.groups.autoPriorityByRateSharedWarning') }}</span>
+          </p>
+        </div>
+
         <SubsiteGroupMediaPricingSection
           v-model="groupForm.media_pricing"
           :platform="groupForm.platform"
@@ -828,8 +854,10 @@
       :show="Boolean(autoPriorityGroup)"
       :group-id="autoPriorityGroup?.id ?? null"
       :group-name="autoPriorityGroup?.name"
+      :auto-sync-enabled="Boolean(autoPriorityGroup?.auto_priority_by_rate_enabled)"
       :preview-fn="subsiteAdminAPI.previewSelfOperatedGroupAutoPriority"
       :apply-fn="subsiteAdminAPI.autoConfigureSelfOperatedGroupPriority"
+      :update-auto-sync-fn="handleToggleSelfOperatedAutoPrioritySync"
       :extract-error="(err, fallback) => extractSubsiteErrorMessage(err, fallback, t)"
       @close="autoPriorityGroup = null"
       @applied="handleAutoPriorityApplied"
@@ -880,7 +908,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AdminRowAction from '@/components/admin/page/AdminRowAction.vue'
 import ChannelManagementPanel from '@/components/admin/channel/ChannelManagementPanel.vue'
@@ -941,6 +969,12 @@ const bindingAccountsLoading = ref(false)
 const savingBindings = ref(false)
 
 const accountsTabRef = ref<InstanceType<typeof SubsiteSelfOperatedAccountsTab> | null>(null)
+const pendingAccountsFilter = ref<{
+  group?: string
+  status?: string
+  search?: string
+  has_upstream_balance?: boolean
+} | null>(null)
 const channelsPanelRef = ref<InstanceType<typeof ChannelManagementPanel> | null>(null)
 const monitorPanelRef = ref<InstanceType<typeof MonitorDashboardPanel> | null>(null)
 const proxiesTabRef = ref<InstanceType<typeof SubsiteSelfOperatedProxiesTab> | null>(null)
@@ -1105,6 +1139,7 @@ const groupForm = reactive({
   weekly_limit_usd: '',
   monthly_limit_usd: '',
   long_context_pricing_enabled: false,
+  auto_priority_by_rate_enabled: false,
   media_pricing: createEmptyGroupMediaPricing(),
 })
 
@@ -1157,6 +1192,28 @@ function openAutoPriorityDialog(group: SubsiteSelfOperatedGroup) {
 
 async function handleAutoPriorityApplied() {
   await Promise.all([loadGroups(), accountsTabRef.value?.refresh?.() ?? Promise.resolve()])
+}
+
+async function handleToggleSelfOperatedAutoPrioritySync(
+  groupId: number,
+  enabled: boolean,
+): Promise<boolean> {
+  const updated = await subsiteAdminAPI.updateSelfOperatedGroup(groupId, {
+    auto_priority_by_rate_enabled: enabled,
+  })
+  const nextValue = Boolean(updated?.auto_priority_by_rate_enabled ?? enabled)
+  groups.value = groups.value.map((item) =>
+    item.id === groupId
+      ? { ...item, auto_priority_by_rate_enabled: nextValue }
+      : item,
+  )
+  if (autoPriorityGroup.value?.id === groupId) {
+    autoPriorityGroup.value = {
+      ...autoPriorityGroup.value,
+      auto_priority_by_rate_enabled: nextValue,
+    }
+  }
+  return nextValue
 }
 
 const bindingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
@@ -1376,6 +1433,28 @@ async function switchSubtab(next: SelfOperatedSubtab) {
   else if (next === 'proxies') await proxiesTabRef.value?.ensureLoaded?.()
 }
 
+async function openAccountsWithFilter(preset: {
+  group?: string
+  status?: string
+  search?: string
+  has_upstream_balance?: boolean
+}) {
+  activeSubtab.value = 'accounts'
+  pendingAccountsFilter.value = preset
+  await nextTick()
+  if (accountsTabRef.value?.applyExternalFilter && pendingAccountsFilter.value === preset) {
+    pendingAccountsFilter.value = null
+    await accountsTabRef.value.applyExternalFilter(preset)
+  }
+}
+
+watch(accountsTabRef, (tab) => {
+  if (!tab || !pendingAccountsFilter.value || typeof tab.applyExternalFilter !== 'function') return
+  const preset = pendingAccountsFilter.value
+  pendingAccountsFilter.value = null
+  void tab.applyExternalFilter(preset)
+})
+
 async function ensureLoaded() {
   if (activeSubtab.value === 'groups' && !groupsLoaded.value) await loadGroups()
   else if (activeSubtab.value === 'accounts') await accountsTabRef.value?.ensureLoaded?.()
@@ -1453,6 +1532,7 @@ function openCreateGroupDialog() {
   groupForm.weekly_limit_usd = ''
   groupForm.monthly_limit_usd = ''
   groupForm.long_context_pricing_enabled = false
+  groupForm.auto_priority_by_rate_enabled = false
   groupForm.media_pricing = createEmptyGroupMediaPricing('anthropic')
   groupDialogOpen.value = true
 }
@@ -1470,6 +1550,7 @@ function openEditGroupDialog(group: SubsiteSelfOperatedGroup) {
   groupForm.weekly_limit_usd = group.weekly_limit_usd != null ? String(group.weekly_limit_usd) : ''
   groupForm.monthly_limit_usd = group.monthly_limit_usd != null ? String(group.monthly_limit_usd) : ''
   groupForm.long_context_pricing_enabled = Boolean(group.long_context_pricing_enabled)
+  groupForm.auto_priority_by_rate_enabled = Boolean(group.auto_priority_by_rate_enabled)
   groupForm.media_pricing = groupToMediaPricingForm(group)
   groupDialogOpen.value = true
 }
@@ -1542,6 +1623,7 @@ async function handleSaveGroup() {
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
         long_context_pricing_enabled: Boolean(groupForm.long_context_pricing_enabled),
+        auto_priority_by_rate_enabled: Boolean(groupForm.auto_priority_by_rate_enabled),
         ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.saveSuccess'))
@@ -1558,6 +1640,7 @@ async function handleSaveGroup() {
         weekly_limit_usd: parseOptionalLimit(groupForm.weekly_limit_usd),
         monthly_limit_usd: parseOptionalLimit(groupForm.monthly_limit_usd),
         long_context_pricing_enabled: Boolean(groupForm.long_context_pricing_enabled),
+        auto_priority_by_rate_enabled: Boolean(groupForm.auto_priority_by_rate_enabled),
         ...mediaPayload,
       })
       appStore.showSuccess(t('subsiteAdmin.selfOperated.groups.createSuccess'))
@@ -1868,5 +1951,7 @@ onUnmounted(() => {
 defineExpose({
   ensureLoaded,
   refresh,
+  switchSubtab,
+  openAccountsWithFilter,
 })
 </script>
