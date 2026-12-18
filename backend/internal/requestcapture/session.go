@@ -46,6 +46,11 @@ type event struct {
 	charge  int64
 	final   *Record
 }
+type pendingEvent struct {
+	value event
+	next  *pendingEvent
+}
+
 type inputChunk struct {
 	part Part
 	data []byte
@@ -94,6 +99,9 @@ type Session struct {
 	clientOutcome   string
 	done            atomic.Bool
 	pending         atomic.Int64
+	queued          bool
+	eventHead       *pendingEvent
+	eventTail       *pendingEvent
 	streams         map[*Stream]struct{}
 	finishedTargets map[string]bool
 	records         map[string]*recordState // Worker-owned, never accessed by forwarding goroutines.
@@ -406,6 +414,10 @@ func (s *Session) Finish(status int) {
 	}
 	s.closeFrameStreams()
 	s.mu.Lock()
+	if s.done.Load() || s.closed {
+		s.mu.Unlock()
+		return
+	}
 	s.status = status
 	s.done.Store(true)
 	s.mu.Unlock()
@@ -644,7 +656,7 @@ func (s *Session) send(part Part, p []byte, end bool) {
 	}
 }
 func (s *Session) enqueueLocked(part Part, p []byte, end bool, targets []string) {
-	if s.failed {
+	if s.closed || s.failed || s.m.stopping.Load() {
 		return
 	}
 	charge := int64(len(p) + 512)
@@ -657,18 +669,40 @@ func (s *Session) enqueueLocked(part Part, p []byte, end bool, targets []string)
 		return
 	}
 	e := event{s: s, part: part, data: append([]byte(nil), p...), end: end, targets: targets, charge: charge, created: time.Now().UTC()}
-	s.pending.Add(1)
-	select {
-	case s.m.queue <- e:
-	default:
-		s.pending.Add(-1)
-		s.m.buffer.Add(-charge)
-		s.failed = true
-		if s.reason == "" {
-			s.reason = "queue_full"
-			s.m.noteSkipped("queue_full")
-		}
+	s.queueEventLocked(e)
+}
+
+func (s *Session) queueEventLocked(e event) {
+	node := &pendingEvent{value: e}
+	if s.eventTail == nil {
+		s.eventHead = node
+	} else {
+		s.eventTail.next = node
 	}
+	s.eventTail = node
+	s.pending.Add(1)
+	if !s.queued {
+		s.queued = true
+		s.m.queue <- s
+	}
+}
+
+func (m *Manager) processNext(s *Session) {
+	s.mu.Lock()
+	node := s.eventHead
+	s.eventHead = node.next
+	if s.eventHead == nil {
+		s.eventTail = nil
+	}
+	s.mu.Unlock()
+	m.process(node.value)
+	s.mu.Lock()
+	if s.eventHead != nil {
+		m.queue <- s
+	} else {
+		s.queued = false
+	}
+	s.mu.Unlock()
 }
 func (s *Session) snapshotLocked(r *Record) {
 	r.Meta = s.meta

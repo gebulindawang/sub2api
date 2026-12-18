@@ -127,7 +127,7 @@ func (s *Session) endTurnLocked() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.failed || s.turnEnded {
+	if s.closed || s.failed || s.turnEnded || s.m.stopping.Load() {
 		return
 	}
 	const charge = int64(64 << 10)
@@ -146,18 +146,9 @@ func (s *Session) endTurnLocked() {
 			targets = append(targets, t.task.ID)
 		}
 	}
-	s.pending.Add(1)
-	select {
-	case s.m.queue <- event{s: s, final: snapshot, targets: targets, charge: charge}:
-		s.turnEnded = true
-		s.releaseInputLocked()
-	default:
-		s.pending.Add(-1)
-		s.m.buffer.Add(-charge)
-		s.failed = true
-		s.reason = "queue_full"
-		s.m.signal()
-	}
+	s.queueEventLocked(event{s: s, final: snapshot, targets: targets, charge: charge})
+	s.turnEnded = true
+	s.releaseInputLocked()
 }
 func (s *Session) closeFrameStreams() {
 	s.frameMu.Lock()

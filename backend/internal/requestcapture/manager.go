@@ -29,7 +29,7 @@ type Manager struct {
 	config           Config
 	tasks            map[string]*runtimeTask
 	sessions         map[*Session]struct{}
-	queue            chan event
+	queue            chan *Session
 	wake             chan struct{}
 	done             chan struct{}
 	closed           chan struct{}
@@ -88,7 +88,7 @@ func New(store Store, dir string, config Config) (*Manager, error) {
 	if _, err = uuid.Parse(string(raw)); err != nil {
 		return nil, fmt.Errorf("invalid capture instance identity: %w", err)
 	}
-	m := &Manager{store: store, dir: dir, instance: string(raw), config: config, tasks: map[string]*runtimeTask{}, sessions: map[*Session]struct{}{}, exports: make(chan struct{}, 2), queue: make(chan event, 1024), wake: make(chan struct{}, 1), done: make(chan struct{}), closed: make(chan struct{}), unlockOwner: unlockOwner}
+	m := &Manager{store: store, dir: dir, instance: string(raw), config: config, tasks: map[string]*runtimeTask{}, sessions: map[*Session]struct{}{}, exports: make(chan struct{}, 2), queue: make(chan *Session, 1024), wake: make(chan struct{}, 1), done: make(chan struct{}), closed: make(chan struct{}), unlockOwner: unlockOwner}
 	// Reserve fixed worker scratch before admitting payload copies.
 	m.buffer.Store(1 << 20)
 	m.enabled.Store(config.Enabled || config.ID1DiagnosticEnabled)
@@ -478,7 +478,21 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.closeOnce.Do(func() { m.stopping.Store(true); m.stopAll("server_shutdown"); close(m.done) })
+	m.closeOnce.Do(func() {
+		m.stopping.Store(true)
+		m.stopAll("server_shutdown")
+		m.mu.Lock()
+		sessions := make([]*Session, 0, len(m.sessions))
+		for session := range m.sessions {
+			sessions = append(sessions, session)
+		}
+		m.mu.Unlock()
+		for _, session := range sessions {
+			session.mu.Lock()
+			session.mu.Unlock()
+		}
+		close(m.done)
+	})
 	<-m.closed
 }
 
@@ -526,8 +540,8 @@ func (m *Manager) run() {
 		timer := time.NewTimer(ttl)
 		select {
 		case <-timer.C:
-		case e := <-m.queue:
-			m.process(e)
+		case s := <-m.queue:
+			m.processNext(s)
 		case <-m.wake:
 			m.maintenance()
 		case <-ticker.C:
@@ -537,8 +551,8 @@ func (m *Manager) run() {
 		case <-m.done:
 			for {
 				select {
-				case e := <-m.queue:
-					m.process(e)
+				case s := <-m.queue:
+					m.processNext(s)
 				default:
 					m.mu.Lock()
 					for s := range m.sessions {
