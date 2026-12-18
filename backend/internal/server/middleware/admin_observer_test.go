@@ -58,6 +58,9 @@ func TestDelegatedAdminRoutesRespectPrimaryBoundary(t *testing.T) {
 		method, path string
 		status       int
 	}{
+		{http.MethodGet, "/api/v1/admin/tickets/subsites", http.StatusOK},
+		{http.MethodGet, "/api/v1/admin/subsites", http.StatusForbidden},
+		{http.MethodPost, "/api/v1/admin/tickets/subsites", http.StatusForbidden},
 		{http.MethodGet, "/api/v1/admin/users", http.StatusOK},
 		{http.MethodPut, "/api/v1/admin/users/:id", http.StatusOK},
 		{http.MethodPost, "/api/v1/admin/announcements", http.StatusOK},

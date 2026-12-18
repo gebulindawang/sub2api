@@ -1039,6 +1039,7 @@ func registerAdminSubsiteRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	if h == nil || h.Admin == nil || h.Admin.Subsite == nil {
 		return
 	}
+	admin.GET("/tickets/subsites", h.Admin.Subsite.TicketFilterOptions)
 	subsites := admin.Group("/subsites")
 	{
 		subsites.GET("", h.Admin.Subsite.List)

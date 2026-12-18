@@ -599,6 +599,37 @@ func (r *fakeAdminSettingRepo) SetMultiple(_ context.Context, settings map[strin
 	return nil
 }
 
+func TestAdminSubsiteHandler_TicketFilterOptionsExcludePrivateFields(t *testing.T) {
+	repo := &fakeAdminSubsiteRepo{
+		subsites:   map[int64]*service.Subsite{12: {ID: 12, OwnerUserID: 88, SiteName: "Alpha", AdminNote: "private owner note"}},
+		domains:    map[int64]*service.SubsiteDomain{1: {ID: 1, SubsiteID: 12, Domain: "alpha.example.test", Status: service.SubsiteDomainStatusActive, IsPrimary: true, VerifyToken: "private-dns-proof"}},
+		wallets:    map[int64]service.SubsiteWallet{12: {SubsiteID: 12}},
+		userCounts: map[int64]int64{12: 5},
+	}
+	subsiteSvc := service.NewSubsiteService(repo, &config.Config{}, nil, nil, nil, nil)
+	consoleSvc := service.NewSubsiteConsoleService(subsiteSvc, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	handler := NewSubsiteHandler(consoleSvc)
+	router := gin.New()
+	router.GET("/api/v1/admin/tickets/subsites", handler.TicketFilterOptions)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/admin/tickets/subsites?page=1&page_size=20", nil))
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, "no-store", response.Header().Get("Cache-Control"))
+	var payload struct {
+		Data struct {
+			Items []map[string]any `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &payload))
+	require.Len(t, payload.Data.Items, 1)
+	require.Len(t, payload.Data.Items[0], 3)
+	require.Equal(t, "Alpha", payload.Data.Items[0]["site_name"])
+	require.NotContains(t, response.Body.String(), "owner_user_id")
+	require.NotContains(t, response.Body.String(), "private owner note")
+	require.NotContains(t, response.Body.String(), "private-dns-proof")
+	require.NotContains(t, response.Body.String(), "wallet")
+}
+
 func TestAdminSubsiteHandler_ConfigListCountAndActivateDomain(t *testing.T) {
 	verifiedAt := time.Now().UTC()
 	repo := &fakeAdminSubsiteRepo{

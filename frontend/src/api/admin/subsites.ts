@@ -177,6 +177,17 @@ export async function listSubsites(
   return data
 }
 
+export type TicketSubsiteOption = Pick<AdminSubsiteItem, 'id' | 'site_name'> & {
+  domains: Pick<AdminSubsiteItem['domains'][number], 'domain' | 'status' | 'is_primary'>[]
+}
+
+export async function listTicketSubsites(
+  params: Pick<AdminSubsiteListParams, 'page' | 'page_size'>,
+): Promise<PaginatedResponse<TicketSubsiteOption>> {
+  const { data } = await apiClient.get<PaginatedResponse<TicketSubsiteOption>>('/admin/tickets/subsites', { params })
+  return data
+}
+
 export async function getSubsite(id: number): Promise<AdminSubsiteItem> {
   const { data } = await apiClient.get<AdminSubsiteItem>(`/admin/subsites/${id}`)
   return data

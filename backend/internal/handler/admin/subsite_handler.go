@@ -430,6 +430,44 @@ func (h *SubsiteHandler) List(c *gin.Context) {
 	response.Paginated(c, out, total, page, pageSize)
 }
 
+func (h *SubsiteHandler) TicketFilterOptions(c *gin.Context) {
+	if h == nil || h.consoleSvc == nil {
+		response.ErrorFrom(c, service.ErrServiceUnavailable)
+		return
+	}
+	page, pageSize := response.ParsePagination(c)
+	views, pageRes, err := h.consoleSvc.AdminListSubsites(c.Request.Context(), service.SubsiteListFilter{
+		PaginationParams: pagination.PaginationParams{Page: page, PageSize: pageSize},
+	})
+	if response.ErrorFrom(c, err) {
+		return
+	}
+	type domainOption struct {
+		Domain    string `json:"domain"`
+		Status    string `json:"status"`
+		IsPrimary bool   `json:"is_primary"`
+	}
+	type subsiteOption struct {
+		ID       int64          `json:"id"`
+		SiteName string         `json:"site_name"`
+		Domains  []domainOption `json:"domains"`
+	}
+	options := make([]subsiteOption, 0, len(views))
+	for _, view := range views {
+		option := subsiteOption{ID: view.Subsite.ID, SiteName: view.Subsite.SiteName, Domains: make([]domainOption, 0, len(view.Domains))}
+		for _, domain := range view.Domains {
+			option.Domains = append(option.Domains, domainOption{Domain: domain.Domain, Status: domain.Status, IsPrimary: domain.IsPrimary})
+		}
+		options = append(options, option)
+	}
+	var total int64
+	if pageRes != nil {
+		total = pageRes.Total
+	}
+	c.Header("Cache-Control", "no-store")
+	response.Paginated(c, options, total, page, pageSize)
+}
+
 // Get GET /api/v1/admin/subsites/:id
 func (h *SubsiteHandler) Get(c *gin.Context) {
 	if h == nil || h.consoleSvc == nil {

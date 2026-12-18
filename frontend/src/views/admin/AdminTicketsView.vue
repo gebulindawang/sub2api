@@ -295,7 +295,7 @@ import { TICKET_IMAGE_MAX_COUNT } from '@/components/tickets/ticketImages'
 import { useTicketImageUpload } from '@/composables/useTicketImageUpload'
 import type { TicketWorkspaceOptions } from '@/composables/useTicketWorkspace'
 import { ticketsAPI, type Ticket, type TicketDetail } from '@/api/tickets'
-import { listSubsites, type AdminSubsiteItem } from '@/api/admin/subsites'
+import { listTicketSubsites, type TicketSubsiteOption } from '@/api/admin/subsites'
 import { usersAPI } from '@/api/admin/users'
 import type { AdminUser } from '@/types'
 import { extractI18nErrorMessage } from '@/utils/apiError'
@@ -307,7 +307,7 @@ const workspaceRef = ref<InstanceType<typeof TicketsView> | null>(null)
 
 const activeScope = ref<'main' | 'subsite'>('main')
 const selectedSubsiteID = ref('')
-const adminSubsites = ref<AdminSubsiteItem[]>([])
+const adminSubsites = ref<TicketSubsiteOption[]>([])
 const adminSubsitesLoaded = ref(false)
 let inflightSubsitesPromise: Promise<void> | null = null
 
@@ -359,13 +359,13 @@ function ensureAdminSubsitesLoaded(): Promise<void> {
   if (inflightSubsitesPromise) return inflightSubsitesPromise
   inflightSubsitesPromise = (async () => {
     try {
-      const collected: AdminSubsiteItem[] = []
+      const collected: TicketSubsiteOption[] = []
       const pageSize = 100
-      for (let page = 1; page <= 5; page += 1) {
-        const res = await listSubsites({ page, page_size: pageSize })
+      for (let page = 1; ; page += 1) {
+        const res = await listTicketSubsites({ page, page_size: pageSize })
         const pageItems = res.items || []
         collected.push(...pageItems)
-        if (pageItems.length < pageSize || (res.pages && page >= res.pages)) break
+        if (pageItems.length === 0 || page >= res.pages) break
       }
       adminSubsites.value = collected
       adminSubsitesLoaded.value = true

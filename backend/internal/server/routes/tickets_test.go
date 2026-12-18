@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/handler"
+	adminhandler "github.com/Wei-Shaw/sub2api/internal/handler/admin"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/Wei-Shaw/sub2api/internal/service/ticket"
@@ -130,6 +131,7 @@ func ticketRouteEnvironment(t *testing.T) (*gin.Engine, map[int64]string, *ticke
 	gin.SetMode(gin.TestMode)
 	users := &ticketRouteUsers{users: map[int64]*service.User{
 		1: {ID: 1, Role: service.RoleAdmin, Status: service.StatusActive, TokenVersion: 1},
+		2: {ID: 2, Role: service.RoleAdmin, Status: service.StatusActive, TokenVersion: 1},
 		7: {ID: 7, Role: service.RoleUser, Status: service.StatusActive, Balance: 100, TokenVersion: 1},
 		8: {ID: 8, Role: service.RoleUser, Status: service.StatusActive, Balance: 100, TokenVersion: 1},
 		9: {ID: 9, Role: service.RoleObserver, Status: service.StatusActive, TokenVersion: 1},
@@ -140,7 +142,7 @@ func ticketRouteEnvironment(t *testing.T) (*gin.Engine, map[int64]string, *ticke
 	auth := service.NewAuthService(nil, users, nil, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil)
 	userService := service.NewUserService(users, nil, nil, nil)
 	repo := &ticketRouteRepo{}
-	h := &handler.Handlers{Admin: &handler.AdminHandlers{}, Ticket: handler.NewTicketHandler(service.NewTicketService(repo, users))}
+	h := &handler.Handlers{Admin: &handler.AdminHandlers{Subsite: adminhandler.NewSubsiteHandler(nil)}, Ticket: handler.NewTicketHandler(service.NewTicketService(repo, users))}
 	r := gin.New()
 	v1 := r.Group("/api/v1")
 	audit := middleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() })
@@ -164,6 +166,19 @@ func ticketRouteRequest(r *gin.Engine, method, path, token, body string) *httpte
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w
+}
+
+func TestTicketRoutesSubsiteOptionsPreserveRoleBoundaries(t *testing.T) {
+	router, tokens, _ := ticketRouteEnvironment(t)
+	for _, testCase := range []struct {
+		userID int64
+		status int
+	}{{0, 401}, {7, 403}, {9, 403}, {1, 503}, {2, 503}} {
+		response := ticketRouteRequest(router, "GET", "/api/v1/admin/tickets/subsites", tokens[testCase.userID], "")
+		require.Equal(t, testCase.status, response.Code, "user %d", testCase.userID)
+	}
+	response := ticketRouteRequest(router, "GET", "/api/v1/admin/subsites", tokens[2], "")
+	require.Equal(t, 403, response.Code)
 }
 
 func TestTicketRoutesRequireJWTAndAdminRole(t *testing.T) {

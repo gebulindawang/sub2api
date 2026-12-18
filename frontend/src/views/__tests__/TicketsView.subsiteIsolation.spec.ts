@@ -30,7 +30,7 @@ vi.mock('@/api/tickets', async (importOriginal) => ({
 }))
 
 vi.mock('@/api/admin/subsites', () => ({
-  listSubsites: mocks.listSubsites,
+  listTicketSubsites: mocks.listSubsites,
 }))
 
 vi.mock('@/api/admin/users', () => ({
@@ -163,6 +163,27 @@ afterEach(() => {
 })
 
 describe('AdminTicketsView main-site vs subsite isolation & mutation guard', () => {
+  it.each([{ pageSize: 20, total: 60 }, { pageSize: 100, total: 600 }])(
+    'loads all subsite options with server page size $pageSize and total $total',
+    async ({ pageSize, total }) => {
+      mocks.listSubsites.mockImplementation(({ page }: { page: number }) => Promise.resolve({
+        items: Array.from({ length: pageSize }, (_, index) => ({
+          id: (page - 1) * pageSize + index + 1,
+          site_name: `Station ${(page - 1) * pageSize + index + 1}`,
+          domains: [],
+        })),
+        total, page, page_size: pageSize, pages: total / pageSize,
+      }))
+      const { wrapper: view } = await mountView(true, '/admin/tickets')
+      await view.get('[data-testid="tickets-scope-subsite"]').trigger('click')
+      await flushPromises()
+      expect(mocks.listSubsites).toHaveBeenCalledTimes(total / pageSize)
+      const filter = view.findComponent('[data-testid="tickets-subsite-filter"]')
+      expect(filter.props('options')).toHaveLength(total + 1)
+      expect(filter.props('options').at(-1).label).toContain(`Station ${total}`)
+    },
+  )
+
   it('defaults admin view to scope=main without fetching subsites and keeps main-site composer & close button unlocked', async () => {
     const { wrapper: view } = await mountView(true, '/admin/tickets/101')
 

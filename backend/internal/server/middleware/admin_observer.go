@@ -76,7 +76,7 @@ func delegatedAdminRouteAllowed(method, route string) bool {
 			"/api/v1/admin/dashboard/snapshot-v2", "/api/v1/admin/dashboard/users-trend", "/api/v1/admin/dashboard/users-ranking",
 			"/api/v1/admin/dashboard/stats", "/api/v1/admin/dashboard/models", "/api/v1/admin/dashboard/trend",
 			"/api/v1/admin/usage", "/api/v1/admin/usage/stats", "/api/v1/admin/usage/search-users", "/api/v1/admin/usage/search-api-keys",
-			"/api/v1/admin/tickets", "/api/v1/admin/tickets/stats", "/api/v1/admin/tickets/:id", "/api/v1/admin/tickets/:id/attachments/:attachmentId",
+			"/api/v1/admin/tickets", "/api/v1/admin/tickets/stats", "/api/v1/admin/tickets/subsites", "/api/v1/admin/tickets/:id", "/api/v1/admin/tickets/:id/attachments/:attachmentId",
 			"/api/v1/admin/announcements", "/api/v1/admin/announcements/:id", "/api/v1/admin/announcements/:id/read-status":
 			return true
 		}
