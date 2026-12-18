@@ -29,7 +29,7 @@ func clearDatabaseEnv(t *testing.T) {
 func TestLoadCurrentDatabaseConfig_DefaultsAndPrecedenceMatchBootstrap(test *testing.T) {
 	for _, scenario := range []struct {
 		name, yaml, user, database string
-		environment              bool
+		environment                bool
 	}{
 		{name: "defaults", yaml: "{}", user: "sub2api", database: "sub2api-3"},
 		{name: "partial YAML", yaml: "database:\n  host: yaml-host\n", user: "sub2api", database: "sub2api-3"},

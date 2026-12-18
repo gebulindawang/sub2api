@@ -517,7 +517,10 @@ describe('admin DashboardView', () => {
     }
   })
 
-  it('shows cached upstream balance summary for non-observer admins and skips it completely for observers (#1237)', async () => {
+  it.each([1, 2])('shows cached upstream balance for admin %i and skips it completely for explicit observers (#1237)', async (adminId) => {
+    const authStore = useAuthStore()
+    authStore.user = { id: adminId, role: 'admin' } as NonNullable<typeof authStore.user>
+    expect(authStore.isAdminObserver).toBe(false)
     getUpstreamMonitorOverview.mockResolvedValueOnce({
       generated_at: '2026-12-16T00:00:00Z',
       total_accounts: 4,
@@ -558,14 +561,13 @@ describe('admin DashboardView', () => {
     expect(adminWrapper.find('[data-testid="admin-dashboard-upstream-accounts-btn"]').exists()).toBe(true)
     adminWrapper.unmount()
 
-    // Admin observer (non-primary admin ID != 1) MUST never call upstream monitor overview and MUST not see the card
     getUpstreamMonitorOverview.mockClear()
-    const authStore = useAuthStore()
     authStore.setAuthFromResponse({
       access_token: 'test-token',
       token_type: 'Bearer',
-      user: { id: 2, email: 'obs@test.com', role: 'admin', run_mode: 'standard' } as NonNullable<typeof authStore.user>
+      user: { id: 2, email: 'obs@test.com', role: 'observer', run_mode: 'standard' } as NonNullable<typeof authStore.user>
     })
+    expect(authStore.isAdminObserver).toBe(true)
     const observerWrapper = mount(DashboardView, {
       global: {
         stubs: {
