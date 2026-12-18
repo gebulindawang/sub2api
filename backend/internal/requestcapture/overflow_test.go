@@ -15,19 +15,18 @@ import (
 
 type captureBarrierStore struct {
 	*memoryStore
-	entered          chan struct{}
-	release          chan struct{}
-	once             sync.Once
-	saves            atomic.Int64
-	fail             atomic.Bool
-	maintenance      chan struct{}
-	maintenanceOnce  sync.Once
-	watchMaintenance atomic.Bool
+	entered         chan struct{}
+	release         chan struct{}
+	once            sync.Once
+	saves           atomic.Int64
+	fail            atomic.Bool
+	maintenance     chan struct{}
+	maintenanceOnce sync.Once
 }
 
 func (store *captureBarrierStore) SaveTask(ctx context.Context, target *Task) error {
 	err := store.memoryStore.SaveTask(ctx, target)
-	if store.watchMaintenance.Load() && target.Requests == 1 {
+	if err == nil && target.Requests == 2 {
 		store.maintenanceOnce.Do(func() { close(store.maintenance) })
 	}
 	return err
@@ -166,14 +165,16 @@ func TestCaptureCongestionDelayedTerminalAfterMaintenance(t *testing.T) {
 		session.send(part, []byte("data: {}\n\n"), false)
 	}
 	session.send(part, nil, true)
-	store.watchMaintenance.Store(true)
 	release()
 	require.Eventually(t, func() bool { return session.pending.Load() == 0 }, time.Second, time.Millisecond)
-	manager.signal()
+	probe := manager.Begin(Meta{UserID: 1, RequestID: "post-drain-probe"})
+	require.NotNil(t, probe)
+	probe.ClientRequest([]byte("{}"), "application/json", nil)
+	probe.Finish(502)
 	select {
 	case <-store.maintenance:
 	case <-time.After(time.Second):
-		t.Fatal("capture worker did not perform maintenance")
+		t.Fatal("capture worker did not persist the post-drain probe during maintenance")
 	}
 	session.mu.Lock()
 	require.False(t, session.closed)
@@ -186,6 +187,7 @@ func TestCaptureCongestionDelayedTerminalAfterMaintenance(t *testing.T) {
 	require.Len(t, rows, 1)
 	require.False(t, rows[0].Partial, rows[0].Reason)
 	require.Equal(t, "late_terminal", rows[0].ErrorCode)
+	require.EqualValues(t, 3, store.saves.Load())
 }
 
 func TestCaptureCongestionWebSocketTurnBarriers(t *testing.T) {
