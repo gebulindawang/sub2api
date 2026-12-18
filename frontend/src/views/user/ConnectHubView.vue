@@ -956,6 +956,7 @@
 
     <!-- Reused Key Lifecycle & CC Switch Dialogs -->
     <CreateApiKeyModal
+      :key="`create:${authStore.accountDataEpoch}`"
       :show="showCreateModal"
       :default-name="defaultNewKeyName"
       :preferred-platform="activeAgent?.recommendedPlatform ?? null"
@@ -964,6 +965,7 @@
     />
 
     <RevealApiKeyDialog
+      :key="`reveal:${authStore.accountDataEpoch}`"
       :show="showRevealDialog"
       :api-key="revealTargetKey ?? selectedUserKey"
       :hide-ccs-import="hideCcsImport"
@@ -974,6 +976,7 @@
     />
 
     <ApiKeySecretDialog
+      :key="`secret:${authStore.accountDataEpoch}`"
       :show="showSecretDialog"
       :api-key="secretRow"
       :secret="secretPlaintext"
@@ -989,6 +992,7 @@
     />
 
     <CcsImportModal
+      :key="`ccs-import:${authStore.accountDataEpoch}`"
       :show="showCcsImportModal && !hideCcsImport"
       :api-key="liveApiKey"
       :platform="activeKeyPlatform"
@@ -1387,6 +1391,7 @@ function onExternalDeeplinkClick(tool: ConnectToolId, deeplink: string, webUrl?:
   const expectedKey = liveApiKey.value.trim()
   const expectedPath = route.fullPath
   const expectedAccountId = authStore.user?.id ?? null
+  const expectedEpoch = authStore.accountDataEpoch
   const expectedEndpoint = endpointOrigin.value
   let left = false
   const markLeft = () => {
@@ -1410,6 +1415,7 @@ function onExternalDeeplinkClick(tool: ConnectToolId, deeplink: string, webUrl?:
       liveApiKey.value.trim() === expectedKey &&
       route.fullPath === expectedPath &&
       (authStore.user?.id ?? null) === expectedAccountId &&
+      authStore.accountDataEpoch === expectedEpoch &&
       endpointOrigin.value === expectedEndpoint
     clearFallbackWatch()
     if (stillValid) {
@@ -1451,6 +1457,7 @@ let disposed = false
 let listGeneration = 0
 let keySelectionVersion = 0
 let createModalAccountId: number | null = null
+let createModalAccountEpoch = -1
 
 function selectVariant(id: string) {
   activeVariantId.value = id
@@ -1480,11 +1487,13 @@ function applyKey(item: ApiKey, secret: string) {
 async function hydrateFromEphemeralStore(
   expectedSelectionVersion = keySelectionVersion,
   expectedAccountId: number | null = authStore.user?.id ?? null,
+  expectedEpoch = authStore.accountDataEpoch,
 ) {
   if (
     disposed ||
     expectedSelectionVersion !== keySelectionVersion ||
-    (authStore.user?.id ?? null) !== expectedAccountId
+    (authStore.user?.id ?? null) !== expectedAccountId ||
+    authStore.accountDataEpoch !== expectedEpoch
   ) {
     return
   }
@@ -1497,7 +1506,8 @@ async function hydrateFromEphemeralStore(
         if (
           disposed ||
           expectedSelectionVersion !== keySelectionVersion ||
-          (authStore.user?.id ?? null) !== expectedAccountId
+          (authStore.user?.id ?? null) !== expectedAccountId ||
+          authStore.accountDataEpoch !== expectedEpoch
         ) {
           return
         }
@@ -1513,7 +1523,8 @@ async function hydrateFromEphemeralStore(
     if (
       disposed ||
       expectedSelectionVersion !== keySelectionVersion ||
-      (authStore.user?.id ?? null) !== expectedAccountId
+      (authStore.user?.id ?? null) !== expectedAccountId ||
+      authStore.accountDataEpoch !== expectedEpoch
     ) {
       return
     }
@@ -1535,9 +1546,15 @@ async function loadUserKeys() {
   const gen = ++listGeneration
   const selectionAtStart = keySelectionVersion
   const accountAtStart = authStore.user?.id ?? null
+  const epochAtStart = authStore.accountDataEpoch
   try {
     const res = await keysAPI.list(1, 20, { status: 'active' })
-    if (disposed || gen !== listGeneration || (authStore.user?.id ?? null) !== accountAtStart) {
+    if (
+      disposed ||
+      gen !== listGeneration ||
+      (authStore.user?.id ?? null) !== accountAtStart ||
+      authStore.accountDataEpoch !== epochAtStart
+    ) {
       return
     }
     const items = Array.isArray(res?.items) ? res.items : []
@@ -1552,12 +1569,13 @@ async function loadUserKeys() {
     if (selectionAtStart !== keySelectionVersion) {
       return
     }
-    await hydrateFromEphemeralStore(selectionAtStart, accountAtStart)
+    await hydrateFromEphemeralStore(selectionAtStart, accountAtStart, epochAtStart)
     if (
       disposed ||
       gen !== listGeneration ||
       selectionAtStart !== keySelectionVersion ||
-      (authStore.user?.id ?? null) !== accountAtStart
+      (authStore.user?.id ?? null) !== accountAtStart ||
+      authStore.accountDataEpoch !== epochAtStart
     ) {
       return
     }
@@ -1570,11 +1588,12 @@ async function loadUserKeys() {
       disposed ||
       gen !== listGeneration ||
       selectionAtStart !== keySelectionVersion ||
-      (authStore.user?.id ?? null) !== accountAtStart
+      (authStore.user?.id ?? null) !== accountAtStart ||
+      authStore.accountDataEpoch !== epochAtStart
     ) {
       return
     }
-    await hydrateFromEphemeralStore(selectionAtStart, accountAtStart)
+    await hydrateFromEphemeralStore(selectionAtStart, accountAtStart, epochAtStart)
   }
 }
 
@@ -1612,12 +1631,14 @@ function startCreateOrUnlock(tool: ConnectToolId) {
 
 function openCreateModal() {
   createModalAccountId = authStore.user?.id ?? null
+  createModalAccountEpoch = authStore.accountDataEpoch
   showCreateModal.value = true
 }
 
 function closeCreateModal() {
   showCreateModal.value = false
   createModalAccountId = null
+  createModalAccountEpoch = -1
   if (!showSecretDialog.value) {
     pendingAction.value = null
   }
@@ -1648,10 +1669,12 @@ function closeRevealDialog() {
 
 function onKeyCreated(payload: CreatedApiKeyPayload) {
   const currentAccountId = authStore.user?.id ?? null
+  const currentEpoch = authStore.accountDataEpoch
   if (
     disposed ||
     !showCreateModal.value ||
     currentAccountId !== createModalAccountId ||
+    currentEpoch !== createModalAccountEpoch ||
     (currentAccountId != null &&
       typeof payload.key.user_id === 'number' &&
       payload.key.user_id !== currentAccountId)
@@ -1696,6 +1719,7 @@ function onSecretSealed() {
 function closeSecretDialog() {
   showSecretDialog.value = false
   secretPlaintext.value = ''
+  secretCanSeal.value = false
   secretRow.value = null
   secretAuthFactor.value = ''
   secretVerifiedPassword.value = ''
@@ -1795,12 +1819,14 @@ watch(endpointOrigin, () => {
 })
 
 watch(
-  () => authStore.user?.id ?? null,
-  (nextId, prevId) => {
-    if (nextId === prevId) return
+  () => [authStore.user?.id ?? null, authStore.accountDataEpoch] as const,
+  ([nextId, nextEpoch], previous) => {
+    const prevId = previous?.[0] ?? null
+    if (nextId === prevId && nextEpoch === previous?.[1]) return
     keySelectionVersion += 1
     listGeneration += 1
     createModalAccountId = null
+    createModalAccountEpoch = -1
     if (prevId != null) {
       ephemeralKeys.clear()
     }

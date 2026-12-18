@@ -27,6 +27,7 @@ const { appState, authState, keysListMock, keysGetByIdMock } = vi.hoisted(() => 
   },
   authState: {
     user: { id: 42, email: 'user@example.test', balance: 0 } as Record<string, unknown> | null,
+    accountDataEpoch: 0,
     isAdmin: false,
     isSimpleMode: false,
     isSubsiteUser: false,
@@ -106,10 +107,10 @@ async function mountAt(path: string) {
             '<div data-testid="reveal-modal" :data-show="show" :data-key-id="apiKey?.id ?? \'\'" :data-hide-ccs="String(Boolean(hideCcsImport))" />',
         },
         ApiKeySecretDialog: {
-          props: ['show', 'apiKey', 'hideCcsImport'],
+          props: ['show', 'apiKey', 'secret', 'hideCcsImport'],
           emits: ['close', 'use', 'import-ccs', 'sealed'],
           template:
-            '<div data-testid="secret-modal" :data-show="show" :data-hide-ccs="String(Boolean(hideCcsImport))" />',
+            '<div data-testid="secret-modal" :data-show="show" :data-secret="secret" :data-hide-ccs="String(Boolean(hideCcsImport))" />',
         },
         CcsImportModal: {
           props: ['show'],
@@ -136,6 +137,7 @@ beforeEach(() => {
     crypto_enabled: true,
   }
   authState.user = { id: 42, email: 'user@example.test', balance: 0 }
+  authState.accountDataEpoch = 0
   authState.isSimpleMode = false
   keysListMock.mockReset()
   keysListMock.mockResolvedValue({ items: [] })
@@ -688,6 +690,69 @@ describe('ConnectHubView', () => {
     expect(ephemeral.recall(777)).toBeUndefined()
     expect(wrapper.get('[data-testid="secret-modal"]').attributes('data-show')).toBe('false')
     expect(wrapper.find('[data-testid="connect-magpie-import-link"]').exists()).toBe(false)
+  })
+
+  it('clears displayed credentials and ignores late key metadata when the account epoch advances for the same user id', async () => {
+    let resolveInitialList: ((value: unknown) => void) | undefined
+    keysListMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveInitialList = resolve
+          }),
+      )
+      .mockResolvedValue({ items: [] })
+    const { wrapper } = await mountAt('/connect/magpie')
+    const ephemeral = useEphemeralKeyStore()
+    const displayedSecret = 'synthetic-displayed-connect-secret'
+
+    await wrapper.get('[data-testid="connect-magpie-create-key"]').trigger('click')
+    await flushPromises()
+    const createComp =
+      wrapper.findAllComponents({ name: 'CreateApiKeyModal' })[0] ??
+      wrapper.findComponent('[data-testid="create-modal"]')
+    createComp.vm.$emit('created', {
+      key: { id: 901, user_id: 42, name: 'prior-tenant-key', key_masked: 'sk-***0901', status: 'active' },
+      secret: displayedSecret,
+      canSeal: true,
+      authFactor: 'password',
+      verifiedPassword: '',
+    })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="secret-modal"]').attributes('data-show')).toBe('true')
+    expect(wrapper.get('[data-testid="secret-modal"]').attributes('data-secret')).toBe(displayedSecret)
+    expect(ephemeral.recall(901)).toBe(displayedSecret)
+    expect(wrapper.find('[data-testid="connect-magpie-import-link"]').exists()).toBe(true)
+    expect(wrapper.html()).toContain(displayedSecret)
+
+    const lateSecret = 'synthetic-late-created-connect-secret'
+    useAuthStore().accountDataEpoch += 1
+    createComp.vm.$emit('created', {
+      key: { id: 902, user_id: 42, name: 'late-created-key', key_masked: 'sk-***0902', status: 'active' },
+      secret: lateSecret,
+      canSeal: true,
+      authFactor: 'totp',
+      verifiedPassword: '',
+    })
+    await flushPromises()
+
+    expect(useAuthStore().user?.id).toBe(42)
+    expect(wrapper.get('[data-testid="secret-modal"]').attributes('data-show')).toBe('false')
+    expect(wrapper.get('[data-testid="secret-modal"]').attributes('data-secret')).toBe('')
+    expect(wrapper.get('[data-testid="create-modal"]').attributes('data-show')).toBe('false')
+    expect(ephemeral.recall(901)).toBeUndefined()
+    expect(ephemeral.recall(902)).toBeUndefined()
+    expect(wrapper.find('[data-testid="connect-magpie-import-link"]').exists()).toBe(false)
+    expect(wrapper.html()).not.toContain(displayedSecret)
+    expect(wrapper.html()).not.toContain(lateSecret)
+
+    resolveInitialList?.({
+      items: [{ id: 901, name: 'late-prior-tenant-key', key_masked: 'sk-***0901', status: 'active' }],
+    })
+    await flushPromises()
+    expect(wrapper.html()).not.toContain('late-prior-tenant-key')
+    expect(wrapper.html()).not.toContain(displayedSecret)
   })
 
   it('preserves query-ampersand base URLs, validates endpoint on launch fallback, and switches Claude Code on claude-desktop alias', async () => {
