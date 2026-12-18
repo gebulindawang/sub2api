@@ -2,6 +2,7 @@ package requestcapture
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -91,9 +92,10 @@ func TestCaptureCongestionTerminalOrdering(t *testing.T) {
 			require.LessOrEqual(t, len(manager.queue), MaxSessions)
 			manager.maintenance()
 			session.mu.Lock()
-			require.False(t, session.closed)
-			require.False(t, session.failed)
+			closed, failed := session.closed, session.failed
 			session.mu.Unlock()
+			require.False(t, closed)
+			require.False(t, failed)
 			session.Finish(502)
 			release()
 			drain(t, manager)
@@ -179,8 +181,9 @@ func TestCaptureCongestionDelayedTerminalAfterMaintenance(t *testing.T) {
 		t.Fatal("capture worker did not persist the post-drain probe during maintenance")
 	}
 	session.mu.Lock()
-	require.False(t, session.closed)
+	closed := session.closed
 	session.mu.Unlock()
+	require.False(t, closed)
 	session.MarkError("late_terminal")
 	session.Finish(502)
 	drain(t, manager)
@@ -233,19 +236,24 @@ func TestCaptureCongestionWebSocketTurnBarriers(t *testing.T) {
 			session := manager.Begin(Meta{UserID: 1, RequestID: "websocket", Protocol: "websocket"})
 			require.NotNil(t, session)
 			turns := 2
+			expected := make(map[int][]string, turns)
 			for turn := 0; turn < turns; turn++ {
 				session.ClientFrame([]byte("{\"type\":\"response.create\"}"))
+				terminal := []byte(fmt.Sprintf("{\"type\":\"response.failed\",\"id\":\"terminal-turn-%d\"}", turn+1))
 				if terminalFirst && turn == 0 {
-					session.Frame("client_response", 0, []byte("{\"type\":\"response.failed\"}"))
+					session.Frame("client_response", 0, terminal)
 				} else {
-					part := Part{Name: "000002-client_response.txt", Stage: "client_response", Turn: turn + 1, ContentType: "text/event-stream"}
+					part := Part{Name: "999999-congestion.txt", Stage: "client_response", Turn: turn + 1, ContentType: "text/event-stream"}
 					for index := 0; index < cap(manager.queue)+512; index++ {
-						session.send(part, []byte("data: {}\n\n"), false)
+						value := fmt.Sprintf("turn-%d-event-%04d", turn+1, index)
+						expected[turn+1] = append(expected[turn+1], value)
+						payload := fmt.Sprintf("data: {\"delta\":%q}\n\n", value)
+						session.send(part, []byte(payload), false)
 					}
 					session.send(part, nil, true)
-					session.Frame("client_response", 0, []byte("{\"type\":\"response.failed\"}"))
+					session.Frame("client_response", 0, terminal)
 				}
-				session.Frame("client_response", 0, []byte("{\"type\":\"response.failed\"}"))
+				session.Frame("client_response", 0, terminal)
 			}
 			session.Finish(101)
 			release()
@@ -253,10 +261,30 @@ func TestCaptureCongestionWebSocketTurnBarriers(t *testing.T) {
 			rows, err := manager.Records(context.Background(), target.ID, "websocket", false, 10, 0)
 			require.NoError(t, err)
 			require.Len(t, rows, turns)
+			seen := make(map[int]bool, turns)
 			for _, record := range rows {
 				require.True(t, record.IsError)
 				require.False(t, record.Partial, record.Reason)
+				require.False(t, seen[record.Turn])
+				seen[record.Turn] = true
+				body := partsText(t, manager, record)
+				require.Equal(t, 1, strings.Count(body, fmt.Sprintf("terminal-turn-%d", record.Turn)))
+				require.NotContains(t, body, fmt.Sprintf("terminal-turn-%d", turns+1-record.Turn))
+				var deltas []string
+				for _, line := range strings.Split(body, "\n") {
+					if !strings.HasPrefix(line, "data:") {
+						continue
+					}
+					var event map[string]string
+					require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data:")), &event))
+					if value, ok := event["delta"]; ok {
+						deltas = append(deltas, value)
+					}
+				}
+				require.Equal(t, expected[record.Turn], deltas)
 			}
+			require.True(t, seen[1])
+			require.True(t, seen[2])
 			require.EqualValues(t, turns+1, store.saves.Load())
 		})
 	}
@@ -278,9 +306,10 @@ func TestCaptureCongestionMemoryBudgetAndCleanup(t *testing.T) {
 		}
 	}
 	session.mu.Lock()
-	require.True(t, session.failed)
-	require.Equal(t, "buffer_limit", session.reason)
+	failed, reason := session.failed, session.reason
 	session.mu.Unlock()
+	require.True(t, failed)
+	require.Equal(t, "buffer_limit", reason)
 	require.LessOrEqual(t, manager.Stats().PeakBufferBytes, BufferLimit)
 	require.NoError(t, manager.Stop(context.Background(), target.ID))
 	session.Finish(502)
