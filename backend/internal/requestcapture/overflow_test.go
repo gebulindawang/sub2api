@@ -171,6 +171,8 @@ func TestCaptureCongestionDelayedTerminalAfterMaintenance(t *testing.T) {
 	require.NotNil(t, probe)
 	probe.ClientRequest([]byte("{}"), "application/json", nil)
 	probe.Finish(502)
+	require.Eventually(t, func() bool { return probe.pending.Load() == 0 }, time.Second, time.Millisecond)
+	manager.signal()
 	select {
 	case <-store.maintenance:
 	case <-time.After(time.Second):
@@ -188,6 +190,40 @@ func TestCaptureCongestionDelayedTerminalAfterMaintenance(t *testing.T) {
 	require.False(t, rows[0].Partial, rows[0].Reason)
 	require.Equal(t, "late_terminal", rows[0].ErrorCode)
 	require.EqualValues(t, 3, store.saves.Load())
+}
+
+func TestCaptureCongestionMaxSessions(t *testing.T) {
+	manager, store, target, release := blockedCaptureManager(t)
+	sessions := make([]*Session, 0, MaxSessions-1)
+	for index := 1; index < MaxSessions; index++ {
+		session := manager.Begin(Meta{UserID: 1, RequestID: fmt.Sprint(index)})
+		require.NotNil(t, session)
+		session.ClientRequest([]byte("{}"), "application/json", nil)
+		session.Finish(502)
+		sessions = append(sessions, session)
+	}
+	require.Equal(t, MaxSessions, manager.Stats().ActiveRequests)
+	require.Equal(t, MaxSessions-1, len(manager.queue))
+	require.Nil(t, manager.Begin(Meta{UserID: 1}))
+	require.LessOrEqual(t, manager.Stats().PeakBufferBytes, BufferLimit)
+	release()
+	drain(t, manager)
+	rows, err := manager.Records(context.Background(), target.ID, "", false, MaxSessions+1, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, MaxSessions)
+	for _, record := range rows {
+		require.True(t, record.IsError)
+		require.False(t, record.Partial, record.Reason)
+	}
+	manager.Close()
+	require.EqualValues(t, MaxSessions, store.saves.Load())
+	require.Zero(t, manager.Stats().ActiveRequests)
+	require.EqualValues(t, 1<<20, manager.Stats().BufferBytes)
+	require.Empty(t, manager.queue)
+	for _, session := range sessions {
+		require.Nil(t, session.eventHead)
+		require.Nil(t, session.eventTail)
+	}
 }
 
 func TestCaptureCongestionWebSocketTurnBarriers(t *testing.T) {
