@@ -17,9 +17,11 @@ func TestCheckMigrationsRecognizesRenamedHistory(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"324_user_debt.sql", "323_user_debt.sql"},
 		{"325_crypto_signer_audit_actor.sql", "323_crypto_signer_audit_actor.sql"},
-		{"489_explicit_observer_role.sql", "448_explicit_observer_role.sql"},
-		{"489_explicit_observer_role.sql", "468_explicit_observer_role.sql"},
-		{"490_user_acquisition_attribution.sql", "469_user_acquisition_attribution.sql"},
+		{"495_explicit_observer_role.sql", "489_explicit_observer_role.sql"},
+		{"495_explicit_observer_role.sql", "448_explicit_observer_role.sql"},
+		{"495_explicit_observer_role.sql", "468_explicit_observer_role.sql"},
+		{"496_user_acquisition_attribution.sql", "490_user_acquisition_attribution.sql"},
+		{"496_user_acquisition_attribution.sql", "469_user_acquisition_attribution.sql"},
 	} {
 		current, previous := pair[0], pair[1]
 		t.Run(current, func(t *testing.T) {
@@ -139,6 +141,7 @@ func TestApplyMigrationsRenamedHistory(t *testing.T) {
 
 func TestApplyMigrationsLegacyObserverStillAppliesUpstream(t *testing.T) {
 	for _, tc := range []struct{ old, upstream string }{
+		{"489_explicit_observer_role.sql", "489_support_tickets_user_day_index_notx.sql"},
 		{"448_explicit_observer_role.sql", "448_usage_dashboard_hourly_dirty_buckets.sql"},
 		{"468_explicit_observer_role.sql", "468_drop_dead_and_redundant_usage_logs_indexes_notx.sql"},
 	} {
@@ -149,7 +152,7 @@ func TestApplyMigrationsLegacyObserverStillAppliesUpstream(t *testing.T) {
 }
 
 func checkLegacyObserverMigration(t *testing.T, legacyObserver, upstream string) {
-	const observer = "489_explicit_observer_role.sql"
+	const observer = "495_explicit_observer_role.sql"
 	const observerChecksum = "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039"
 
 	observerContent, err := migrations.FS.ReadFile(observer)
@@ -166,8 +169,14 @@ func checkLegacyObserverMigration(t *testing.T, legacyObserver, upstream string)
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).WithArgs(upstream).WillReturnError(sql.ErrNoRows)
 	if strings.HasSuffix(upstream, "_notx.sql") {
 		expectNonTransactionalTimeoutsDisabled(mock)
-		mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS idx_usage_logs_upstream_model_mismatch_created_at").WillReturnResult(sqlmock.NewResult(0, 0))
-		mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS idx_usage_logs_account_id").WillReturnResult(sqlmock.NewResult(0, 0))
+		if upstream == supportTicketsUserDayIndexMigration {
+			mock.ExpectQuery("SELECT EXISTS \\(").WithArgs(supportTicketsUserDayIndex).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectExec(regexp.QuoteMeta(strings.TrimSpace(splitSQLStatements(upstreamContent)[0]))).WillReturnResult(sqlmock.NewResult(0, 0))
+		} else {
+			mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS idx_usage_logs_upstream_model_mismatch_created_at").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("DROP INDEX CONCURRENTLY IF EXISTS idx_usage_logs_account_id").WillReturnResult(sqlmock.NewResult(0, 0))
+		}
 		expectNonTransactionalTimeoutsReset(mock)
 	} else {
 		mock.ExpectBegin()
@@ -181,6 +190,7 @@ func checkLegacyObserverMigration(t *testing.T, legacyObserver, upstream string)
 
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT checksum FROM schema_migrations WHERE filename = $1")).WithArgs(observer).WillReturnError(sql.ErrNoRows)
 	for _, previous := range []string{
+		"489_explicit_observer_role.sql",
 		"468_explicit_observer_role.sql",
 		"448_explicit_observer_role.sql",
 		"431_explicit_observer_role.sql",
@@ -206,7 +216,7 @@ func checkLegacyObserverMigration(t *testing.T, legacyObserver, upstream string)
 }
 
 func TestApplyMigrationsLegacyAcquisitionStillAppliesUpstream469(t *testing.T) {
-	const current = "490_user_acquisition_attribution.sql"
+	const current = "496_user_acquisition_attribution.sql"
 	const previous = "469_user_acquisition_attribution.sql"
 	const upstream = "469_drop_unused_user_traffic_client_request_id_index_notx.sql"
 	const lookup = "SELECT checksum FROM schema_migrations WHERE filename = $1"
@@ -226,6 +236,7 @@ func TestApplyMigrationsLegacyAcquisitionStillAppliesUpstream469(t *testing.T) {
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO schema_migrations (filename, checksum) VALUES ($1, $2)")).
 		WithArgs(upstream, migrationTestChecksum(strings.TrimSpace(string(indexSQL)))).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs(current).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs("490_user_acquisition_attribution.sql").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery(regexp.QuoteMeta(lookup)).WithArgs(previous).
 		WillReturnRows(sqlmock.NewRows([]string{"checksum"}).AddRow("8a4864e1428a5a0b47bbf5ce3f9981af3f7969e1fa22217d019157854fc18c89"))
 	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_unlock($1)")).WithArgs(migrationsAdvisoryLockID).WillReturnResult(sqlmock.NewResult(0, 1))

@@ -178,12 +178,16 @@ func (r renamedMigration) histories() []migrationHistory {
 
 var renamedMigrations = map[string]renamedMigration{
 	// Upstream 468 drops unused usage indexes. Only the exact deployed observer
-	// filenames and checksums can suppress the 489 role conversion.
-	"489_explicit_observer_role.sql": {
-		previousName: "468_explicit_observer_role.sql",
+	// filenames and checksums can suppress the 495 role conversion.
+	"495_explicit_observer_role.sql": {
+		previousName: "489_explicit_observer_role.sql",
 		checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
 		fileChecksum: "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
 		additionalHistory: []migrationHistory{
+			{
+				previousName: "468_explicit_observer_role.sql",
+				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
+			},
 			{
 				previousName: "448_explicit_observer_role.sql",
 				checksum:     "bc6dde4e542b46ef91e19e69f5ba1ef2fcf9ccd12365b272daa643ddf418b039",
@@ -208,10 +212,16 @@ var renamedMigrations = map[string]renamedMigration{
 	},
 	// The original attribution worktree shipped the same SQL as 469. Upstream
 	// 469 is a different migration and must still run on these databases.
-	"490_user_acquisition_attribution.sql": {
-		previousName: "469_user_acquisition_attribution.sql",
+	"496_user_acquisition_attribution.sql": {
+		previousName: "490_user_acquisition_attribution.sql",
 		checksum:     "8a4864e1428a5a0b47bbf5ce3f9981af3f7969e1fa22217d019157854fc18c89",
 		fileChecksum: "5eab9548f3b5977f51fee09dce36768926610c5ece65579ea602fceaf9c03ab6",
+		additionalHistory: []migrationHistory{
+			{
+				previousName: "469_user_acquisition_attribution.sql",
+				checksum:     "8a4864e1428a5a0b47bbf5ce3f9981af3f7969e1fa22217d019157854fc18c89",
+			},
+		},
 	},
 	"324_user_debt.sql": {
 		previousName: "323_user_debt.sql",

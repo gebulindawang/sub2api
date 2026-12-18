@@ -8,7 +8,7 @@ import (
 )
 
 func TestUserAcquisitionMigrationIsAdditiveAndLeavesUnknownRowsUntouched(t *testing.T) {
-	raw, err := migrations.FS.ReadFile("490_user_acquisition_attribution.sql")
+	raw, err := migrations.FS.ReadFile("496_user_acquisition_attribution.sql")
 	require.NoError(t, err)
 	statement := string(raw)
 

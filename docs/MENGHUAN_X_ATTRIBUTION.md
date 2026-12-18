@@ -14,7 +14,7 @@
 ## 数据与入口
 
 仅新增一份迁移
-`backend/migrations/490_user_acquisition_attribution.sql`，在 `users` 上增加五个
+`backend/migrations/496_user_acquisition_attribution.sql`，在 `users` 上增加五个
 可空列：
 
 - `acquisition_source`
