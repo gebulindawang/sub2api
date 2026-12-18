@@ -58,6 +58,14 @@ func calculateGatewayRefundAmount(orderAmount, payAmount, refundAmount float64, 
 	if math.Abs(refundAmount-orderAmount) <= paymentAmountToleranceForCurrency(currency) {
 		return decimal.NewFromFloat(payAmount).Round(fractionDigits).InexactFloat64()
 	}
+	return calculateProportionalGatewayRefundAmount(orderAmount, payAmount, refundAmount, currency)
+}
+
+func calculateProportionalGatewayRefundAmount(orderAmount, payAmount, refundAmount float64, currency string) float64 {
+	if orderAmount <= 0 || payAmount <= 0 || refundAmount <= 0 {
+		return 0
+	}
+	fractionDigits := int32(payment.CurrencyMaxFractionDigits(currency))
 	return decimal.NewFromFloat(payAmount).
 		Mul(decimal.NewFromFloat(refundAmount)).
 		Div(decimal.NewFromFloat(orderAmount)).

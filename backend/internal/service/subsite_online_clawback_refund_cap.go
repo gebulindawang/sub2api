@@ -119,6 +119,13 @@ func deductOnlineClawbackFromRefundCap(ctx context.Context, exec PaymentSQLExecu
 	return out, nil
 }
 
+func refundAmountExceedsClawbackAdjustedCap(requestedAmount, remainingRefundable, remainingBeforeClawback float64, currency string) bool {
+	if remainingRefundable < remainingBeforeClawback {
+		return decimal.NewFromFloat(requestedAmount).Truncate(8).GreaterThan(decimal.NewFromFloat(remainingRefundable).Truncate(8))
+	}
+	return requestedAmount-remainingRefundable > paymentAmountToleranceForCurrency(currency)
+}
+
 // checkOrderOnlineClawbackRefundCap verifies inside a locked order transaction
 // that requestedAmount does not exceed (order.Amount - priorRefunded - onlineClawedBack).
 // Error copy is intentionally white-label neutral because end-user RequestRefund invokes it.
@@ -131,13 +138,12 @@ func checkOrderOnlineClawbackRefundCap(
 	if o == nil || o.ID <= 0 || o.OrderType != payment.OrderTypeBalance || requestedAmount <= 0 {
 		return nil
 	}
-	remaining := math.Max(0, o.Amount-priorRefunded)
-	remaining, err := deductOnlineClawbackFromRefundCap(ctx, exec, o.ID, remaining)
+	remainingBeforeClawback := math.Max(0, o.Amount-priorRefunded)
+	remaining, err := deductOnlineClawbackFromRefundCap(ctx, exec, o.ID, remainingBeforeClawback)
 	if err != nil {
 		return fmt.Errorf("check online balance clawback cap: %w", err)
 	}
-	tol := paymentAmountToleranceForCurrency(PaymentOrderCurrency(o))
-	if remaining <= 0 || requestedAmount-remaining > tol {
+	if remaining <= 0 || refundAmountExceedsClawbackAdjustedCap(requestedAmount, remaining, remainingBeforeClawback, PaymentOrderCurrency(o)) {
 		return infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund amount exceeds remaining refundable order amount")
 	}
 	return nil
@@ -150,13 +156,12 @@ func checkRefundPlanOnlineClawbackCapInTx(ctx context.Context, tx *dbent.Tx, p *
 	if tx == nil || p == nil || p.Order == nil || p.Order.OrderType != payment.OrderTypeBalance {
 		return nil
 	}
-	remaining := math.Max(0, p.Order.Amount-refundPlanPriorRefunded(p))
-	remaining, err := deductOnlineClawbackFromRefundCap(ctx, tx, p.OrderID, remaining)
+	remainingBeforeClawback := math.Max(0, p.Order.Amount-refundPlanPriorRefunded(p))
+	remaining, err := deductOnlineClawbackFromRefundCap(ctx, tx, p.OrderID, remainingBeforeClawback)
 	if err != nil {
 		return fmt.Errorf("check online balance clawback cap for refund execution: %w", err)
 	}
-	tol := paymentAmountToleranceForCurrency(PaymentOrderCurrency(p.Order))
-	if remaining <= 0 || p.RefundAmount-remaining > tol {
+	if remaining <= 0 || refundAmountExceedsClawbackAdjustedCap(p.RefundAmount, remaining, remainingBeforeClawback, PaymentOrderCurrency(p.Order)) {
 		return infraerrors.Conflict("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund amount exceeds remaining refundable order amount")
 	}
 	return nil

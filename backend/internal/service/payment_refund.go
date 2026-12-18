@@ -823,13 +823,12 @@ func (s *PaymentService) SubmitSubsiteRefundRequest(
 	if o.Status == OrderStatusPartiallyRefunded && o.RefundAmount > priorRefunded {
 		priorRefunded = o.RefundAmount
 	}
-	remainingRefundable := math.Max(0, o.Amount-priorRefunded)
-	remainingRefundable, err = deductOnlineClawbackFromRefundCap(txCtx, tx, orderID, remainingRefundable)
+	remainingBeforeClawback := math.Max(0, o.Amount-priorRefunded)
+	remainingRefundable, err := deductOnlineClawbackFromRefundCap(txCtx, tx, orderID, remainingBeforeClawback)
 	if err != nil {
 		return nil, infraerrors.InternalServer("REFUND_STATE_LOOKUP_FAILED", "failed to inspect balance clawback history").WithCause(err)
 	}
-	tol := paymentAmountToleranceForCurrency(currency)
-	if requestedAmount-remainingRefundable > tol {
+	if refundAmountExceedsClawbackAdjustedCap(requestedAmount, remainingRefundable, remainingBeforeClawback, currency) {
 		return nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDS_REMAINING", "refund request amount exceeds remaining refundable order amount")
 	}
 	if requestedAmount > remainingRefundable {

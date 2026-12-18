@@ -17,6 +17,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRefundAmountExceedsClawbackAdjustedCap(t *testing.T) {
+	for _, testCase := range []struct {
+		name                    string
+		requested               float64
+		remaining               float64
+		remainingBeforeClawback float64
+		wantExceeded            bool
+	}{
+		{name: "exact remaining", requested: 40, remaining: 40, remainingBeforeClawback: 100},
+		{name: "one cent after clawback", requested: 40.01, remaining: 40, remainingBeforeClawback: 100, wantExceeded: true},
+		{name: "smallest ledger unit after clawback", requested: 40.00000001, remaining: 40, remainingBeforeClawback: 100, wantExceeded: true},
+		{name: "legacy no clawback tolerance", requested: 40.01, remaining: 40, remainingBeforeClawback: 40},
+		{name: "legacy no clawback over tolerance", requested: 40.02, remaining: 40, remainingBeforeClawback: 40, wantExceeded: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			require.Equal(t, testCase.wantExceeded, refundAmountExceedsClawbackAdjustedCap(testCase.requested, testCase.remaining, testCase.remainingBeforeClawback, "CNY"))
+		})
+	}
+}
+
 func TestSubsiteOnlineClawbackRefundCap_BlocksDoubleRefundAcrossAllEntrypoints(t *testing.T) {
 	ctx := context.Background()
 	client := newPaymentConfigServiceTestClient(t)
@@ -119,6 +139,13 @@ func TestSubsiteOnlineClawbackRefundCap_BlocksDoubleRefundAcrossAllEntrypoints(t
 	require.Nil(t, early)
 	require.InDelta(t, 40.0, planAuto.RefundAmount, 1e-9)
 
+	_, _, err = svc.PrepareRefund(ctx, orderA.ID, 40.01, "one cent over cap", false, false)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDED", infraerrors.Reason(err))
+	_, err = svc.SubmitSubsiteRefundRequest(ctx, 7, 10, orderA.ID, 40.01, "one cent over cap", "idem-over-cent")
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDS_REMAINING", infraerrors.Reason(err))
+
 	// 1e. Subsite owner SubmitSubsiteRefundRequest for exact remaining $40 succeeds!
 	subReq, err := svc.SubmitSubsiteRefundRequest(ctx, 7, 10, orderA.ID, 40, "exact remaining", "idem-exact-40")
 	require.NoError(t, err)
@@ -140,6 +167,24 @@ func TestSubsiteOnlineClawbackRefundCap_BlocksDoubleRefundAcrossAllEntrypoints(t
 	require.Error(t, err)
 	require.Equal(t, "REFUND_AMOUNT_EXCEEDS_REMAINING", infraerrors.Reason(err))
 	require.Empty(t, prov.requests, "payment provider MUST NOT be invoked when concurrent online clawback exhausted cap")
+
+	orderC := createOrder("ONLINE-CAP-C", "sub2_online_cap_c", 40.01)
+	planC, earlyC, err := svc.PrepareRefund(ctx, orderC.ID, 40.01, "before one cent clawback", false, false)
+	require.NoError(t, err)
+	require.Nil(t, earlyC)
+	insertOnlineClawback(orderC.ID, 0.01)
+	_, err = svc.ExecuteRefund(ctx, planC)
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDS_REMAINING", infraerrors.Reason(err))
+	require.Empty(t, prov.requests)
+	err = svc.RequestRefund(ctx, orderC.ID, user.ID, "full after one cent clawback")
+	require.Error(t, err)
+	require.Equal(t, "REFUND_AMOUNT_EXCEEDS_REMAINING", infraerrors.Reason(err))
+	partial, earlyPartial, err := svc.PrepareRefund(ctx, orderC.ID, 0, "remaining after clawback", false, false)
+	require.NoError(t, err)
+	require.Nil(t, earlyPartial)
+	require.Equal(t, 40.0, partial.RefundAmount)
+	require.Equal(t, 40.0, partial.GatewayAmount)
 
 	// 3. Cumulative rebate reversal ratio combines settled online refunds + online clawbacks.
 	ratio, err := cumulativeOrderRebateReversalRatio(ctx, client, orderA.ID, 100, 40)
