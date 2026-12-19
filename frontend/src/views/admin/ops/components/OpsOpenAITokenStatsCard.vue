@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
+import { isReportCanceled } from '@/utils/adminReport'
+import { getViewCacheGeneration, isViewCacheGenerationCurrent } from '@/utils/viewCache'
 import Select from '@/components/common/Select.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
 import { opsAPI, type OpsOpenAITokenStatsResponse, type OpsOpenAITokenStatsTimeRange } from '@/api/admin/ops'
@@ -39,7 +41,7 @@ const items = computed(() => response.value?.items ?? [])
 const total = computed(() => response.value?.total ?? 0)
 const totalPages = computed(() => {
   if (viewMode.value !== 'pagination') return 1
-  const size = pageSize.value > 0 ? pageSize.value : 20
+  const size = response.value?.page_size || pageSize.value
   return Math.max(1, Math.ceil(total.value / size))
 })
 
@@ -96,32 +98,39 @@ function buildParams() {
   return params
 }
 
-async function loadData(silent = false) {
-  const isSilent = silent && response.value !== null
-  if (!isSilent) {
-    loading.value = true
+let active: AbortController | undefined
+onUnmounted(() => active?.abort())
+
+async function loadData(poll = false) {
+  if (poll && active) return
+  active?.abort()
+  const request = new AbortController()
+  active = request
+  const generation = getViewCacheGeneration()
+  const current = () => !request.signal.aborted && isViewCacheGenerationCurrent(generation)
+  if (!poll) {
+    response.value = null
     errorMessage.value = ''
   }
+  loading.value = true
   try {
-    let nextRes = await opsAPI.getOpenAITokenStats(buildParams())
-    // 防御：若 total 变化导致当前页超出最大页，则回退到末页并重新拉取一次。
-    const nextTotal = nextRes?.total ?? 0
-    const nextTotalPages = viewMode.value !== 'pagination' ? 1 : Math.max(1, Math.ceil(nextTotal / (pageSize.value > 0 ? pageSize.value : 20)))
-    if (viewMode.value === 'pagination' && page.value > nextTotalPages) {
-      page.value = nextTotalPages
-      nextRes = await opsAPI.getOpenAITokenStats(buildParams())
+    const nextRes = await opsAPI.getOpenAITokenStats(buildParams(), { signal: request.signal })
+    if (!current()) return
+    const lastPage = Math.max(1, Math.ceil(nextRes.total / (nextRes.page_size || pageSize.value)))
+    if (viewMode.value === 'pagination' && page.value > lastPage) {
+      page.value = lastPage
+      return
     }
-    if (!isSilent || JSON.stringify(response.value) !== JSON.stringify(nextRes)) {
-      response.value = nextRes
-    }
-  } catch (err: any) {
-    console.error('[OpsOpenAITokenStatsCard] Failed to load data', err)
-    if (!isSilent) {
-      response.value = null
-      errorMessage.value = err?.message || t('admin.ops.openaiTokenStats.failedToLoad')
+    response.value = nextRes
+    errorMessage.value = ''
+  } catch (error) {
+    if (current() && !isReportCanceled(error)) {
+      const message = (error as { message?: unknown } | null)?.message
+      errorMessage.value = typeof message === 'string' && message.trim() ? message : t('admin.ops.openaiTokenStats.failedToLoad')
     }
   } finally {
-    if (!isSilent) {
+    if (active === request) {
+      active = undefined
       loading.value = false
     }
   }
@@ -154,7 +163,7 @@ watch(
     }
 
     const filtersChanged = resetTriggerChanged || next[2] !== prev?.[2] || next[3] !== prev?.[3]
-    const isSilentPoll = Boolean(prev && next[7] !== prev[7] && !filtersChanged && response.value !== null)
+    const isSilentPoll = Boolean(prev && next[7] !== prev[7] && !filtersChanged)
     void loadData(isSilentPoll)
   },
   { immediate: true }
@@ -212,21 +221,23 @@ function onNextPage() {
       </div>
     </div>
 
-    <div v-if="errorMessage" class="mb-4 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-800/50 dark:bg-red-950/30 dark:text-red-300">
-      {{ errorMessage }}
+    <div v-if="errorMessage && (!loading || response)" :role="loading ? 'status' : 'alert'"
+      class="mb-4 rounded-xl border border-default px-3 py-2 text-xs" :class="loading ? 'text-muted' : 'text-error'">
+      {{ loading ? t('admin.ops.loadingText') : errorMessage }} <span v-if="response">{{ t('common.reportStale') }}</span>
+      <button v-if="!loading" type="button" class="ml-2 underline" @click="loadData(true)">{{ t('common.refresh') }}</button>
     </div>
 
-    <div v-if="loading" class="py-8 text-center text-sm text-muted">
+    <div v-if="loading && !response" class="py-8 text-center text-sm text-muted">
       {{ t('admin.ops.loadingText') }}
     </div>
 
     <EmptyState
-      v-else-if="items.length === 0"
+      v-else-if="response && items.length === 0"
       :title="t('common.noData')"
       :description="t('admin.ops.openaiTokenStats.empty')"
     />
 
-    <div v-else class="space-y-3">
+    <div v-else-if="response" class="space-y-3">
       <div class="overflow-hidden rounded-xl border border-default">
         <div class="max-h-[420px] overflow-auto overscroll-contain">
           <div v-if="!isDesktopViewport" class="divide-y divide-muted">

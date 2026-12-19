@@ -41,7 +41,7 @@ func TestSubsiteGroupToggleHistoryMigration(t *testing.T) {
 	require.Contains(t, sql, "GRANT SELECT, INSERT ON TABLE %I.subsite_group_toggle_history TO sub2api_app")
 	require.Contains(t, sql, "GRANT USAGE, SELECT ON SEQUENCE %I.subsite_group_toggle_history_id_seq TO sub2api_app")
 
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

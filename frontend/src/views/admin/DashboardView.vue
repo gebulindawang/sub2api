@@ -3,6 +3,7 @@
     <div class="signal-admin-dashboard flex min-w-0 flex-col gap-4 sm:gap-6">
       <DashboardToolbar
         ref="toolbarRef"
+        include-time
         v-model:startDate="startDate"
         v-model:endDate="endDate"
         :granularity="granularity"
@@ -45,7 +46,7 @@
       </div>
 
       <UAlert
-        v-else-if="dashboardError"
+        v-else-if="dashboardError && !stats"
         role="alert"
         color="error"
         variant="subtle"
@@ -61,6 +62,7 @@
       </UAlert>
 
       <template v-else-if="stats">
+        <ReportStatus :failed="dashboardError" :loading="loading" stale @retry="loadDashboardOverview(false, true)" />
         <!-- Active selected range indicator so mobile & desktop immediately reflect range switches above the fold -->
         <div
           v-if="rangeSelected"
@@ -386,66 +388,72 @@
           </div>
         </section>
 
-        <!-- Charts: trend first (HomeChart), then the model table, then the per-user trend -->
-        <DashboardChartCard
-          class="admin-trend-card"
-          :title="t('admin.dashboard.tokenUsageTrend')"
-          :value="showChartsLoading || chartsError ? '-' : formatTokens(trendTotalTokens)"
-        >
-          <template #subtitle>
-            <span class="tabular-nums">{{ formattedSelectedRange }}</span>
-          </template>
-          <div class="admin-chart-body px-2 pb-2 pt-4 sm:px-4">
-            <p v-if="chartsError" role="alert" class="py-12 text-center text-sm text-muted">
-              {{ t('admin.dashboard.failedToLoad') }}
-            </p>
-            <TokenUsageTrend v-else bare :trend-data="trendData" :loading="showChartsLoading" />
-          </div>
-        </DashboardChartCard>
-
-        <ModelDistributionChart
-          class="admin-model-card"
-          :model-stats="modelStats"
-          :enable-ranking-view="true"
-          :ranking-items="rankingItems"
-          :ranking-total-actual-cost="rankingTotalActualCost"
-          :ranking-total-requests="rankingTotalRequests"
-          :ranking-total-tokens="rankingTotalTokens"
-          :loading="showChartsLoading"
-          :model-stats-error="chartsError"
-          :ranking-loading="showRankingLoading"
-          :ranking-error="rankingError"
-          :start-date="startDate"
-          :end-date="endDate"
-          @ranking-click="goToUserUsage"
-        />
-
-        <!-- User Usage Trend (Top 12) -->
-        <DashboardChartCard
-          :title="`${t('admin.dashboard.recentUsage')} (Top 12)`"
-          :value="showUserTrendLoading || userTrendError ? '-' : formatTokens(userTrendTotalTokens)"
-        >
-          <template #subtitle>
-            <span class="tabular-nums">{{ formattedSelectedRange }}</span>
-          </template>
-          <div class="h-64 px-2 pb-2 pt-4 sm:px-4">
-            <div v-if="showUserTrendLoading" class="h-full w-full animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default" role="status" :aria-label="t('common.loading')"></div>
-            <p v-else-if="userTrendError" role="alert" class="flex h-full items-center justify-center text-sm text-muted">
-              {{ t('admin.dashboard.failedToLoad') }}
-            </p>
-            <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
-            <div v-else class="flex h-full items-center justify-center text-sm text-muted">
-              {{ t('admin.dashboard.noDataAvailable') }}
-            </div>
-          </div>
-        </DashboardChartCard>
       </template>
+
+      <ReportStatus v-if="hasChartsData" :failed="chartsError" :loading="chartsLoading" stale @retry="loadDashboardCharts(false, true)" />
+      <ReportStatus v-if="hasUserTrendData" :failed="userTrendError" :loading="userTrendLoading" stale @retry="loadUsersTrend(false, true)" />
+      <ReportStatus v-if="hasRankingData" :failed="rankingError" :loading="rankingLoading" stale @retry="loadUserSpendingRanking(false, true)" />
+      <!-- Charts: trend first (HomeChart), then the model table, then the per-user trend -->
+      <DashboardChartCard
+        class="admin-trend-card"
+        :title="t('admin.dashboard.tokenUsageTrend')"
+        :value="showChartsLoading || chartsError ? '-' : formatTokens(trendTotalTokens)"
+      >
+        <template #subtitle>
+          <span class="tabular-nums">{{ formattedSelectedRange }}</span>
+        </template>
+        <div class="admin-chart-body px-2 pb-2 pt-4 sm:px-4">
+          <p v-if="chartsError && !hasChartsData" role="alert" class="py-12 text-center text-sm text-muted">
+            {{ t('admin.dashboard.failedToLoad') }}
+          </p>
+          <TokenUsageTrend v-else bare :trend-data="trendData" :loading="showChartsLoading" />
+        </div>
+      </DashboardChartCard>
+
+      <ModelDistributionChart
+        class="admin-model-card"
+        :model-stats="modelStats"
+        :enable-ranking-view="true"
+        :ranking-items="rankingItems"
+        :ranking-total-actual-cost="rankingTotalActualCost"
+        :ranking-total-requests="rankingTotalRequests"
+        :ranking-total-tokens="rankingTotalTokens"
+        :loading="showChartsLoading"
+        :model-stats-error="chartsError && !hasChartsData"
+        :ranking-loading="showRankingLoading"
+        :ranking-error="rankingError && !hasRankingData"
+        :start-date="startDate"
+        :end-date="endDate"
+        @ranking-click="goToUserUsage"
+      />
+
+      <!-- User Usage Trend (Top 12) -->
+      <DashboardChartCard
+        :title="`${t('admin.dashboard.recentUsage')} (Top 12)`"
+        :value="showUserTrendLoading || userTrendError ? '-' : formatTokens(userTrendTotalTokens)"
+      >
+        <template #subtitle>
+          <span class="tabular-nums">{{ formattedSelectedRange }}</span>
+        </template>
+        <div class="h-64 px-2 pb-2 pt-4 sm:px-4">
+          <div v-if="showUserTrendLoading" class="h-full w-full animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default" role="status" :aria-label="t('common.loading')"></div>
+          <p v-else-if="userTrendError && !hasUserTrendData" role="alert" class="flex h-full items-center justify-center text-sm text-muted">
+            {{ t('admin.dashboard.failedToLoad') }}
+          </p>
+          <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
+          <div v-else class="flex h-full items-center justify-center text-sm text-muted">
+            {{ t('admin.dashboard.noDataAvailable') }}
+          </div>
+        </div>
+      </DashboardChartCard>
     </div>
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import ReportStatus from '@/components/common/ReportStatus.vue'
+import { isReportCanceled, lastDayRange } from '@/utils/adminReport'
 import { useI18n } from 'vue-i18n'
 import { RouterLink, useRouter } from 'vue-router'
 
@@ -520,24 +528,10 @@ interface AdminDashboardCache {
 
 const DASHBOARD_CACHE_KEY = 'admin:dashboard:init'
 
-// Helper function to format date in local timezone
-const formatLocalDate = (date: Date): string => {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
-}
-
-const getLast24HoursRangeDates = (): { start: string; end: string } => {
-  const end = new Date()
-  const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
-  return {
-    start: formatLocalDate(start),
-    end: formatLocalDate(end)
-  }
-}
-
 // Date range
 const toolbarRef = ref<InstanceType<typeof DashboardToolbar> | null>(null)
 const granularity = ref<'day' | 'hour'>('hour')
-const defaultRange = getLast24HoursRangeDates()
+const defaultRange = lastDayRange()
 const startDate = ref(defaultRange.start)
 const endDate = ref(defaultRange.end)
 const rangeSelected = ref(false)
@@ -632,18 +626,16 @@ const showInitialSkeleton = useDelayedLoading(loading, {
   delayMs: 180,
   hasData: () => Boolean(stats.value)
 })
-const showChartsLoading = useDelayedLoading(chartsLoading, {
-  delayMs: 180,
-  hasData: () => hasChartsData.value
-})
-const showUserTrendLoading = useDelayedLoading(userTrendLoading, {
-  delayMs: 180,
-  hasData: () => hasUserTrendData.value
-})
-const showRankingLoading = useDelayedLoading(rankingLoading, {
-  delayMs: 180,
-  hasData: () => hasRankingData.value
-})
+const showChartsLoading = computed(() => chartsLoading.value && !hasChartsData.value)
+const showUserTrendLoading = computed(() => userTrendLoading.value && !hasUserTrendData.value)
+const showRankingLoading = computed(() => rankingLoading.value && !hasRankingData.value)
+const reports = new Map<string, AbortController>()
+function startReport(key: string) {
+  reports.get(key)?.abort()
+  const request = new AbortController()
+  reports.set(key, request)
+  return request.signal
+}
 
 let overviewLoadSeq = 0
 let upstreamOverviewSeq = 0
@@ -1037,6 +1029,13 @@ const goToAccountsStatus = (status: string) => {
 }
 
 const invalidateChartSections = () => {
+  trendData.value = []
+  modelStats.value = []
+  userTrend.value = []
+  rankingItems.value = []
+  rankingTotalActualCost.value = 0
+  rankingTotalRequests.value = 0
+  rankingTotalTokens.value = 0
   hasChartsData.value = false
   hasUserTrendData.value = false
   hasRankingData.value = false
@@ -1084,7 +1083,7 @@ const resetToDefaultRange = () => {
   const resetRange = toolbarRef.value?.resetToPreset?.('last24Hours') ?? null
   const range = resetRange
     ? { start: resetRange.startDate, end: resetRange.endDate }
-    : getLast24HoursRangeDates()
+    : lastDayRange()
   startDate.value = range.start
   endDate.value = range.end
   granularity.value = 'hour'
@@ -1097,6 +1096,7 @@ const resetToDefaultRange = () => {
 // Load data
 const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
   const currentSeq = ++overviewLoadSeq
+  const signal = startReport('overviewLoadSeq')
   const cacheGen = getViewCacheGeneration()
   if (!silent || !stats.value) {
     loading.value = true
@@ -1104,6 +1104,7 @@ const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
   dashboardError.value = false
   try {
     const response = await adminAPI.dashboard.getSnapshotV2({
+      signal,
       include_stats: true,
       include_trend: false,
       include_model_stats: false,
@@ -1117,10 +1118,9 @@ const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
     persistDashboardCache(cacheGen, { stats: response.stats })
     return true
   } catch (error) {
+    if (isReportCanceled(error)) return false
     if (currentSeq === overviewLoadSeq && isViewCacheGenerationCurrent(cacheGen)) {
-      if (!stats.value) {
-        dashboardError.value = true
-      }
+      dashboardError.value = true
       console.error('Error loading dashboard overview:', error)
     }
     return false
@@ -1131,6 +1131,7 @@ const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
 
 const loadDashboardCharts = async (silent = false, forceRefresh = false) => {
   const currentSeq = ++chartLoadSeq
+  const signal = startReport('chartLoadSeq')
   const cacheGen = getViewCacheGeneration()
   const reqStartDate = startDate.value
   const reqEndDate = endDate.value
@@ -1142,6 +1143,7 @@ const loadDashboardCharts = async (silent = false, forceRefresh = false) => {
   chartsError.value = false
   try {
     const response = await adminAPI.dashboard.getSnapshotV2({
+      signal,
       start_date: reqStartDate,
       end_date: reqEndDate,
       granularity: reqGranularity,
@@ -1162,12 +1164,9 @@ const loadDashboardCharts = async (silent = false, forceRefresh = false) => {
       requestRangeKey
     )
   } catch (error) {
+    if (isReportCanceled(error)) return false
     if (currentSeq !== chartLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    if (!silent || !hasChartsData.value) {
-      chartsError.value = true
-      trendData.value = []
-      modelStats.value = []
-    }
+    chartsError.value = true
     console.error('Error loading dashboard charts:', error)
   } finally {
     if (currentSeq === chartLoadSeq) chartsLoading.value = false
@@ -1176,6 +1175,7 @@ const loadDashboardCharts = async (silent = false, forceRefresh = false) => {
 
 const loadUsersTrend = async (silent = false, forceRefresh = false) => {
   const currentSeq = ++usersTrendLoadSeq
+  const signal = startReport('usersTrendLoadSeq')
   const cacheGen = getViewCacheGeneration()
   const reqStartDate = startDate.value
   const reqEndDate = endDate.value
@@ -1187,6 +1187,7 @@ const loadUsersTrend = async (silent = false, forceRefresh = false) => {
   userTrendError.value = false
   try {
     const response = await adminAPI.dashboard.getUserUsageTrend({
+      signal,
       start_date: reqStartDate,
       end_date: reqEndDate,
       granularity: reqGranularity,
@@ -1198,12 +1199,10 @@ const loadUsersTrend = async (silent = false, forceRefresh = false) => {
     hasUserTrendData.value = true
     persistDashboardCache(cacheGen, { userTrend: userTrend.value }, requestRangeKey)
   } catch (error) {
+    if (isReportCanceled(error)) return false
     if (currentSeq !== usersTrendLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     console.error('Error loading users trend:', error)
-    if (!silent || !hasUserTrendData.value) {
-      userTrendError.value = true
-      userTrend.value = []
-    }
+    userTrendError.value = true
   } finally {
     if (currentSeq === usersTrendLoadSeq) {
       userTrendLoading.value = false
@@ -1213,6 +1212,7 @@ const loadUsersTrend = async (silent = false, forceRefresh = false) => {
 
 const loadUserSpendingRanking = async (silent = false, forceRefresh = false) => {
   const currentSeq = ++rankingLoadSeq
+  const signal = startReport('rankingLoadSeq')
   const cacheGen = getViewCacheGeneration()
   const reqStartDate = startDate.value
   const reqEndDate = endDate.value
@@ -1223,6 +1223,7 @@ const loadUserSpendingRanking = async (silent = false, forceRefresh = false) => 
   rankingError.value = false
   try {
     const response = await adminAPI.dashboard.getUserSpendingRanking({
+      signal,
       start_date: reqStartDate,
       end_date: reqEndDate,
       limit: rankingLimit,
@@ -1247,15 +1248,10 @@ const loadUserSpendingRanking = async (silent = false, forceRefresh = false) => 
       requestRangeKey
     )
   } catch (error) {
+    if (isReportCanceled(error)) return false
     if (currentSeq !== rankingLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     console.error('Error loading user spending ranking:', error)
-    if (!silent || !hasRankingData.value) {
-      rankingItems.value = []
-      rankingTotalActualCost.value = 0
-      rankingTotalRequests.value = 0
-      rankingTotalTokens.value = 0
-      rankingError.value = true
-    }
+    rankingError.value = true
   } finally {
     if (currentSeq === rankingLoadSeq) {
       rankingLoading.value = false
@@ -1264,10 +1260,7 @@ const loadUserSpendingRanking = async (silent = false, forceRefresh = false) => 
 }
 
 const loadDashboardStats = async (silent = false, forceRefresh = false) => {
-  const initialChartSeq = chartLoadSeq
-  if (await loadDashboardOverview(silent, forceRefresh) && initialChartSeq === chartLoadSeq) {
-    await loadChartData(silent, forceRefresh)
-  }
+  await Promise.all([loadDashboardOverview(silent, forceRefresh), loadChartData(silent, forceRefresh)])
 }
 
 const loadChartData = async (silent = false, forceRefresh = false) => {
@@ -1305,6 +1298,15 @@ const onRefresh = async () => {
     manualRefreshing.value = false
   }
 }
+
+onUnmounted(() => {
+  for (const request of reports.values()) request.abort()
+  overviewLoadSeq++
+  chartLoadSeq++
+  usersTrendLoadSeq++
+  rankingLoadSeq++
+  upstreamOverviewSeq++
+})
 
 onMounted(() => {
   void refreshBatchImageAccess()

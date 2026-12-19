@@ -29,10 +29,18 @@ func formatUsageStatsCacheTime(t time.Time, bucket time.Duration) string {
 	return t.UTC().Truncate(bucket).Format(time.RFC3339)
 }
 
+func usageFilterTimeKey(start, end time.Time, exact bool) (string, string) {
+	if exact {
+		return start.UTC().Format(time.RFC3339Nano), end.UTC().Format(time.RFC3339Nano)
+	}
+	bucket := usageStatsCacheTimeBucket(start, end)
+	return formatUsageStatsCacheTime(start, bucket), formatUsageStatsCacheTime(end, bucket)
+}
+
 func usageFiltersFingerprintNormalized(filters UsageLogFilters, startHint, endHint time.Time) *usageFiltersFingerprint {
 	fp := usageFiltersFingerprintOf(filters)
-	if fp == nil {
-		return nil
+	if fp == nil || filters.ExactWindow {
+		return fp
 	}
 	start := startHint
 	end := endHint
@@ -156,27 +164,24 @@ func (r *usageLogRepository) getUserUsageTrendRaw(ctx context.Context, startTime
 			FROM usage_logs
 			WHERE created_at >= $1 AND created_at < $2
 			GROUP BY user_id
-			ORDER BY SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens) DESC
+			ORDER BY SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens) DESC, user_id
 			LIMIT $3
+		), buckets AS (
+			SELECT DATE_TRUNC('%s', u.created_at::timestamp) AS bucket, u.user_id,
+				COUNT(*) AS requests,
+				SUM(u.input_tokens::bigint + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens) AS tokens,
+				SUM(u.total_cost) AS cost, SUM(u.actual_cost) AS actual_cost
+			FROM usage_logs u JOIN top_users USING (user_id)
+			WHERE u.created_at >= $1 AND u.created_at < $2
+			GROUP BY bucket, u.user_id
 		)
-		SELECT
-			TO_CHAR(u.created_at, '%s') as date,
-			u.user_id,
-			COALESCE(us.email, '') as email,
-			COALESCE(us.username, '') as username,
-			COUNT(*) as requests,
-			COALESCE(SUM(u.input_tokens + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens), 0) as tokens,
-			COALESCE(SUM(u.total_cost), 0) as cost,
-			COALESCE(SUM(u.actual_cost), 0) as actual_cost
-		FROM usage_logs u
-		LEFT JOIN users us ON u.user_id = us.id
-		WHERE u.user_id IN (SELECT user_id FROM top_users)
-		  AND u.created_at >= $4 AND u.created_at < $5
-		GROUP BY date, u.user_id, us.email, us.username
-		ORDER BY date ASC, tokens DESC
-	`, dateFormat)
+		SELECT TO_CHAR(b.bucket, '%s') AS date, b.user_id, COALESCE(us.email, ''), COALESCE(us.username, ''),
+			b.requests, b.tokens, b.cost, b.actual_cost
+		FROM buckets b LEFT JOIN users us ON b.user_id = us.id
+		ORDER BY date, b.tokens DESC, b.user_id
+	`, usageGranularityKey(granularity), dateFormat)
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit, startTime, endTime)
+	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -212,45 +217,25 @@ func (r *usageLogRepository) getUserSpendingRankingRaw(ctx context.Context, star
 
 	query := `
 		WITH user_spend AS (
-			SELECT
-				u.user_id,
-				COALESCE(us.email, '') as email,
-				COALESCE(us.username, '') as username,
-				COALESCE(SUM(u.actual_cost), 0) as actual_cost,
-				COUNT(*) as requests,
-				COALESCE(SUM(u.input_tokens + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens), 0) as tokens
-			FROM usage_logs u
-			LEFT JOIN users us ON u.user_id = us.id
-			WHERE u.created_at >= $1 AND u.created_at < $2
-			GROUP BY u.user_id, us.email, us.username
-		),
-		ranked AS (
-			SELECT
-				user_id,
-				email,
-				username,
-				actual_cost,
-				requests,
-				tokens,
-				COALESCE(SUM(actual_cost) OVER (), 0) as total_actual_cost,
-				COALESCE(SUM(requests) OVER (), 0) as total_requests,
-				COALESCE(SUM(tokens) OVER (), 0) as total_tokens
+			SELECT user_id, SUM(actual_cost) AS actual_cost, COUNT(*) AS requests,
+				SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens) AS tokens
+			FROM usage_logs
+			WHERE created_at >= $1 AND created_at < $2
+			GROUP BY user_id
+		), ranked AS (
+			SELECT user_id, actual_cost, requests, tokens,
+				SUM(actual_cost) OVER () AS total_actual_cost,
+				SUM(requests) OVER () AS total_requests,
+				SUM(tokens) OVER () AS total_tokens
 			FROM user_spend
 			ORDER BY actual_cost DESC, tokens DESC, user_id ASC
 			LIMIT $3
 		)
-		SELECT
-			user_id,
-			email,
-			username,
-			actual_cost,
-			requests,
-			tokens,
-			total_actual_cost,
-			total_requests,
-			total_tokens
-		FROM ranked
-		ORDER BY actual_cost DESC, tokens DESC, user_id ASC
+		SELECT ranked.user_id, COALESCE(us.email, ''), COALESCE(us.username, ''),
+			ranked.actual_cost, ranked.requests, ranked.tokens,
+			ranked.total_actual_cost, ranked.total_requests, ranked.total_tokens
+		FROM ranked LEFT JOIN users us ON us.id = ranked.user_id
+		ORDER BY ranked.actual_cost DESC, ranked.tokens DESC, ranked.user_id ASC
 	`
 
 	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
@@ -566,10 +551,10 @@ func (r *usageLogRepository) getUsageTrendWithFiltersResolved(ctx context.Contex
 
 func (r *usageLogRepository) GetUsageTrendWithUsageFilters(ctx context.Context, startTime, endTime time.Time, granularity string, filters UsageLogFilters) (results []TrendDataPoint, err error) {
 	filters = r.resolvePersonalOnlyFilter(ctx, filters)
-	bucket := usageStatsCacheTimeBucket(startTime, endTime)
+	startKey, endKey := usageFilterTimeKey(startTime, endTime, filters.ExactWindow)
 	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
 		Query: "usage_trend_usage_filters", Timezone: resolveUsageStatsTimezone(),
-		Start: formatUsageStatsCacheTime(startTime, bucket), End: formatUsageStatsCacheTime(endTime, bucket),
+		Start: startKey, End: endKey,
 		Extra: usageGranularityKey(granularity), Filters: usageFiltersFingerprintNormalized(filters, startTime, endTime),
 	}, func(ctx context.Context) ([]TrendDataPoint, error) {
 		if r.rollupReadEnabled.Load() {
@@ -693,7 +678,7 @@ func (r *usageLogRepository) getUsageTrendRawWithParams(ctx context.Context, sta
 
 	query := fmt.Sprintf(`
 		SELECT
-			TO_CHAR(created_at, '%s') as date,
+			DATE_TRUNC('%s', created_at::timestamp) AS date,
 			COUNT(*) as requests,
 			COALESCE(SUM(input_tokens), 0) as input_tokens,
 			COALESCE(SUM(output_tokens), 0) as output_tokens,
@@ -704,7 +689,7 @@ func (r *usageLogRepository) getUsageTrendRawWithParams(ctx context.Context, sta
 			COALESCE(SUM(actual_cost), 0) as actual_cost
 		FROM usage_logs
 		WHERE created_at >= $1 AND created_at < $2
-	`, dateFormat)
+	`, usageGranularityKey(granularity))
 
 	query, args, empty, err := r.appendUsageLogTeamFilterConditions(ctx, query, []any{startTime, endTime}, params)
 	if err != nil {
@@ -713,7 +698,10 @@ func (r *usageLogRepository) getUsageTrendRawWithParams(ctx context.Context, sta
 	if empty {
 		return []TrendDataPoint{}, nil
 	}
-	query += " GROUP BY date ORDER BY date ASC"
+	query = fmt.Sprintf(`
+		SELECT TO_CHAR(date, '%s'), requests, input_tokens, output_tokens, cache_creation_tokens,
+			cache_read_tokens, total_tokens, cost, actual_cost
+		FROM (%s GROUP BY date) buckets ORDER BY date ASC`, dateFormat, query)
 
 	return r.queryTrendDataPoints(ctx, query, args...)
 }
@@ -835,7 +823,7 @@ func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.C
 		startKey := p.start.UTC().Format(time.RFC3339)
 		endKey := p.end.UTC().Format(time.RFC3339)
 		fingerprint := usageFiltersFingerprintOf(filters)
-		if filters.APIKeyID == 0 {
+		if filters.APIKeyID == 0 && !filters.ExactWindow {
 			bucket := usageStatsCacheTimeBucket(p.start, p.end)
 			startKey = formatUsageStatsCacheTime(p.start, bucket)
 			endKey = formatUsageStatsCacheTime(p.end, bucket)
@@ -869,7 +857,7 @@ func (r *usageLogRepository) getModelStatsWithUsageFiltersBySourceResolved(ctx c
 			return stats, nil
 		}
 	}
-	if filters.SelfOperatedSubsiteID > 0 {
+	if filters.SelfOperatedSubsiteID > 0 || (filters.Model != "" && filters.ModelFilterSource != "") {
 		return r.getModelStatsWithParams(ctx, startTime, endTime, source, filters.OmitAccountCost, usageTeamQueryFilterParams{
 			resolveSubsiteStrict:  true,
 			userSubsiteID:         filters.UserSubsiteID,
@@ -881,6 +869,7 @@ func (r *usageLogRepository) getModelStatsWithUsageFiltersBySourceResolved(ctx c
 			accountID:             filters.AccountID,
 			groupID:               filters.GroupID,
 			model:                 filters.Model,
+			modelSource:           filters.ModelFilterSource,
 			requestType:           filters.RequestType,
 			stream:                filters.Stream,
 			billingType:           filters.BillingType,
@@ -926,7 +915,9 @@ func (r *usageLogRepository) getModelStatsWithParams(ctx context.Context, startT
 		accountCostExpr = "0::double precision as account_cost"
 	}
 	modelExpr := resolveModelDimensionExpression(source)
-	params.explicitModelExpr = modelExpr
+	if params.modelSource == "" {
+		params.explicitModelExpr = modelExpr
+	}
 
 	query := fmt.Sprintf(`
 		SELECT
@@ -986,12 +977,12 @@ func (r *usageLogRepository) GetGroupStatsWithFilters(ctx context.Context, start
 
 func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, startTime, endTime time.Time, filters UsageLogFilters) (results []usagestats.GroupStat, err error) {
 	filters = r.resolvePersonalOnlyFilter(ctx, filters)
-	bucket := usageStatsCacheTimeBucket(startTime, endTime)
+	startKey, endKey := usageFilterTimeKey(startTime, endTime, filters.ExactWindow)
 	// Cached like the other usage-page aggregates (60 s, one shared load per key): switching a filter back and
 	// forth, or two tabs, must not run the same aggregate again.
 	return loadUsageStatsCached(r.statsCache, ctx, usageStatsCacheKey{
 		Query: "group_stats_usage_filters",
-		Start: formatUsageStatsCacheTime(startTime, bucket), End: formatUsageStatsCacheTime(endTime, bucket),
+		Start: startKey, End: endKey,
 		Filters: usageFiltersFingerprintNormalized(filters, startTime, endTime),
 	}, func(ctx context.Context) ([]usagestats.GroupStat, error) {
 		if r.rollupReadEnabled.Load() {

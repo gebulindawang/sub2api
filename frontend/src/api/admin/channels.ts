@@ -176,8 +176,8 @@ export async function list(
 /**
  * Get channel by ID
  */
-export async function getById(id: number): Promise<Channel> {
-  const { data } = await apiClient.get<Channel>(`/admin/channels/${id}`)
+export async function getById(id: number, options?: { signal?: AbortSignal }): Promise<Channel> {
+  const { data } = await apiClient.get<Channel>(`/admin/channels/${id}`, { signal: options?.signal })
   return data
 }
 

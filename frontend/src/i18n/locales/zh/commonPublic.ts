@@ -1,5 +1,7 @@
 export default {
   common: {
+    reportFailed: '统计加载失败',
+    reportStale: '显示上次成功的结果',
     loading: '加载中...',
     submitting: '提交中...',
     justNow: '刚刚',
@@ -176,6 +178,7 @@ export default {
     affiliateInviteRecords: '邀请记录',
     affiliateRebateRecords: '返利记录',
     affiliateTransferRecords: '提取记录',
+    affiliateWithdrawals: '返利提现',
     teams: '团队协作',
     teamManagement: '团队管理',
     profile: '个人资料',

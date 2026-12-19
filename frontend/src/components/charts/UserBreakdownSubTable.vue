@@ -1,6 +1,7 @@
 <template>
   <div class="bg-elevated/40">
-    <div v-if="loading" class="flex items-center justify-center py-3">
+    <ReportStatus v-if="failed" :failed="true" class="justify-center" @retry="$emit('retry')" />
+    <div v-else-if="loading" class="flex items-center justify-center py-3">
       <LoadingSpinner />
     </div>
     <div v-else-if="items.length === 0" class="py-2 text-center text-xs text-dimmed">
@@ -26,6 +27,7 @@
 import { computed, h } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TableColumn } from '@nuxt/ui'
+import ReportStatus from '@/components/common/ReportStatus.vue'
 import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import type { UserBreakdownItem } from '@/types'
 
@@ -33,12 +35,15 @@ const { t } = useI18n()
 
 const props = withDefaults(defineProps<{
   items: UserBreakdownItem[]
+  failed?: boolean
   loading?: boolean
   showAccountCost?: boolean
 }>(), {
   loading: false,
   showAccountCost: true,
 })
+
+defineEmits<{ retry: [] }>()
 
 const showAccountCost = computed(() => props.showAccountCost)
 

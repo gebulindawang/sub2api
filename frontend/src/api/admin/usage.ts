@@ -182,7 +182,8 @@ export async function list(
  * @param params - Query parameters for filtering
  * @returns Usage statistics
  */
-export async function getStats(params: {
+export async function getStats({ signal, ...params }: {
+  signal?: AbortSignal
   user_id?: number
   api_key_id?: number
   account_id?: number
@@ -199,7 +200,7 @@ export async function getStats(params: {
   nocache?: number
 }): Promise<AdminUsageStatsResponse> {
   const { data } = await apiClient.get<AdminUsageStatsResponse>('/admin/usage/stats', {
-    params
+    signal, params
   })
   return data
 }

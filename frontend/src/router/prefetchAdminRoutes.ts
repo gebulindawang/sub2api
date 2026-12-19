@@ -8,6 +8,7 @@ import { opsAPI, type OpsQueryMode } from '@/api/admin/ops'
 import { adminPaymentAPI } from '@/api/admin/payment'
 import { adminInvoicesAPI } from '@/api/admin/invoices'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import { lastDayRange } from '@/utils/adminReport'
 
 let registered = false
 
@@ -127,16 +128,6 @@ function shouldPrefetchAccountSchedulerScore(): boolean {
   return false
 }
 
-function formatLocalDateTime(d: Date): string {
-  const year = d.getFullYear()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  const time = [d.getHours(), d.getMinutes(), d.getSeconds()]
-    .map((value) => String(value).padStart(2, '0'))
-    .join(':')
-  return `${year}-${month}-${day}T${time}`
-}
-
 function normalizeOpsQueryMode(value: string | undefined): OpsQueryMode {
   if (value === 'raw' || value === 'preagg') return value
   return 'auto'
@@ -254,15 +245,14 @@ export function registerAdminRoutePrefetchers(): void {
     const authStore = useAuthStore()
     if (!authStore.isAuthenticated || !authStore.isAdmin) return
     const pageSize = getPersistedPageSize()
-    const end = new Date()
-    const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
+    const { start, end } = lastDayRange()
     await prefetchViewCache('admin:usage:init', async () => {
       const response = await adminAPI.usage.list({
         page: 1,
         page_size: pageSize,
         exact_total: false,
-        start_date: formatLocalDateTime(start),
-        end_date: formatLocalDateTime(end),
+        start_date: start,
+        end_date: end,
         sort_by: 'created_at',
         sort_order: 'desc',
         include_inflight: false,
@@ -271,6 +261,8 @@ export function registerAdminRoutePrefetchers(): void {
         logs: response.items || [],
         total: response.total || 0,
         pageSize,
+        startDate: start,
+        endDate: end,
       }
     })
   })

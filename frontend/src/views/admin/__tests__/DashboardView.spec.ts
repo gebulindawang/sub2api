@@ -69,12 +69,6 @@ vi.mock('vue-i18n', async () => {
   }
 })
 
-const formatLocalDate = (date: Date): string => {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
 
 const createDashboardStats = (): DashboardStats => ({
   total_users: 0,
@@ -179,8 +173,10 @@ describe('admin DashboardView', () => {
 
     await flushPromises()
 
-    const now = new Date()
-    const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000)
+    const range = getSnapshotV2.mock.calls[1][0]
+    expect(range.start_date).toMatch(/T\d{2}:\d{2}:\d{2}$/)
+    expect(new Date(range.end_date).getTime() - new Date(range.start_date).getTime()).toBe(86400000)
+    expect(Math.abs(Date.now() - new Date(range.end_date).getTime())).toBeLessThan(5000)
 
     expect(getSnapshotV2).toHaveBeenCalledTimes(2)
     expect(getSnapshotV2).toHaveBeenNthCalledWith(1, expect.objectContaining({
@@ -190,8 +186,8 @@ describe('admin DashboardView', () => {
     }))
     expect(getSnapshotV2).toHaveBeenNthCalledWith(2, expect.objectContaining({
       include_stats: false,
-      start_date: formatLocalDate(yesterday),
-      end_date: formatLocalDate(now),
+      start_date: range.start_date,
+      end_date: range.end_date,
       granularity: 'hour'
     }))
   })

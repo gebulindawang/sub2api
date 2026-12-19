@@ -905,6 +905,8 @@ export default {
     errors: {
       time: '时间', model: '模型', endpoint: '端点', status: '状态码',
       category: '分类', platform: '平台', message: '错误信息',
+      requestId: '请求 ID', duration: '响应时间',
+      retryAttemptBadge: '第 {index}/{total} 次',
       keyName: 'Key 名称', keyDeleted: '已删除', allKeys: '全部 Key',
       modelPlaceholder: '搜索模型', allCategories: '全部分类', allStatuses: '全部状态码',
       empty: '暂无错误请求', failedToLoad: '加载错误请求失败',
@@ -917,7 +919,15 @@ export default {
         client_disconnected: '用户主动断开',
       },
       detail: {
-        title: '错误请求详情',
+        title: '日志详情',
+        errorBadge: '错误',
+        token: '令牌',
+        group: '分组',
+        ipAddress: 'IP 地址',
+        content: '内容',
+        copy: '复制',
+        copied: '已复制',
+        attempt: '重试次序',
         responseBody: '响应内容',
         upstreamStatus: '服务状态码',
         loadFailed: '加载详情失败，请稍后重试',
@@ -1180,7 +1190,25 @@ export default {
       availableQuota: '可转返利额度',
       frozenQuota: '冻结中',
       frozenQuotaHint: '新产生的返利正在冻结期中',
-      totalQuota: '历史返利额度'
+      totalQuota: '历史返利额度',
+      pendingWithdrawal: '提现审核中',
+      minWithdrawalHint: '最低提现 {amount}',
+      totalWithdrawnHint: '累计已提现 {amount}',
+      ratePill: '返利比例 {rate}%',
+      invitedPill: '已邀请 {count} 人'
+    },
+    wallet: {
+      title: '返利钱包与操作',
+      description: '可将当前可用返利余额申请提现，或一键转入账户余额用于消费',
+      applyWithdrawal: '申请提现',
+      transferToBalance: '转入账户余额',
+      debtAlertTitle: '当前存在待抵扣欠款 {amount}，暂不可发起提现',
+      debtAlertDescription: '请先结清欠款或等待后续入账抵扣清零后再发起新的提现申请。'
+    },
+    legacyWithdrawals: {
+      toggleShow: '查看历史待处理提现 ({count})',
+      toggleHide: '收起历史待处理提现',
+      hint: '以下为钱包合并前提交的历史提现申请，可查看状态或撤销待审核记录。'
     },
     transfer: {
       title: '返利额度转余额',
@@ -1192,7 +1220,8 @@ export default {
     },
     tabs: {
       records: '返利明细',
-      invitees: '邀请记录'
+      invitees: '邀请记录',
+      withdrawals: '提现与收款'
     },
     records: {
       title: '返利明细',
@@ -1286,7 +1315,7 @@ export default {
       line1: '将邀请码或邀请链接分享给新用户。',
       line2: '被邀请用户充值后，你可获得 {rate} 的返利额度。',
       line3: '返利额度可随时转入账户余额。',
-      line4: '新产生的返利需要经过冻结期后才能提现。',
+      line4: '新产生的返利需要经过冻结期后解冻为可用额度。',
       line5: '仅在线充值订单产生邀请返利（赠金码与人工划转不参与）；若被邀请人订单退款，对应返利将按比例回冲。'
     }
   },

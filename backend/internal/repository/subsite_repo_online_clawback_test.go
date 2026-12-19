@@ -192,9 +192,9 @@ func TestSubsiteRepoOnlineClawback_BalanceAtomic_Tier1aTier1bTier2AndRebateRever
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 		WithArgs(int64(101)).
 		WillReturnRows(sqlmock.NewRows([]string{"inviter_id"}).AddRow(int64(55)))
-	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l\s+JOIN payment_orders po ON po\.id = l\.source_order_id`).
+	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l\s+JOIN payment_orders po ON po\.id = l\.source_order_id`).
 		WithArgs(int64(7), int64(101)).
-		WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(55)))
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}).AddRow(int64(55), nil))
 
 	// Advisory lock on owner
 	mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
@@ -205,11 +205,21 @@ func TestSubsiteRepoOnlineClawback_BalanceAtomic_Tier1aTier1bTier2AndRebateRever
 		WithArgs(int64(7)).
 		WillReturnRows(sqlmock.NewRows([]string{"allow_online_balance_clawback"}).AddRow(true))
 
-	// Lock 0: user_affiliates(ASC: [10, 55]) FOR UPDATE
+	// L1: subsites(SHARE) for active/suspended owners among [10, 55]
+	mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)\s+AND status IN \('active', 'suspended', 'pending'\)\s+ORDER BY id ASC\s+FOR SHARE`).
+		WithArgs(pq.Array([]int64{10, 55})).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
+
+	// L2: user_affiliates(ASC: [10, 55]) FOR UPDATE
 	mock.ExpectQuery(`(?s)SELECT user_id, aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision\s+FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)\s+ORDER BY user_id ASC\s+FOR UPDATE`).
 		WithArgs(pq.Array([]int64{10, 55})).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "aff_quota", "aff_frozen_quota", "aff_history_quota"}).
 			AddRow(int64(55), 1.0, 1.0, 10.0))
+
+	// L3: prelock frozen affiliate commission ledger rows BEFORE L4 subsite_wallets
+	mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'\s+ORDER BY id ASC\s+FOR UPDATE`).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 
 	// Lock 1: subsite_wallets
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
@@ -270,19 +280,19 @@ func TestSubsiteRepoOnlineClawback_BalanceAtomic_Tier1aTier1bTier2AndRebateRever
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(999)))
 
 	// Batch accrual owner lookup + in-tx online rebate reversal for payment_order #501 (inviter=55)
-	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger\s+WHERE source_order_id = ANY\(\$1\) AND action = 'accrue'`).
+	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger\s+WHERE source_order_id = ANY\(\$1\) AND action = 'accrue'`).
 		WithArgs(pq.Array([]int64{501})).
-		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"}).AddRow(int64(501), int64(55), int64(101)))
+		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"}).AddRow(int64(501), int64(55), int64(101), nil))
 	mock.ExpectQuery(`(?s)SELECT aff_quota::double precision, aff_frozen_quota::double precision, aff_history_quota::double precision\s+FROM user_affiliates\s+WHERE user_id = \$1`).
 		WithArgs(int64(55)).
 		WillReturnRows(sqlmock.NewRows([]string{"aff_quota", "aff_frozen_quota", "aff_history_quota"}).AddRow(1.0, 1.0, 10.0))
 	mock.ExpectQuery(`(?s)WITH matured_rows AS`).
 		WithArgs(int64(55)).
 		WillReturnRows(sqlmock.NewRows([]string{"net_matured"}).AddRow(0.0))
-	mock.ExpectQuery(`(?s)SELECT amount::double precision,\s+\(frozen_until IS NOT NULL\),.*FROM user_affiliate_ledger\s+WHERE source_order_id = \$1 AND user_id = \$2 AND action = 'accrue'`).
+	mock.ExpectQuery(`(?s)SELECT id,\s+amount::double precision,\s+\(frozen_until IS NOT NULL\),.*FROM user_affiliate_ledger\s+WHERE source_order_id = \$1 AND user_id = \$2 AND action = 'accrue'`).
 		WithArgs(int64(501), int64(55)).
-		WillReturnRows(sqlmock.NewRows([]string{"amount", "is_frozen", "subsite_id", "comm", "bal"}).
-			AddRow(10.0, true, int64(7), "4.00000000", "2.00000000"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "is_frozen", "subsite_id", "wallet_target", "wallet_subsite_id", "comm", "bal"}).
+			AddRow(int64(50101), 10.0, true, int64(7), "affiliate", nil, "4.00000000", "2.00000000"))
 	mock.ExpectQuery(`(?s)SELECT COALESCE\(SUM\(ABS\(amount\)\), 0\)::double precision.*FROM user_affiliate_ledger\s+WHERE source_order_id = \$1 AND user_id = \$2 AND action = 'refund_reversal'`).
 		WithArgs(int64(501), int64(55)).
 		WillReturnRows(sqlmock.NewRows([]string{"rev", "comm", "bal"}).AddRow(7.0, "2.80000000", "1.40000000"))
@@ -368,14 +378,18 @@ func TestSubsiteRepoOnlineClawback_RetriesOnceWhenNewInviterAppearsBeforeLock(t 
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 		WithArgs(int64(101)).WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}))
 	mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 		WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+	mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+		WithArgs(pq.Array([]int64{10})).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 	mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 		WithArgs(pq.Array([]int64{10})).WillReturnRows(sqlmock.NewRows([]string{"user_id", "q", "f", "h"}))
+	mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -415,9 +429,9 @@ func TestSubsiteRepoOnlineClawback_RetriesOnceWhenNewInviterAppearsBeforeLock(t 
 		WithArgs("30.00000000", int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`(?s)INSERT INTO subsite_offline_clawbacks.*RETURNING id`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(1001)))
-	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger`).
+	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger`).
 		WithArgs(pq.Array([]int64{601})).
-		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"}).AddRow(int64(601), int64(88), int64(101)))
+		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"}).AddRow(int64(601), int64(88), int64(101), nil))
 	mock.ExpectRollback()
 
 	// Attempt 1: now includes extraInviterID=88 in canonical ASC lock order [10, 88] and [10, 88, 101]!
@@ -426,15 +440,19 @@ func TestSubsiteRepoOnlineClawback_RetriesOnceWhenNewInviterAppearsBeforeLock(t 
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 		WithArgs(int64(101)).WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}))
 	mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 		WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+	mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+		WithArgs(pq.Array([]int64{10, 88})).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 	mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 		WithArgs(pq.Array([]int64{10, 88})).
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "q", "f", "h"}).AddRow(int64(88), 3.0, 0.0, 3.0))
+	mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -475,16 +493,16 @@ func TestSubsiteRepoOnlineClawback_RetriesOnceWhenNewInviterAppearsBeforeLock(t 
 		WithArgs("30.00000000", int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`(?s)INSERT INTO subsite_offline_clawbacks.*RETURNING id`).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(1002)))
-	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger`).
+	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger`).
 		WithArgs(pq.Array([]int64{601})).
-		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"}).AddRow(int64(601), int64(88), int64(101)))
+		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"}).AddRow(int64(601), int64(88), int64(101), nil))
 	mock.ExpectQuery(`(?s)SELECT aff_quota::double precision.*FROM user_affiliates`).
 		WithArgs(int64(88)).WillReturnRows(sqlmock.NewRows([]string{"q", "f", "h"}).AddRow(3.0, 0.0, 3.0))
 	mock.ExpectQuery(`(?s)WITH matured_rows AS`).
 		WithArgs(int64(88)).WillReturnRows(sqlmock.NewRows([]string{"m"}).AddRow(0.0))
-	mock.ExpectQuery(`(?s)SELECT amount::double precision.*FROM user_affiliate_ledger`).
+	mock.ExpectQuery(`(?s)SELECT id,\s+amount::double precision.*FROM user_affiliate_ledger`).
 		WithArgs(int64(601), int64(88)).
-		WillReturnRows(sqlmock.NewRows([]string{"amount", "is_frozen", "subsite_id", "comm", "bal"}).AddRow(3.0, false, int64(7), "0.00000000", "0.00000000"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "is_frozen", "subsite_id", "wallet_target", "wallet_subsite_id", "comm", "bal"}).AddRow(int64(60101), 3.0, false, int64(7), "affiliate", nil, "0.00000000", "0.00000000"))
 	mock.ExpectQuery(`(?s)SELECT COALESCE\(SUM\(ABS\(amount\)\), 0\)::double precision`).
 		WithArgs(int64(601), int64(88)).
 		WillReturnRows(sqlmock.NewRows([]string{"rev", "comm", "bal"}).AddRow(0.0, "0.00000000", "0.00000000"))
@@ -523,14 +541,18 @@ func TestSubsiteRepoOnlineClawback_DisableAndReclaim_AllAvailableUnlocksOnline(t
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 		WithArgs(int64(101)).WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+		WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}))
 	mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 		WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+	mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+		WithArgs(pq.Array([]int64{10})).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 	mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 		WithArgs(pq.Array([]int64{10})).WillReturnRows(sqlmock.NewRows([]string{"user_id", "q", "f", "h"}))
+	mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+		WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 		WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -573,9 +595,9 @@ func TestSubsiteRepoOnlineClawback_DisableAndReclaim_AllAvailableUnlocksOnline(t
 	mock.ExpectQuery(`(?s)INSERT INTO subsite_offline_clawbacks.*RETURNING id`).
 		WithArgs(int64(7), int64(101), int64(10), int64(10), "dr:b:k-dr-online-1", true, "0.00000000", "50.00000000", "0.00000000", "35.00000000", "15.00000000", "disable all").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(2001)))
-	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger`).
+	mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger`).
 		WithArgs(pq.Array([]int64{701})).
-		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"}))
+		WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"}))
 	mock.ExpectExec(`(?s)INSERT INTO subsite_online_order_clawbacks`).
 		WithArgs(int64(7), int64(2001), int64(101), service.SubsiteOnlineClawbackSourcePaymentOrder, int64(701), "25.00000000", "0.00000000").
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -679,11 +701,12 @@ func TestSubsiteRepoOnlineClawback_Critical1_SkipsOrdersWithUnresolvedRefundOrRo
 		WithArgs(int64(7), int64(101)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "prior_cb"}))
 
-	sources, total, err := queryEligibleOnlineClawbackSources(ctx, db, 7, 101, true)
+	sources, total, blockedProtected, err := queryEligibleOnlineClawbackSources(ctx, db, 7, 101, true)
 	require.NoError(t, err)
 	require.Len(t, sources, 1)
 	require.Equal(t, int64(503), sources[0].sourceID)
 	require.True(t, total.Equal(decimal.NewFromInt(40)))
+	require.True(t, blockedProtected.Equal(decimal.NewFromInt(180)), "blocked orders 501 ($100) + 502 ($80) must be accumulated into blockedProtected")
 	require.NoError(t, mock.ExpectationsWereMet())
 
 	// Fail closed when payment_audit_logs query errors.
@@ -694,7 +717,7 @@ func TestSubsiteRepoOnlineClawback_Critical1_SkipsOrdersWithUnresolvedRefundOrRo
 	mock.ExpectQuery(`(?s)FROM payment_audit_logs\s+WHERE order_id = ANY\(\$1\)`).
 		WithArgs(pq.Array([]string{"504"})).
 		WillReturnError(errors.New("audit log timeout"))
-	_, _, err = queryEligibleOnlineClawbackSources(ctx, db, 7, 101, false)
+	_, _, _, err = queryEligibleOnlineClawbackSources(ctx, db, 7, 101, false)
 	require.Error(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -763,8 +786,12 @@ func TestSubsiteRepoOnlineClawback_Major5_ReplayAfterSwitchDisabledPreservesOnli
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(false))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT id, status\s+FROM subsites\s+WHERE owner_user_id = \$1\s+AND status IN \('active', 'suspended', 'pending'\)\s+LIMIT 1\s+FOR SHARE`).
+			WithArgs(int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(int64(7), "active"))
 		mock.ExpectQuery(`SELECT aff_quota::double precision.*FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
 			WithArgs(int64(10)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -817,8 +844,12 @@ func TestSubsiteRepoOnlineClawback_Major5_ReplayAfterSwitchDisabledPreservesOnli
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(false))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT id, status\s+FROM subsites\s+WHERE owner_user_id = \$1\s+AND status IN \('active', 'suspended', 'pending'\)\s+LIMIT 1\s+FOR SHARE`).
+			WithArgs(int64(10)).WillReturnRows(sqlmock.NewRows([]string{"id", "status"}).AddRow(int64(7), "active"))
 		mock.ExpectQuery(`SELECT aff_quota::double precision.*FROM user_affiliates WHERE user_id = \$1 FOR UPDATE`).
 			WithArgs(int64(10)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -863,14 +894,18 @@ func TestSubsiteRepoOnlineClawback_Minor8_SoftDeletedInviterLockedWhileSoftDelet
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"inviter_id"}).AddRow(int64(55)))
-		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+		mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+			WithArgs(pq.Array([]int64{10, 55})).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 		mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 			WithArgs(pq.Array([]int64{10, 55})).WillReturnRows(sqlmock.NewRows([]string{"uid", "q", "f", "h"}))
+		mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -902,14 +937,18 @@ func TestSubsiteRepoOnlineClawback_Minor8_SoftDeletedInviterLockedWhileSoftDelet
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"inviter_id"}).AddRow(int64(55)))
-		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(55)))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}).AddRow(int64(55), nil))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+		mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+			WithArgs(pq.Array([]int64{10, 55})).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 		mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 			WithArgs(pq.Array([]int64{10, 55})).WillReturnRows(sqlmock.NewRows([]string{"uid", "q", "f", "h"}).AddRow(int64(55), 0.0, 0.0, 3.0))
+		mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -950,9 +989,9 @@ func TestSubsiteRepoOnlineClawback_Minor8_SoftDeletedInviterLockedWhileSoftDelet
 			WithArgs("30.00000000", int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`(?s)INSERT INTO subsite_offline_clawbacks.*RETURNING id`).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(3001)))
-		mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger`).
+		mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger`).
 			WithArgs(pq.Array([]int64{710})).
-			WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"}))
+			WillReturnRows(sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"}))
 		mock.ExpectExec(`(?s)INSERT INTO subsite_online_order_clawbacks`).
 			WithArgs(int64(7), int64(3001), int64(101), service.SubsiteOnlineClawbackSourcePaymentOrder, int64(710), "30.00000000", "0.00000000").
 			WillReturnResult(sqlmock.NewResult(1, 1))
@@ -977,14 +1016,18 @@ func TestSubsiteRepoOnlineClawback_Minor10_CollectsAllMissingInvitersAndExhausts
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT inviter_id FROM user_affiliates WHERE user_id = $1`)).
 			WithArgs(int64(101)).WillReturnError(sql.ErrNoRows)
-		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id\s+FROM user_affiliate_ledger l`).
-			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT l\.user_id, l\.wallet_subsite_id\s+FROM user_affiliate_ledger l`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"user_id", "wallet_subsite_id"}))
 		mock.ExpectExec(regexp.QuoteMeta(subsiteOwnerOfflineRebateAdvisoryLockSQL)).
 			WithArgs(int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
 			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+		mock.ExpectQuery(`(?s)SELECT id, owner_user_id, status\s+FROM subsites\s+WHERE owner_user_id = ANY\(\$1\)`).
+			WithArgs(pq.Array(expectedAffIDs)).WillReturnRows(sqlmock.NewRows([]string{"id", "owner_user_id", "status"}).AddRow(int64(7), int64(10), "active"))
 		mock.ExpectQuery(`(?s)FROM user_affiliates\s+WHERE user_id = ANY\(\$1\)`).
 			WithArgs(pq.Array(expectedAffIDs)).WillReturnRows(sqlmock.NewRows([]string{"uid", "q", "f", "h"}))
+		mock.ExpectQuery(`(?s)SELECT id\s+FROM subsite_commission_ledger\s+WHERE subsite_id = \$1\s+AND funding_scope = 'affiliate'\s+AND status = 'frozen'`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 		mock.ExpectExec(regexp.QuoteMeta(`INSERT INTO subsite_wallets (subsite_id) VALUES ($1) ON CONFLICT (subsite_id) DO NOTHING`)).
 			WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT debt_balance::text FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`)).
@@ -1034,11 +1077,11 @@ func TestSubsiteRepoOnlineClawback_Minor10_CollectsAllMissingInvitersAndExhausts
 			WithArgs("40.00000000", int64(10)).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery(`(?s)INSERT INTO subsite_offline_clawbacks.*RETURNING id`).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(4001)))
-		oRows := sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id"})
+		oRows := sqlmock.NewRows([]string{"source_order_id", "user_id", "source_user_id", "wallet_subsite_id"})
 		for _, o := range returnedOwners {
-			oRows.AddRow(o.oid, o.inv, int64(101))
+			oRows.AddRow(o.oid, o.inv, int64(101), nil)
 		}
-		mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\)\s+FROM user_affiliate_ledger`).
+		mock.ExpectQuery(`(?s)SELECT source_order_id, user_id, COALESCE\(source_user_id, 0\), wallet_subsite_id\s+FROM user_affiliate_ledger`).
 			WithArgs(pq.Array([]int64{801, 802})).WillReturnRows(oRows)
 		mock.ExpectRollback()
 	}
@@ -1061,4 +1104,70 @@ func TestSubsiteRepoOnlineClawback_Minor10_CollectsAllMissingInvitersAndExhausts
 	})
 	require.ErrorIs(t, err, service.ErrServiceUnavailable, "exhausting retries MUST return service.ErrServiceUnavailable and never leak internal lock error")
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSubsiteRepoOnlineClawback_BlockedOrdersAccumulatedIntoIneligibleProtected(t *testing.T) {
+	// Multi-order protection (P1-1): User has Order 901 ($100 clean) + Order 902 ($100 blocked by
+	// unresolved REFUND_ATTEMPT). After spending $100 (remaining balance = $100), blocked Order 902's
+	// $100 principal MUST be added to ineligibleProtected so Order 901 cannot wash that balance into
+	// the owner's wallet before Order 902's refund settles externally.
+	runPreview := func(t *testing.T, userBal string) *service.SubsiteUserClawbackPreview {
+		t.Helper()
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		repo := repoMustType[*subsiteRepository](t, NewSubsiteRepository(db))
+		ctx := context.Background()
+
+		mock.ExpectQuery(`SELECT email, COALESCE\(username, ''\), role, status, balance_disabled, subsite_id, balance::text, COALESCE\(subsite_pre_migration_balance, 0\)::text\s+FROM users`).
+			WithArgs(int64(101)).
+			WillReturnRows(sqlmock.NewRows([]string{"email", "username", "role", "status", "balance_disabled", "subsite_id", "balance", "pre_mig"}).
+				AddRow("multi@sub7.test", "multi", "user", "active", false, int64(7), userBal, "0.00000000"))
+		mock.ExpectQuery(`SELECT balance::text\s+FROM subsite_bonus_wallets`).
+			WithArgs(int64(7), int64(101)).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`(?s)FROM billing_balance_settlements AS s`).
+			WithArgs(int64(101)).WillReturnRows(sqlmock.NewRows([]string{"unsettled"}).AddRow("0.00000000"))
+		mock.ExpectQuery(`(?s)FROM subsite_commission_ledger`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"transfer"}).AddRow("0.00000000"))
+		mock.ExpectQuery(`(?s)FROM redeem_codes`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"uninvoiced", "invoiced"}).AddRow("0.00000000", "0.00000000"))
+		mock.ExpectQuery(`(?s)FROM subsite_offline_clawbacks c`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"clawback"}).AddRow("0.00000000"))
+		mock.ExpectQuery(`SELECT debt_balance::text\s+FROM subsite_wallets`).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"debt_balance"}).AddRow("0.00000000"))
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT allow_online_balance_clawback FROM subsites WHERE id = $1`)).
+			WithArgs(int64(7)).WillReturnRows(sqlmock.NewRows([]string{"allow"}).AddRow(true))
+		mock.ExpectQuery(`(?s)FROM payment_orders po.*ORDER BY po\.id ASC`).
+			WithArgs(int64(7), int64(101)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "refund_amount", "prior_cb"}).
+				AddRow(int64(901), "100.00000000", "0.00000000", "0.00000000").
+				AddRow(int64(902), "100.00000000", "0.00000000", "0.00000000"))
+		mock.ExpectQuery(`(?s)FROM payment_audit_logs\s+WHERE order_id = ANY\(\$1\)`).
+			WithArgs(pq.Array([]string{"901", "902"})).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "order_id", "action", "detail"}).
+				AddRow(int64(41), "902", "REFUND_ATTEMPT", `{"attemptID":"rf-902-1"}`))
+		mock.ExpectQuery(`(?s)FROM deposit_transactions d.*ORDER BY d\.id ASC`).
+			WithArgs(int64(7), int64(101)).WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "prior_cb"}))
+		mock.ExpectQuery(`(?s)FROM users u\s+WHERE u\.id = \$2`).
+			WithArgs(int64(7), int64(101)).
+			WillReturnRows(sqlmock.NewRows([]string{"inv_online", "admin_net", "main_redeem", "rebate_xfer"}).
+				AddRow("0.00000000", "0.00000000", "0.00000000", "0.00000000"))
+
+		preview, err := repo.GetSubsiteUserClawbackPreview(ctx, 7, 10, 101)
+		require.NoError(t, err)
+		require.NoError(t, mock.ExpectationsWereMet())
+		return preview
+	}
+
+	// Balance=$100: blocked Order 902 ($100) fully protects the $100 balance -> tier1bMax=0.
+	p100 := runPreview(t, "100.00000000")
+	require.InDelta(t, 0.0, p100.OnlineReclaimableBalance, 1e-9)
+	require.InDelta(t, 0.0, p100.MaxRefundableClawback, 1e-9)
+	require.InDelta(t, 100.0, p100.ForfeitableBalance, 1e-9)
+
+	// Balance=$160: $100 stays protected for blocked Order 902, leaving $60 reclaimable from clean Order 901.
+	p160 := runPreview(t, "160.00000000")
+	require.InDelta(t, 60.0, p160.OnlineReclaimableBalance, 1e-9)
+	require.InDelta(t, 60.0, p160.MaxRefundableClawback, 1e-9)
+	require.InDelta(t, 100.0, p160.ForfeitableBalance, 1e-9)
 }

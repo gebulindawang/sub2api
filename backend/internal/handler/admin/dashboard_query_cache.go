@@ -43,6 +43,7 @@ type dashboardModelGroupCacheKey struct {
 	APIKeyID              int64  `json:"api_key_id"`
 	AccountID             int64  `json:"account_id"`
 	GroupID               int64  `json:"group_id"`
+	Model                 string `json:"model,omitempty"`
 	ModelSource           string `json:"model_source,omitempty"`
 	RequestType           *int16 `json:"request_type"`
 	Stream                *bool  `json:"stream"`
@@ -143,12 +144,10 @@ func (h *DashboardHandler) getUsageTrendCached(
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 	})
-	entry, hit, err := dashboardTrendCache.GetOrLoadContextWithRefresh(ctx, key, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
-		defer cancel()
+	entry, hit, err := dashboardTrendCache.loadReport(ctx, key, forceRefresh, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetUsageTrendWithUsageFilters(loadCtx, startTime, endTime, granularity, usagestats.UsageLogFilters{
-			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
-			Model: model, RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
+			ExactWindow: true, UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			Model: model, ModelFilterSource: usagestats.ModelSourceRequested, RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 		})
 	})
@@ -163,7 +162,7 @@ func (h *DashboardHandler) getModelStatsCached(
 	ctx context.Context,
 	startTime, endTime time.Time,
 	userID, apiKeyID, accountID, groupID int64,
-	modelSource string,
+	model, modelSource string,
 	requestType *int16,
 	stream *bool,
 	nativeCompactionV2 *bool,
@@ -179,6 +178,7 @@ func (h *DashboardHandler) getModelStatsCached(
 		APIKeyID:              apiKeyID,
 		AccountID:             accountID,
 		GroupID:               groupID,
+		Model:                 model,
 		ModelSource:           usagestats.NormalizeModelSource(modelSource),
 		RequestType:           requestType,
 		Stream:                stream,
@@ -186,11 +186,10 @@ func (h *DashboardHandler) getModelStatsCached(
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 	})
-	entry, hit, err := dashboardModelStatsCache.GetOrLoadContextWithRefresh(ctx, key, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
-		defer cancel()
+	entry, hit, err := dashboardModelStatsCache.loadReport(ctx, key, forceRefresh, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetModelStatsWithUsageFiltersBySource(loadCtx, startTime, endTime, usagestats.UsageLogFilters{
-			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			ExactWindow: true, UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			Model: model, ModelFilterSource: usagestats.ModelSourceRequested,
 			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 		}, modelSource)
@@ -206,6 +205,7 @@ func (h *DashboardHandler) getGroupStatsCached(
 	ctx context.Context,
 	startTime, endTime time.Time,
 	userID, apiKeyID, accountID, groupID int64,
+	model string,
 	requestType *int16,
 	stream *bool,
 	nativeCompactionV2 *bool,
@@ -221,17 +221,17 @@ func (h *DashboardHandler) getGroupStatsCached(
 		APIKeyID:              apiKeyID,
 		AccountID:             accountID,
 		GroupID:               groupID,
+		Model:                 model,
 		RequestType:           requestType,
 		Stream:                stream,
 		NativeCompactionV2:    nativeCompactionV2,
 		BillingType:           billingType,
 		UpstreamModelMismatch: upstreamModelMismatch,
 	})
-	entry, hit, err := dashboardGroupStatsCache.GetOrLoadContextWithRefresh(ctx, key, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
-		defer cancel()
+	entry, hit, err := dashboardGroupStatsCache.loadReport(ctx, key, forceRefresh, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetGroupStatsWithUsageFilters(loadCtx, startTime, endTime, usagestats.UsageLogFilters{
-			UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			ExactWindow: true, UserID: userID, APIKeyID: apiKeyID, AccountID: accountID, GroupID: groupID,
+			Model: model, ModelFilterSource: usagestats.ModelSourceRequested,
 			RequestType: requestType, Stream: stream, NativeCompactionV2: nativeCompactionV2, BillingType: billingType,
 			UpstreamModelMismatch: upstreamModelMismatch,
 		})
@@ -251,9 +251,7 @@ func (h *DashboardHandler) getAPIKeyUsageTrendCached(ctx context.Context, startT
 		Granularity:   granularity,
 		Limit:         limit,
 	})
-	entry, hit, err := dashboardAPIKeysTrendCache.GetOrLoadContextWithRefresh(ctx, key, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
-		defer cancel()
+	entry, hit, err := dashboardAPIKeysTrendCache.loadReport(ctx, key, forceRefresh, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetAPIKeyUsageTrend(loadCtx, startTime, endTime, granularity, limit)
 	})
 	if err != nil {
@@ -271,9 +269,7 @@ func (h *DashboardHandler) getUserUsageTrendCached(ctx context.Context, startTim
 		Granularity:   granularity,
 		Limit:         limit,
 	})
-	entry, hit, err := dashboardUsersTrendCache.GetOrLoadContextWithRefresh(ctx, key, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
-		defer cancel()
+	entry, hit, err := dashboardUsersTrendCache.loadReport(ctx, key, forceRefresh, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetUserUsageTrend(loadCtx, startTime, endTime, granularity, limit)
 	})
 	if err != nil {

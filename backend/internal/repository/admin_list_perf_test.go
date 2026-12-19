@@ -15,6 +15,30 @@ import (
 	"time"
 )
 
+func TestAdminReportExactWindowRetainsSecondBoundaries(t *testing.T) {
+	start := time.Date(2026, 12, 18, 15, 29, 5, 0, time.UTC)
+	end := start.Add(12 * time.Hour)
+	later := end.Add(4 * time.Second)
+	for _, exact := range []bool{true, false} {
+		_, endKey := usageFilterTimeKey(start, end, exact)
+		_, laterKey := usageFilterTimeKey(start, later, exact)
+		filter := UsageLogFilters{StartTime: &start, EndTime: &end, ExactWindow: exact, GroupID: 23}
+		first := usageFiltersFingerprintNormalized(filter, start, end)
+		filter.EndTime = &later
+		second := usageFiltersFingerprintNormalized(filter, start, later)
+		require.NotNil(t, first)
+		require.NotNil(t, second)
+		require.Equal(t, int64(23), first.GroupID)
+		if exact {
+			require.NotEqual(t, first.EndTime, second.EndTime)
+			require.NotEqual(t, endKey, laterKey)
+		} else {
+			require.Equal(t, first.EndTime, second.EndTime)
+			require.Equal(t, endKey, laterKey)
+		}
+	}
+}
+
 func TestUserRepoGetLatestUsedAtByUserIDs_UsesLateralIndexProbe(t *testing.T) {
 	db, mock, captured := newCapturingSQLMock(t)
 	repo := newUserRepositoryWithSQL(nil, db)
@@ -229,6 +253,30 @@ func TestRollupBounds_ClampsPartialCoveragePrefix(t *testing.T) {
 	require.GreaterOrEqual(t, len(raw), 1)
 	require.True(t, raw[0].start.Equal(start))
 	require.True(t, raw[0].end.Equal(coverageStart))
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminReportCompositeRollupUsesAccountPlatform(t *testing.T) {
+	useRollupTestTimezone(t, "Asia/Shanghai")
+	end := time.Now().In(timezone.Location()).Truncate(time.Hour)
+	start := end.Add(-48 * time.Hour)
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	repo.clock = func() time.Time { return end }
+	expectRollupBounds(mock, start, end, "user_group", 0)
+	mock.ExpectQuery("FROM usage_dashboard_hourly_dimensions d").
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "group_id", "platform", "total", "today"}).
+			AddRow(7, 3, "composite", 3.25, 0))
+	mock.ExpectQuery("(?s)FROM usage_logs ul.*LEFT JOIN accounts.*ul.actual_cost > 0").
+		WillReturnRows(sqlmock.NewRows([]string{"user_id", "platform", "total", "today"}).
+			AddRow(7, "openai", 3.25, 0))
+	stats, err := repo.GetBatchUserUsageStatsWithOptions(context.Background(), []int64{7}, start, end, true, false)
+	require.NoError(t, err)
+	require.Len(t, stats[7].ByPlatform, 1)
+	require.Equal(t, "openai", stats[7].ByPlatform[0].Platform)
+	require.Equal(t, 3.25, stats[7].TotalActualCost)
+	require.Zero(t, stats[7].TodayActualCost)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

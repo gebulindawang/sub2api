@@ -1,5 +1,7 @@
 export default {
   common: {
+    reportFailed: 'Failed to load statistics',
+    reportStale: 'Showing the last successful result',
     loading: 'Loading...',
     submitting: 'Submitting...',
     justNow: 'just now',
@@ -176,6 +178,7 @@ export default {
     affiliateInviteRecords: 'Invite Records',
     affiliateRebateRecords: 'Rebate Records',
     affiliateTransferRecords: 'Transfer Records',
+    affiliateWithdrawals: 'Affiliate Withdrawals',
     teams: 'Teams',
     teamManagement: 'Teams',
     profile: 'Profile',

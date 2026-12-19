@@ -13,6 +13,7 @@
           v-model:searchQuery="params.search"
           :filters="params"
           :groups="groups"
+          :status-options="accountStatusOptions"
           @update:filters="handleFiltersUpdate"
           @change="debouncedReload"
           @update:searchQuery="debouncedReload"
@@ -138,6 +139,9 @@
         />
       </template>
       <template #table>
+        <ReportStatus data-testid="account-today-report-status" :failed="Boolean(todayStatsError)" :loading="todayStatsLoading"
+          :message="todayStatsError || undefined" :stale="accounts.some(account => Boolean(todayStatsByAccountId[String(account.id)]))"
+          @retry="refreshTodayStatsBatch" />
         <div ref="accountTableRef" class="accounts-table-stage" :class="{ 'accounts-table-stage--grouped': groupByUpstream && !tableLoading && accounts.length > 0 }">
         <DefineAccountTable v-slot="{ rows, embedded }">
         <DataTable
@@ -860,6 +864,8 @@ import type { DropdownMenuItem } from '@nuxt/ui'
 import { fetchAllAccountIds } from '@/utils/accountSelection'
 import { parsePositiveSearchId } from '@/utils/searchId'
 import { shouldConfirmImmediateSchedulableToggle } from '@/utils/schedulableTimerState'
+import ReportStatus from '@/components/common/ReportStatus.vue'
+import { isReportCanceled } from '@/utils/adminReport'
 import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
@@ -1218,13 +1224,7 @@ let usageBatchFlushTimer: ReturnType<typeof setTimeout> | null = null
 let queuedUsageBatchForce = false
 let usageBatchRequestToken = 0
 
-const buildDefaultTodayStats = (): WindowStats => ({
-  requests: 0,
-  tokens: 0,
-  cost: 0,
-  standard_cost: 0,
-  user_cost: 0
-})
+let todayRequest: { key: string; controller: AbortController; promise: Promise<void> } | undefined
 
 const accountSupportsBatchUsage = (account: Account) => {
   if (account.platform === 'anthropic') {
@@ -1363,46 +1363,54 @@ const queueBatchedUsage = (account: Account, options?: { force?: boolean }) => {
   }, 120)
 }
 
-const refreshTodayStatsBatch = async () => {
-  // Why this checks both columns:
-  // - today_stats column shows dedicated today's metrics.
-  // - usage column also embeds today's stats for Key/Bedrock rows.
-  // So we only skip fetching when BOTH columns are hidden.
-  if (hiddenColumns.has('today_stats') && hiddenColumns.has('usage')) {
-    todayStatsLoading.value = false
-    todayStatsError.value = null
-    return
-  }
-
-  const accountIDs = accounts.value.map(account => account.id)
-  const reqSeq = ++todayStatsReqSeq.value
-  if (accountIDs.length === 0) {
+const refreshTodayStatsBatch = () => {
+  const ids = accounts.value.map(account => account.id)
+  const generation = getViewCacheGeneration()
+  const key = [generation, ...ids].join(':')
+  if ((hiddenColumns.has('today_stats') && hiddenColumns.has('usage')) || !ids.length) {
+    todayRequest?.controller.abort()
+    todayRequest = undefined
+    todayStatsReqSeq.value++
     todayStatsByAccountId.value = {}
     todayStatsError.value = null
     todayStatsLoading.value = false
-    return
+    return Promise.resolve()
   }
+  if (todayRequest?.key === key) return todayRequest.promise
+  todayRequest?.controller.abort()
+  const controller = new AbortController()
+  const promise = fetchTodayStats(ids, controller.signal, generation).finally(() => {
+    if (todayRequest?.controller === controller) todayRequest = undefined
+  })
+  todayRequest = { key, controller, promise }
+  return promise
+}
 
+const fetchTodayStats = async (accountIDs: number[], signal: AbortSignal, generation: number) => {
+  const reqSeq = ++todayStatsReqSeq.value
+  const current = () => !signal.aborted && reqSeq === todayStatsReqSeq.value && isViewCacheGenerationCurrent(generation)
   todayStatsLoading.value = true
   todayStatsError.value = null
 
   try {
-    const result = await adminAPI.accounts.getBatchTodayStats(accountIDs)
-    if (reqSeq !== todayStatsReqSeq.value) return
+    const result = await adminAPI.accounts.getBatchTodayStats(accountIDs, signal)
+    if (!current()) return
     const serverStats = result.stats ?? {}
     const nextStats: Record<string, WindowStats> = {}
     for (const accountID of accountIDs) {
       const key = String(accountID)
-      nextStats[key] = serverStats[key] ?? buildDefaultTodayStats()
+      if (!serverStats[key]) throw new Error('Incomplete today stats response')
+      nextStats[key] = serverStats[key]
     }
     todayStatsByAccountId.value = nextStats
   } catch (error) {
-    if (reqSeq !== todayStatsReqSeq.value) return
+    if (!current()) return
+    if (isReportCanceled(error)) return
     if (isSilentStepUpReadError(error)) {
       // 后台只读被要求二次验证：不弹 TOTP、不刷控制台，列里显示占位说明。
       todayStatsError.value = t('stepUp.silentReadBlocked')
     } else {
-      todayStatsError.value = 'Failed'
+      todayStatsError.value = t('common.reportFailed')
       console.error('Failed to load account today stats:', error)
     }
   } finally {
@@ -3109,6 +3117,29 @@ const parseGroupFilterQuery = (query: Record<string, unknown> | undefined): stri
   return Number.isInteger(parsed) && parsed > 0 ? String(parsed) : ''
 }
 
+const accountStatusOptions = computed<SelectOption[]>(() => [
+  { value: '', label: t('admin.accounts.allStatus'), icon: 'i-lucide-layers' },
+  { value: 'anomalous', label: t('admin.accounts.statusFilters.anomalous'), icon: 'i-lucide-alert-octagon', iconClass: 'text-error' },
+  { value: 'active', label: t('admin.accounts.status.active'), icon: 'i-lucide-circle-check', iconClass: 'text-emerald-500' },
+  { value: 'inactive', label: t('admin.accounts.status.inactive'), icon: 'i-lucide-circle-slash' },
+  { value: 'disabled', label: t('common.disabled'), icon: 'i-lucide-ban' },
+  { value: 'error', label: t('admin.accounts.status.error'), icon: 'i-lucide-circle-alert', iconClass: 'text-error' },
+  { value: 'rate_limited', label: t('admin.accounts.status.rateLimited'), icon: 'i-lucide-gauge', iconClass: 'text-amber-500' },
+  { value: 'overloaded', label: t('admin.accounts.status.overloaded'), icon: 'i-lucide-flame', iconClass: 'text-error' },
+  { value: 'temp_unschedulable', label: t('admin.accounts.status.tempUnschedulable'), icon: 'i-lucide-circle-pause', iconClass: 'text-amber-500' },
+  { value: 'unschedulable', label: t('admin.accounts.status.unschedulable'), icon: 'i-lucide-ban', iconClass: 'text-error' },
+  { value: 'expired', label: t('admin.accounts.status.expired'), icon: 'i-lucide-calendar-x', iconClass: 'text-amber-500' },
+  { value: 'rate_sync_enabled', label: t('admin.accounts.statusFilters.rateSyncEnabled'), icon: 'i-lucide-link', iconClass: 'text-emerald-500' },
+  { value: 'rate_sync_anomaly', label: t('admin.accounts.statusFilters.rateSyncAnomaly'), icon: 'i-lucide-triangle-alert', iconClass: 'text-amber-500' },
+  { value: 'rate_probe_failed', label: t('admin.accounts.statusFilters.rateProbeFailed'), icon: 'i-lucide-wifi-off', iconClass: 'text-error' },
+  { value: 'probe_enabled', label: t('admin.accounts.statusFilters.probeEnabled'), icon: 'i-lucide-radar', iconClass: 'text-primary' },
+  { value: 'rate_guard_paused', label: t('admin.accounts.statusFilters.rateGuardPaused'), icon: 'i-lucide-shield-alert', iconClass: 'text-error' },
+  { value: 'balance_paused', label: t('admin.accounts.statusFilters.balancePaused'), icon: 'i-lucide-wallet', iconClass: 'text-error' },
+  { value: 'balance_alerting', label: t('admin.accounts.statusFilters.balanceAlerting'), icon: 'i-lucide-bell-ring', iconClass: 'text-amber-500' },
+  { value: 'quality_paused', label: t('admin.accounts.statusFilters.qualityPaused'), icon: 'i-lucide-shield-off', iconClass: 'text-amber-500' },
+  { value: 'pool_mode', label: t('admin.accounts.statusFilters.poolMode'), icon: 'i-lucide-layers', iconClass: 'text-info' },
+])
+
 const ALLOWED_ROUTE_STATUS_FILTERS = new Set([
   'active',
   'inactive',
@@ -3137,7 +3168,8 @@ const parseStatusFilterQuery = (query: Record<string, unknown> | undefined): str
   const val = Array.isArray(raw) ? raw[0] : raw
   if (typeof val !== 'string') return ''
   const normalized = val.trim().toLowerCase()
-  return ALLOWED_ROUTE_STATUS_FILTERS.has(normalized) ? normalized : ''
+  if (!ALLOWED_ROUTE_STATUS_FILTERS.has(normalized)) return ''
+  return normalized
 }
 
 const parseBooleanQueryFlag = (raw: unknown): boolean => {
@@ -4407,6 +4439,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  todayRequest?.controller.abort()
   clearPendingReloadDebounce()
   subsiteLookupSeq += 1
   clearTimeout(timerListRefresh)

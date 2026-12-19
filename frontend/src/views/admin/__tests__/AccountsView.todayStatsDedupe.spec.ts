@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 import UDropdownMenu from '@nuxt/ui/components/DropdownMenu.vue'
 import AccountsView from '../AccountsView.vue'
+import { stepUpGate } from '@/composables/useStepUpGate'
 
 const { listAccounts, listWithEtag, getBatchTodayStats, getAllProxies, getAllGroups } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
@@ -45,14 +46,17 @@ vi.mock('vue-i18n', async () => {
 // Renders the usage cell of every row; the cell stub reports whether it was handed today's numbers.
 const DataTableStub = {
   props: ['columns', 'data'],
-  template: `<div><div v-for="row in data" :key="row.id"><slot name="cell-usage" :row="row" /></div></div>`
+  template: `<div><div v-for="row in data" :key="row.id">
+    <div v-if="columns.some(col => col.key === 'today_stats')" data-testid="today-column"><slot name="cell-today_stats" :row="row" /></div>
+    <div data-testid="usage-column"><slot name="cell-usage" :row="row" /></div>
+  </div></div>`
 }
 const AccountUsageCellStub = {
   props: ['account', 'todayStats', 'todayStatsLoading'],
   template: `<span data-test="usage-cell" :data-today-stats="todayStats ? 'yes' : 'no'" />`
 }
 
-function mountView() {
+function mountView(realUsageCell = false) {
   return mount(AccountsView, {
     global: {
       stubs: {
@@ -60,9 +64,12 @@ function mountView() {
         TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>' },
         DataTable: DataTableStub,
         HelpTooltip: true,
-        Pagination: true,
+        Pagination: { emits: ['update:page'], template: `<button data-testid="next-page" @click="$emit('update:page', 2)">next</button>` },
         ConfirmDialog: true,
-        AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
+        AccountTableActions: {
+          emits: ['refresh'],
+          template: `<div><button data-testid="refresh-accounts" @click="$emit('refresh')">refresh</button><slot name="beforeCreate" /><slot name="after" /></div>`
+        },
         AccountTableFilters: { props: ['groups'], template: '<div><slot name="actions" /></div>' },
         AccountBulkActionsBar: true,
         AccountActionMenu: true,
@@ -82,9 +89,8 @@ function mountView() {
         PlatformTypeBadge: true,
         AccountCapacityCell: true,
         AccountStatusIndicator: true,
-        AccountTodayStatsCell: true,
         AccountGroupsCell: true,
-        AccountUsageCell: AccountUsageCellStub,
+        AccountUsageCell: realUsageCell ? false : AccountUsageCellStub,
         Icon: true
       }
     }
@@ -138,5 +144,77 @@ describe('admin AccountsView today stats are shown once', () => {
     await flushPromises()
 
     expect(usageCellGetsStats(wrapper)).toBe('no')
+  })
+
+  it.each([false, true])('marks old stats through retries in both layouts (dedicated = %s)', async (dedicated) => {
+    if (dedicated) localStorage.setItem('account-hidden-columns', '[]')
+    const column = dedicated ? '[data-testid="today-column"]' : '[data-testid="usage-column"]'
+    const status = '[data-testid="account-today-report-status"]'
+    const httpError = { status: 500, code: 500, message: 'Report failed' }
+    let rejectRetry!: (reason: unknown) => void
+    let finishRetry!: (response: unknown) => void
+    getBatchTodayStats.mockResolvedValueOnce({ stats: { '11': { requests: 5, tokens: 10, cost: 1, user_cost: 1 } } })
+      .mockRejectedValueOnce(httpError)
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectRetry = reject }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve }))
+    const wrapper = mountView(true)
+    await flushPromises()
+    expect(wrapper.get(column).text()).toContain('$1.00')
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(status).text()).toContain('common.reportFailed')
+    expect(wrapper.get(status).text()).toContain('common.reportStale')
+    await wrapper.get(status + ' button').trigger('click')
+    expect(wrapper.get(status).text()).toContain('common.loading')
+    expect(wrapper.get(status).text()).toContain('common.reportStale')
+    expect(wrapper.get(column).text()).toContain('$1.00')
+    await wrapper.get('[data-testid="refresh-accounts"]').trigger('click')
+    await flushPromises()
+    expect(getBatchTodayStats).toHaveBeenCalledTimes(3)
+    rejectRetry(httpError)
+    await flushPromises()
+    expect(wrapper.get(status).text()).toContain('common.reportStale')
+    await wrapper.get(status + ' button').trigger('click')
+    expect(wrapper.get(status).text()).toContain('common.reportStale')
+    finishRetry({ stats: { '11': { requests: 0, tokens: 0, cost: 0, user_cost: 0 } } })
+    await flushPromises()
+    expect(wrapper.get(column).text()).toContain('$0.00')
+    expect(wrapper.find(status).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('distinguishes silent step-up, missing IDs and cancellation across account pages', async () => {
+    const stepUp = { status: 403, code: 'STEP_UP_REQUIRED', reason: 'STEP_UP_REQUIRED', message: 'stepUp.required', silentStepUp: true }
+    const status = '[data-testid="account-today-report-status"]'
+    const prompt = vi.spyOn(stepUpGate, 'prompt')
+    let finishOld!: (response: unknown) => void
+    const row = { id: 11, name: 'first', platform: 'grok', type: 'apikey', status: 'active', schedulable: true }
+    listAccounts.mockImplementation(async (page: number) => ({
+      items: [{ ...row, id: page === 2 ? 12 : 11 }], total: 21, page, page_size: 20, pages: 2,
+    }))
+    getBatchTodayStats.mockRejectedValueOnce(stepUp).mockResolvedValueOnce({ stats: {} })
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockRejectedValueOnce({ code: 'ERR_CANCELED', message: 'canceled' })
+    const wrapper = mountView(true)
+    await flushPromises()
+    expect(wrapper.get(status).text()).toContain('stepUp.silentReadBlocked')
+    expect(wrapper.get(status).text()).not.toContain('common.reportStale')
+    expect(wrapper.get('[data-testid="usage-column"]').text()).not.toContain('$0.00')
+    expect(prompt).not.toHaveBeenCalled()
+    await wrapper.get(status + ' button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(status).text()).toContain('common.reportFailed')
+    await wrapper.get(status + ' button').trigger('click')
+    expect(wrapper.get(status).text()).toContain('common.loading')
+    await wrapper.get('[data-testid="next-page"]').trigger('click')
+    await flushPromises()
+    expect(getBatchTodayStats.mock.calls[2][1].aborted).toBe(true)
+    expect(getBatchTodayStats.mock.lastCall?.[0]).toEqual([12])
+    finishOld({ stats: { '11': { requests: 19, tokens: 99, cost: 99 } } })
+    await flushPromises()
+    expect(wrapper.find(status).exists()).toBe(false)
+    expect(wrapper.get('[data-testid="usage-column"]').text()).not.toContain('$99')
+    prompt.mockRestore()
+    wrapper.unmount()
   })
 })

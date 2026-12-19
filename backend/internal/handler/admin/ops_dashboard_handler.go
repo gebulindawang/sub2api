@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
@@ -45,10 +47,17 @@ func (h *OpsHandler) serveOpsDashboard(c *gin.Context, load func(ctx context.Con
 	}
 	data, err := load(c.Request.Context(), filter)
 	if err != nil {
+		if opsReportDisconnected(c, err) {
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}
 	response.Success(c, data)
+}
+
+func opsReportDisconnected(c *gin.Context, err error) bool {
+	return (errors.Is(err, context.Canceled) || usagestats.IsStatementCanceledByRequest(err)) && reportDisconnected(c)
 }
 
 // GetDashboardOverview returns vNext ops dashboard overview (raw path).
@@ -118,6 +127,9 @@ func (h *OpsHandler) GetDashboardOpenAITokenStats(c *gin.Context) {
 
 	data, err := h.opsService.GetOpenAITokenStats(c.Request.Context(), filter)
 	if err != nil {
+		if opsReportDisconnected(c, err) {
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}

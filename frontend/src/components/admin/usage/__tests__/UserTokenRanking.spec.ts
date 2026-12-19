@@ -1,8 +1,15 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
+import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
+import { reactive } from 'vue'
 
 import UserTokenRanking from '../UserTokenRanking.vue'
 
+enableAutoUnmount(afterEach)
+
+const rankingAuth = vi.hoisted(() => ({ current: null as unknown as { isAdminObserver: boolean; accountDataEpoch: number } }))
+const auth = reactive({ isAdminObserver: false, accountDataEpoch: 0 })
+rankingAuth.current = auth
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => rankingAuth.current }))
 const getUserBreakdown = vi.fn()
 
 vi.mock('@/api/admin/dashboard', () => ({
@@ -43,6 +50,8 @@ const mountRanking = (props: Record<string, unknown> = {}) =>
 
 describe('UserTokenRanking', () => {
   beforeEach(() => {
+    auth.isAdminObserver = false
+    auth.accountDataEpoch = 0
     getUserBreakdown.mockReset()
     getUserBreakdown.mockResolvedValue({ users: [item(1, 100), item(2, 50)] })
   })
@@ -121,5 +130,102 @@ describe('UserTokenRanking', () => {
     const rows = wrapper.findAll('tbody tr')
     await rows[0].trigger('click')
     expect(wrapper.emitted('select-user')).toBeUndefined()
+  })
+})
+
+
+describe('UserTokenRanking identity isolation', () => {
+  beforeEach(() => {
+    auth.isAdminObserver = false
+    auth.accountDataEpoch = 0
+    getUserBreakdown.mockReset().mockResolvedValue({ users: [item(1, 100)] })
+  })
+
+  it('clears displayed rows on downgrade, prevents observer requests and reloads after regrant', async () => {
+    const wrapper = mountRanking()
+    await flushPromises()
+    expect(wrapper.text()).toContain('u1@test.com')
+    auth.isAdminObserver = true
+    auth.accountDataEpoch += 1
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('u1@test.com')
+    const calls = getUserBreakdown.mock.calls.length
+    await (wrapper.vm as any).reload()
+    await wrapper.setProps({ filters: { user_id: 4 } })
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(calls)
+    auth.isAdminObserver = false
+    auth.accountDataEpoch += 1
+    await flushPromises()
+    expect(wrapper.text()).toContain('u1@test.com')
+    await wrapper.findAll('th')[2].trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ sort_by: 'requests' }))
+    wrapper.unmount()
+  })
+
+  it('rejects late rows after downgrade and a later regrant', async () => {
+    let finish!: (data: unknown) => void
+    getUserBreakdown.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountRanking()
+    await flushPromises()
+    auth.isAdminObserver = true
+    auth.accountDataEpoch += 1
+    await flushPromises()
+    auth.isAdminObserver = false
+    auth.accountDataEpoch += 1
+    await flushPromises()
+    expect(wrapper.text()).toContain('u1@test.com')
+    finish({ users: [item(99, 999)] })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('u99@test.com')
+    expect(wrapper.text()).toContain('u1@test.com')
+    wrapper.unmount()
+  })
+
+  it('preserves masked custom fetch behavior across identity changes', async () => {
+    const fetchFn = vi.fn().mockResolvedValue({ users: [{ ...item(1, 100), display_label: 'masked-self', is_self: true }], self_rank: 1 })
+    const wrapper = mountRanking({ masked: true, fetchFn })
+    await flushPromises()
+    auth.isAdminObserver = true
+    auth.accountDataEpoch += 1
+    await flushPromises()
+    expect(fetchFn).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('masked-self')
+    expect(getUserBreakdown).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+
+describe('UserTokenRanking superseded requests', () => {
+  beforeEach(() => {
+    auth.isAdminObserver = false
+    auth.accountDataEpoch = 0
+    getUserBreakdown.mockReset().mockResolvedValue({ users: [item(2, 50)] })
+  })
+  it('rejects a late sort response after a newer filter response', async () => {
+    let finish!: (data: unknown) => void
+    getUserBreakdown.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountRanking()
+    await flushPromises()
+    await wrapper.setProps({ filters: { user_id: 2 } })
+    await flushPromises()
+    finish({ users: [item(99, 999)] })
+    await flushPromises()
+    expect(wrapper.text()).toContain(item(2, 50).email)
+    expect(wrapper.text()).not.toContain(item(99, 999).email)
+    wrapper.unmount()
+  })
+  it('discards an in-flight custom fetch after unmount', async () => {
+    let finish!: (data: unknown) => void
+    const fetchFn = vi.fn().mockImplementation(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountRanking({ masked: true, fetchFn })
+    await flushPromises()
+    const vm = wrapper.vm as any
+    wrapper.unmount()
+    finish({ users: [item(99, 999)] })
+    await flushPromises()
+    expect(vm.items).toEqual([])
   })
 })

@@ -15,6 +15,12 @@ type usageStatsCacheKeyData struct {
 	RollupVersion         string `json:"rollup_version"`
 	StartTime             string `json:"start_time"`
 	EndTime               string `json:"end_time"`
+	UserSubsiteID         int64  `json:"user_subsite_id,omitempty"`
+	SelfOperatedSubsiteID int64  `json:"self_operated_subsite_id,omitempty"`
+	PersonalOnly          bool   `json:"personal_only,omitempty"`
+	OmitAccountCost       bool   `json:"omit_account_cost,omitempty"`
+	ModelFilterSource     string `json:"model_filter_source,omitempty"`
+	StatsScope            string `json:"stats_scope,omitempty"`
 	TeamID                *int64 `json:"team_id,omitempty"`
 	UserID                int64  `json:"user_id"`
 	APIKeyID              int64  `json:"api_key_id"`
@@ -34,18 +40,27 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 	if filters.StartTime != nil && filters.EndTime != nil && filters.EndTime.Sub(*filters.StartTime) > 24*time.Hour {
 		bucket = 5 * time.Minute
 	}
+	if filters.ExactWindow {
+		bucket = time.Nanosecond
+	}
 	start := ""
 	if filters.StartTime != nil {
-		start = filters.StartTime.UTC().Truncate(bucket).Format(time.RFC3339)
+		start = filters.StartTime.UTC().Truncate(bucket).Format(time.RFC3339Nano)
 	}
 	end := ""
 	if filters.EndTime != nil {
-		end = filters.EndTime.UTC().Truncate(bucket).Format(time.RFC3339)
+		end = filters.EndTime.UTC().Truncate(bucket).Format(time.RFC3339Nano)
 	}
 	return mustMarshalDashboardCacheKey(usageStatsCacheKeyData{
 		RollupVersion:         reportCacheVersion(),
 		StartTime:             start,
 		EndTime:               end,
+		UserSubsiteID:         filters.UserSubsiteID,
+		SelfOperatedSubsiteID: filters.SelfOperatedSubsiteID,
+		PersonalOnly:          filters.PersonalOnly,
+		OmitAccountCost:       filters.OmitAccountCost,
+		StatsScope:            filters.StatsScope,
+		ModelFilterSource:     filters.ModelFilterSource,
 		TeamID:                filters.TeamID,
 		UserID:                filters.UserID,
 		APIKeyID:              filters.APIKeyID,
@@ -64,9 +79,7 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 // getStatsCached 命中则返回缓存,未命中则回源 usageService 并写缓存。
 func (h *UsageHandler) getStatsCached(ctx context.Context, filters usagestats.UsageLogFilters) (*usagestats.UsageStats, bool, error) {
 	key := usageStatsCacheKey(filters)
-	entry, hit, err := usageStatsCache.GetOrLoadContext(ctx, key, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(ctx)
-		defer cancel()
+	entry, hit, err := usageStatsCache.loadReport(ctx, key, false, func(loadCtx context.Context) (any, error) {
 		return h.usageService.GetStatsWithFilters(loadCtx, filters)
 	})
 	if err != nil {

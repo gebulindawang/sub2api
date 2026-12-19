@@ -24,7 +24,7 @@ func TestMigration430SubsitesGroupAutoSyncRule(t *testing.T) {
 	if !strings.Contains(content, "ADD COLUMN IF NOT EXISTS group_auto_sync_rule JSONB NOT NULL DEFAULT '{}'::jsonb") {
 		t.Fatalf("migration %s must add group_auto_sync_rule JSONB column with '{}' default", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

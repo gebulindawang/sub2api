@@ -39,7 +39,7 @@ func TestMigration445SubsiteGroupImageConfig(t *testing.T) {
 	if !strings.Contains(content, "VALIDATE CONSTRAINT chk_subsite_group_configs_image_rate_positive;") {
 		t.Fatalf("migration %s must validate chk_subsite_group_configs_image_rate_positive in a separate VALIDATE CONSTRAINT step", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

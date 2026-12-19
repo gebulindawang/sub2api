@@ -28,12 +28,8 @@ func TestOpsRepositoryGetOpenAITokenStats_PaginationMode(t *testing.T) {
 		PageSize:  10,
 	}
 
-	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM stats`).
-		WithArgs(start, end, groupID, "openai").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(3)))
-
 	rows := sqlmock.NewRows([]string{
-		"model",
+		"total", "model",
 		"request_count",
 		"avg_tokens_per_sec",
 		"avg_first_token_ms",
@@ -41,8 +37,8 @@ func TestOpsRepositoryGetOpenAITokenStats_PaginationMode(t *testing.T) {
 		"avg_duration_ms",
 		"requests_with_first_token",
 	}).
-		AddRow("gpt-4o-mini", int64(20), 21.56, 120.34, int64(3000), int64(850), int64(18)).
-		AddRow("gpt-4.1", int64(20), 10.2, 240.0, int64(2500), int64(900), int64(20))
+		AddRow(int64(3), "gpt-4o-mini", int64(20), 21.56, 120.34, int64(3000), int64(850), int64(18)).
+		AddRow(int64(3), "gpt-4.1", int64(20), 10.2, 240.0, int64(2500), int64(900), int64(20))
 
 	mock.ExpectQuery(`ORDER BY request_count DESC, model ASC\s+LIMIT \$5 OFFSET \$6`).
 		WithArgs(start, end, groupID, "openai", 10, 10).
@@ -81,12 +77,8 @@ func TestOpsRepositoryGetOpenAITokenStats_TopNMode(t *testing.T) {
 		TopN:      5,
 	}
 
-	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM stats`).
-		WithArgs(start, end).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(1)))
-
 	rows := sqlmock.NewRows([]string{
-		"model",
+		"total", "model",
 		"request_count",
 		"avg_tokens_per_sec",
 		"avg_first_token_ms",
@@ -94,7 +86,7 @@ func TestOpsRepositoryGetOpenAITokenStats_TopNMode(t *testing.T) {
 		"avg_duration_ms",
 		"requests_with_first_token",
 	}).
-		AddRow("gpt-4o", int64(5), nil, nil, int64(0), int64(0), int64(0))
+		AddRow(int64(1), "gpt-4o", int64(5), nil, nil, int64(0), int64(0), int64(0))
 
 	mock.ExpectQuery(`ORDER BY request_count DESC, model ASC\s+LIMIT \$3`).
 		WithArgs(start, end, 5).
@@ -114,6 +106,23 @@ func TestOpsRepositoryGetOpenAITokenStats_TopNMode(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestOpsRepositoryGetOpenAITokenStats_EmptyPageKeepsTotal(t *testing.T) {
+	db, mock := newSQLMock(t)
+	start := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	mock.ExpectQuery(`(?s)FROM usage_logs ul.*LEFT JOIN page ON true`).
+		WithArgs(start, end, 10, 40).
+		WillReturnRows(sqlmock.NewRows([]string{"total", "model", "requests", "rate", "first", "tokens", "duration", "measured"}).
+			AddRow(12, nil, 0, nil, nil, 0, 0, 0))
+	stats, err := (&opsRepository{db: db}).GetOpenAITokenStats(context.Background(), &service.OpsOpenAITokenStatsFilter{
+		StartTime: start, EndTime: end, Page: 5, PageSize: 10,
+	})
+	require.NoError(t, err)
+	require.Empty(t, stats.Items)
+	require.Equal(t, int64(12), stats.Total)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestOpsRepositoryGetOpenAITokenStats_EmptyResult(t *testing.T) {
 	db, mock := newSQLMock(t)
 	repo := &opsRepository{db: db}
@@ -128,21 +137,17 @@ func TestOpsRepositoryGetOpenAITokenStats_EmptyResult(t *testing.T) {
 		PageSize:  20,
 	}
 
-	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM stats`).
-		WithArgs(start, end).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(int64(0)))
-
 	mock.ExpectQuery(`ORDER BY request_count DESC, model ASC\s+LIMIT \$3 OFFSET \$4`).
 		WithArgs(start, end, 20, 0).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"model",
+			"total", "model",
 			"request_count",
 			"avg_tokens_per_sec",
 			"avg_first_token_ms",
 			"total_output_tokens",
 			"avg_duration_ms",
 			"requests_with_first_token",
-		}))
+		}).AddRow(int64(0), nil, 0, nil, nil, 0, 0, 0))
 
 	resp, err := repo.GetOpenAITokenStats(context.Background(), filter)
 	require.NoError(t, err)

@@ -55,7 +55,7 @@ func TestMigration465SubsiteUserMigrations(t *testing.T) {
 		}
 	}
 
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }
@@ -89,7 +89,7 @@ func TestMigration466SubsiteUserMigrationsGrants(t *testing.T) {
 		}
 	}
 
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

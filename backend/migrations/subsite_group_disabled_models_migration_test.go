@@ -24,7 +24,7 @@ func TestMigration447SubsiteGroupDisabledModels(t *testing.T) {
 	if !strings.Contains(content, "ADD COLUMN IF NOT EXISTS disabled_models JSONB NOT NULL DEFAULT '[]'::jsonb;") {
 		t.Fatalf("migration %s must add disabled_models JSONB NOT NULL DEFAULT '[]'::jsonb column", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

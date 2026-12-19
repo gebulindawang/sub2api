@@ -57,7 +57,7 @@
         </span>
       </template>
       <template #expanded>
-        <UserBreakdownSubTable :items="breakdownItems" :loading="breakdownLoading" :show-account-cost="showAccountCost" />
+        <UserBreakdownSubTable :items="breakdownItems" :loading="breakdownLoading" :failed="breakdownFailed" @retry="retryBreakdown" :show-account-cost="showAccountCost" />
       </template>
     </DistributionPanel>
     <div v-else class="flex h-48 items-center justify-center text-sm text-muted">
@@ -67,7 +67,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, ref } from 'vue'
+import { computed, h } from 'vue'
+import { useUserBreakdown } from '@/composables/useUserBreakdown'
 import { useI18n } from 'vue-i18n'
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import type { TableColumn } from '@nuxt/ui'
@@ -75,7 +76,7 @@ import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
 import DistributionPanel from './DistributionPanel.vue'
 import { chartTooltipStyle, doughnutDataset, segmentedTabsUi, useChartTheme } from './chartTheme'
-import type { EndpointStat, UserBreakdownItem } from '@/types'
+import type { EndpointStat } from '@/types'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
 
@@ -121,35 +122,18 @@ const emit = defineEmits<{
   'update:source': [value: EndpointSource]
 }>()
 
-const expandedKey = ref<string | null>(null)
-const breakdownItems = ref<UserBreakdownItem[]>([])
-const breakdownLoading = ref(false)
+const { expandedKey, breakdownItems, breakdownLoading, breakdownFailed, toggle, retryBreakdown } =
+  useUserBreakdown(() => [props.startDate, props.endDate, props.filters, props.enableBreakdown, props.source])
 
-const toggleBreakdown = async (endpoint: string) => {
+const toggleBreakdown = (endpoint: string) => {
   if (!props.enableBreakdown) return
-  if (expandedKey.value === endpoint) {
-    expandedKey.value = null
-    return
-  }
-  expandedKey.value = endpoint
-  breakdownLoading.value = true
-  breakdownItems.value = []
-  try {
-    const { getUserBreakdown } = await import('@/api/admin/dashboard')
-    const res = await getUserBreakdown({
-      ...props.filters,
-      start_date: props.startDate,
-      end_date: props.endDate,
-      endpoint,
-      endpoint_type: props.source,
-    })
-    if (expandedKey.value !== endpoint) return
-    breakdownItems.value = res.users || []
-  } catch {
-    if (expandedKey.value === endpoint) breakdownItems.value = []
-  } finally {
-    if (expandedKey.value === endpoint) breakdownLoading.value = false
-  }
+  return toggle(endpoint, {
+    ...props.filters,
+    start_date: props.startDate,
+    end_date: props.endDate,
+    endpoint,
+    endpoint_type: props.source
+  })
 }
 
 const theme = useChartTheme()

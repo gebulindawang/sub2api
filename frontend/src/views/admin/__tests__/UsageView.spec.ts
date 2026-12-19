@@ -1,12 +1,23 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
-import { defineComponent, ref } from 'vue'
+import { flushPromises, mount, enableAutoUnmount } from '@vue/test-utils'
+import { defineComponent, reactive, ref } from 'vue'
 
 import UsageView from '../UsageView.vue'
 
-const observerAuth = vi.hoisted(() => ({ isAdminObserver: false }))
-vi.mock('@/stores/auth', () => ({ useAuthStore: () => observerAuth }))
-beforeEach(() => { observerAuth.isAdminObserver = false })
+enableAutoUnmount(afterEach)
+import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'
+import { bodyFindAll, bodyGet } from '@/components/common/__tests__/overlay-helpers'
+import { invalidateViewCache, setViewCache } from '@/utils/viewCache'
+
+vi.mock('vue-chartjs', () => ({ Doughnut: { template: '<div />' }, Line: { template: '<div />' } }))
+const getUserBreakdown = vi.hoisted(() => vi.fn())
+vi.mock('@/api/admin/dashboard', () => ({ getUserBreakdown }))
+
+const authState = vi.hoisted(() => ({ current: null as unknown as { isAdminObserver: boolean; accountDataEpoch: number } }))
+const observerAuth = reactive({ isAdminObserver: false, accountDataEpoch: 0 })
+authState.current = observerAuth
+vi.mock('@/stores/auth', () => ({ useAuthStore: () => authState.current }))
+beforeEach(() => { observerAuth.isAdminObserver = false; observerAuth.accountDataEpoch = 0 })
 
 const { list, exportList, createAdminExportJob, listAdminExportJobs, cancelAdminExportJob, downloadAdminExportJob, getStats, getSnapshotV2, getById, getAccountById, getModelStats, listErrorLogs, routeQuery } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
@@ -90,7 +101,8 @@ vi.mock('@/stores/app', () => ({
   }),
 }))
 
-vi.mock('@/utils/format', () => ({
+vi.mock('@/utils/format', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/utils/format')>(),
   formatReasoningEffort: (value: string | null | undefined) => value ?? '-',
 }))
 
@@ -100,6 +112,7 @@ vi.mock('vue-i18n', async () => {
     ...actual,
     useI18n: () => ({
       t: (key: string) => messages[key] ?? key,
+      locale: ref('en'),
     }),
   }
 })
@@ -196,13 +209,13 @@ const GroupDistributionChartStub = {
   `,
 }
 
-const mountRouteFilteredUsageView = () => mount(UsageView, {
+const mountRouteFilteredUsageView = (realModelChart = false) => mount(UsageView, {
   global: { stubs: {
     AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
     UsageTable: true, UsageCleanupDialog: true,
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
     DateRangePicker: true, Icon: true, TokenUsageTrend: true,
-    ModelDistributionChart: true, GroupDistributionChart: true,
+    ModelDistributionChart: !realModelChart, GroupDistributionChart: true,
     EndpointDistributionChart: true, UserTokenRanking: true,
   } },
 })
@@ -230,6 +243,89 @@ describe('admin UsageView route filters', () => {
   afterEach(() => {
     Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
     vi.useRealTimers()
+  })
+
+  it('separates failed sections, retries empty results and retains same-query amounts', async () => {
+    routeQuery.user_id = '42'
+    getStats.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+    getModelStats.mockRejectedValueOnce({ status: 504, code: 504, message: 'Report timed out' })
+    getSnapshotV2.mockRejectedValueOnce({ status: 504, code: 504, message: 'Report timed out' })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'UsageStatsCards' }).exists()).toBe(false)
+    for (const section of ['stats', 'model', 'charts']) {
+      const selector = '[data-testid="usage-' + section + '-status"]'
+      expect(wrapper.get(selector).text()).toContain('common.reportFailed')
+      await wrapper.get(selector + ' button').trigger('click')
+      await flushPromises()
+      expect(wrapper.find(selector).exists()).toBe(false)
+    }
+    expect(getModelStats).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true }))
+    expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ refresh: true }))
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats').total_requests).toBe(0)
+    getStats.mockRejectedValueOnce(new Error('500'))
+    ;(wrapper.vm as any).applyFilters()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="usage-stats-status"]').text()).toContain('common.reportStale')
+    getStats.mockRejectedValueOnce(new Error('500'))
+    await (wrapper.vm as any).refreshData()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="usage-stats-status"]').text()).toContain('common.reportStale')
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats').total_requests).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('keeps the real model source tabs usable through failure and discards a late source response', async () => {
+    routeQuery.user_id = '42'
+    const model = { model: 'requested-example', requests: 1, total_tokens: 5, cost: 0, actual_cost: 0 }
+    let finish!: (response: unknown) => void
+    getModelStats.mockResolvedValueOnce({ models: [model] })
+      .mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountRouteFilteredUsageView(true)
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    const chart = wrapper.getComponent(ModelDistributionChart)
+    expect(chart.text()).toContain('requested-example')
+    const source = (name: string) => chart.findAll('[role="tab"]').find(tab => tab.text() === name)!
+    const status = '[data-testid="usage-model-status"]'
+    await source('usage.upstreamModel').trigger('mousedown', { button: 0 })
+    await flushPromises()
+    expect(wrapper.get(status).text()).toContain('common.reportFailed')
+    expect(chart.text()).not.toContain('admin.dashboard.noDataAvailable')
+    await source('Requested model').trigger('mousedown', { button: 0 })
+    await flushPromises()
+    expect(chart.text()).toContain('requested-example')
+    expect(wrapper.find(status).exists()).toBe(false)
+    await source('usage.mapping').trigger('mousedown', { button: 0 })
+    await flushPromises()
+    expect(getModelStats.mock.lastCall?.[0].model_source).toBe('mapping')
+    const signal = getModelStats.mock.lastCall?.[0].signal
+    await source('Requested model').trigger('mousedown', { button: 0 })
+    expect(signal.aborted).toBe(true)
+    finish({ models: [{ ...model, model: 'late-mapping' }] })
+    await flushPromises()
+    expect(chart.text()).toContain('requested-example')
+    expect(chart.text()).not.toContain('late-mapping')
+    wrapper.unmount()
+  })
+
+  it('retries the initial model error and distinguishes an empty success', async () => {
+    routeQuery.user_id = '42'
+    getModelStats.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+    const wrapper = mountRouteFilteredUsageView(true)
+    await vi.advanceTimersByTimeAsync(150)
+    await flushPromises()
+    const chart = wrapper.getComponent(ModelDistributionChart)
+    expect(chart.findAll('[role="tab"]').map(tab => tab.text())).toContain('Requested model')
+    expect(chart.text()).not.toContain('admin.dashboard.noDataAvailable')
+    await wrapper.get('[data-testid="usage-model-status"] button').trigger('click')
+    await flushPromises()
+    expect(chart.text()).toContain('admin.dashboard.noDataAvailable')
+    expect(wrapper.find('[data-testid="usage-model-status"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('keeps observer usage available without identity lookups, privileged tabs or actions', async () => {
@@ -1050,6 +1146,143 @@ describe('admin UsageView refresh window', () => {
     } },
   })
 
+  const mountRealFilters = () => mount(UsageView, {
+    attachTo: document.body,
+    global: { stubs: {
+      AppLayout: AppLayoutStub, UsageTable: true, UsageCleanupDialog: true,
+      UserBalanceHistoryModal: true, Pagination: true, Select: true, Icon: true,
+      TokenUsageTrend: true, GroupDistributionChart: true, EndpointDistributionChart: true,
+      UserTokenRanking: true,
+    } },
+  })
+
+  it.each([
+    { preset: 'dates.today', picker: 1, start: '2026-12-19T00:00:00', end: '2026-12-19T23:59:59' },
+    { preset: 'dates.last24Hours', picker: 0, start: '2026-12-18T00:00:20', end: '2026-12-19T00:00:20' },
+  ])('refreshes $preset through the real controls without retaining amounts or splits for the old scope', async ({ preset, picker, start, end }) => {
+    vi.setSystemTime(new Date(2026, 11, 18, 23, 59, 40))
+    routeQuery.user_id = '42'
+    listAdminExportJobs.mockResolvedValue([])
+    getUserBreakdown.mockReset()
+    let finishBreakdown!: (response: unknown) => void
+    getUserBreakdown.mockImplementationOnce(() => new Promise(resolve => { finishBreakdown = resolve }))
+    const wrapper = mountRealFilters()
+    try {
+      await vi.advanceTimersByTimeAsync(130)
+      const amount = { ...await getStats.mock.results[0].value, total_actual_cost: 12.3456, total_cost: 12.3456 }
+      const model = { model: 'old-report-model', requests: 1, total_tokens: 5, cost: 0, actual_cost: 0 }
+      getStats.mockResolvedValueOnce(amount)
+      getModelStats.mockResolvedValueOnce({ models: [model] })
+      const triggers = wrapper.findAll('[data-test="date-range-trigger"]')
+      await triggers[picker].trigger('click')
+      await flushPromises()
+      await bodyFindAll('[data-test="date-range-preset"]').find(button => button.text() === preset)!.trigger('click')
+      await flushPromises()
+      const modelButton = (name: string) => 'button[title="' + name + '"]'
+      expect(wrapper.text()).toContain('$12.3456')
+      await wrapper.get(modelButton(model.model)).trigger('click')
+      await flushPromises()
+      expect(getUserBreakdown).toHaveBeenCalledTimes(1)
+      const breakdown = getUserBreakdown.mock.lastCall?.[0]
+      expect(breakdown).toEqual(expect.objectContaining({ model: model.model, start_date: expect.stringContaining('2026-12-'), end_date: expect.stringContaining('2026-12-18') }))
+
+      let finishOldModel!: (response: unknown) => void
+      let failNewModel!: (reason: unknown) => void
+      getModelStats.mockImplementationOnce(() => new Promise(resolve => { finishOldModel = resolve }))
+        .mockImplementationOnce(() => new Promise((_, reject) => { failNewModel = reject }))
+      getStats.mockResolvedValueOnce(amount).mockRejectedValueOnce({ status: 504, code: 504, message: 'Report timed out' })
+      const refresh = wrapper.get('[data-testid="usage-filters-refresh"]')
+      await refresh.trigger('click')
+      expect(wrapper.text()).toContain('$12.3456')
+      expect(wrapper.get('[data-testid="usage-model-status"]').text()).toContain('common.reportStale')
+      const oldModelSignal = getModelStats.mock.lastCall?.[0].signal
+
+      vi.setSystemTime(new Date(2026, 11, 19, 0, 0, 20))
+      await refresh.trigger('click')
+      await flushPromises()
+      expect(oldModelSignal.aborted).toBe(true)
+      expect(breakdown.signal.aborted).toBe(true)
+      expect(wrapper.text()).not.toContain('$12.3456')
+      expect(wrapper.find(modelButton(model.model)).exists()).toBe(false)
+      expect(wrapper.get('[data-testid="usage-model-status"]').text()).not.toContain('common.reportStale')
+      const dates = { start_date: start, end_date: end }
+      expect(list).toHaveBeenLastCalledWith(expect.objectContaining(dates), expect.anything())
+      expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining({ ...dates, nocache: 1 }))
+      expect(getModelStats).toHaveBeenLastCalledWith(expect.objectContaining({ ...dates, refresh: true }))
+      expect(getSnapshotV2).toHaveBeenLastCalledWith(expect.objectContaining({ ...dates, refresh: true }))
+      finishOldModel({ models: [model] })
+      finishBreakdown({ users: [{ user_id: 19, email: 'old-split@example.test' }] })
+      failNewModel({ status: 500, code: 500, message: 'Report failed' })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('old-split@example.test')
+      expect(wrapper.find(modelButton(model.model)).exists()).toBe(false)
+      const recovered = { ...model, model: 'current-report-model' }
+      getModelStats.mockResolvedValueOnce({ models: [recovered] })
+      await wrapper.get('[data-testid="usage-model-status"] button').trigger('click')
+      await wrapper.get('[data-testid="usage-stats-status"] button').trigger('click')
+      await flushPromises()
+      getUserBreakdown.mockResolvedValueOnce({ users: [] })
+      await wrapper.get(modelButton(recovered.model)).trigger('click')
+      await flushPromises()
+      expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ ...dates, model: recovered.model }))
+      expect(wrapper.text()).toContain('$0.0000')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('retains the real custom window and its figures on same-scope refresh failure', async () => {
+    vi.setSystemTime(new Date(2026, 11, 18, 23, 59, 40))
+    routeQuery.user_id = '42'
+    listAdminExportJobs.mockResolvedValue([])
+    const wrapper = mountRealFilters()
+    try {
+      await vi.advanceTimersByTimeAsync(130)
+      const custom = { start_date: '2026-12-10T12:30:00', end_date: '2026-12-11T18:15:00' }
+      getStats.mockResolvedValueOnce({ ...await getStats.mock.results[0].value, total_actual_cost: 4.25 })
+      await wrapper.get('[data-test="date-range-trigger"]').trigger('click')
+      await flushPromises()
+      await bodyGet('input[aria-label="dates.startDate"]').setValue(custom.start_date)
+      await bodyGet('input[aria-label="dates.endDate"]').setValue(custom.end_date)
+      await bodyGet('[data-test="date-range-apply"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('$4.2500')
+      vi.setSystemTime(new Date(2026, 11, 19, 0, 0, 20))
+      getStats.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+      await wrapper.get('[data-testid="usage-filters-refresh"]').trigger('click')
+      await flushPromises()
+      expect(getStats).toHaveBeenLastCalledWith(expect.objectContaining({ ...custom, nocache: 1 }))
+      expect(wrapper.get('[data-testid="usage-stats-status"]').text()).toContain('common.reportStale')
+      expect(wrapper.text()).toContain('$4.2500')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not hydrate cached amounts or model rows from a previous rolling window', async () => {
+    vi.setSystemTime(new Date(2026, 11, 19, 0, 0, 20))
+    const key = 'admin:usage:init'
+    setViewCache(key, {
+      pageSize: 20, startDate: '2026-12-17T23:59:55', endDate: '2026-12-18T23:59:55',
+      stats: { total_actual_cost: 8.7654 },
+      requestedModels: [{ model: 'cached-old-model', requests: 1, total_tokens: 5, cost: 0, actual_cost: 0 }],
+    })
+    getStats.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+    getModelStats.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+    const wrapper = mountRealFilters()
+    try {
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('$8.7654')
+      expect(wrapper.text()).not.toContain('cached-old-model')
+      expect(wrapper.get('[data-testid="usage-stats-status"]').text()).not.toContain('common.reportStale')
+      expect(wrapper.get('[data-testid="usage-model-status"]').text()).not.toContain('common.reportStale')
+    } finally {
+      wrapper.unmount()
+      invalidateViewCache(key)
+    }
+  })
+
   it('slides an active preset window to now and reloads from page 1', async () => {
     const wrapper = mountWithSlider(sliderDateRangeStub({ startDate: '2026-10-17T10:44:00', endDate: '2026-10-17T10:44:00' }))
     vi.advanceTimersByTime(120)
@@ -1228,6 +1461,95 @@ describe('admin UsageView manual query', () => {
 
     const cleanupDialog = wrapper.findComponent({ name: 'UsageCleanupDialog' })
     expect(cleanupDialog.props('filters')).toEqual(expect.not.objectContaining({ model: 'draft-only' }))
+    wrapper.unmount()
+  })
+})
+
+
+describe('admin UsageView same-route permission changes', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    Object.keys(routeQuery).forEach(key => delete routeQuery[key])
+    list.mockReset().mockResolvedValue({ items: [], total: 0, pages: 0 })
+    getStats.mockReset().mockResolvedValue({ total_requests: 0, total_tokens: 0, endpoints: [] })
+    getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
+    getModelStats.mockReset().mockResolvedValue({ models: [] })
+    listErrorLogs.mockReset().mockResolvedValue({ items: [{ id: 267, error_message: 'private error' }], total: 1 })
+  })
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers() })
+
+  const mountPermissionView = () => mount(UsageView, {
+    global: { stubs: {
+      AppLayout: AppLayoutStub, UsageStatsCards: true, UsageFilters: UsageFiltersStub,
+      UsageTable: true, UsageCleanupDialog: true, UserBalanceHistoryModal: true,
+      Pagination: true, Select: true, DateRangePicker: true, Icon: true,
+      TokenUsageTrend: true, ModelDistributionChart: true, GroupDistributionChart: true,
+      EndpointDistributionChart: true, UserTokenRanking: UserTokenRankingStub,
+      OpsErrorLogTable: true, OpsErrorDetailModal: true,
+    } },
+  })
+
+  it('clears mounted privileged panels and local values immediately on same-UID downgrade', async () => {
+    const wrapper = mountPermissionView()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.switchTab('ranking')
+    vm.switchTab('errors')
+    await flushPromises()
+    expect(vm.errRows).toHaveLength(1)
+    expect(vm.errorsMounted).toBe(true)
+    expect(vm.rankingMounted).toBe(true)
+    vm.showErrorModal = true
+    vm.selectedErrorId = 267
+    const instance = wrapper.vm
+    observerAuth.isAdminObserver = true
+    observerAuth.accountDataEpoch += 1
+    expect(vm.errRows).toEqual([])
+    expect(vm.errTotal).toBe(0)
+    expect(vm.activeTab).toBe('usage')
+    expect(vm.errorsMounted).toBe(false)
+    expect(vm.rankingMounted).toBe(false)
+    expect(vm.showErrorModal).toBe(false)
+    expect(vm.selectedErrorId).toBeNull()
+    await flushPromises()
+    expect(wrapper.vm).toBe(instance)
+    expect(wrapper.findAll('[data-testid="usage-detail-tab"]')).toHaveLength(1)
+    expect(wrapper.find('[data-test="ranking"]').exists()).toBe(false)
+    const count = listErrorLogs.mock.calls.length
+    vm.switchTab('errors')
+    await vm.loadAdminErrors()
+    vm.switchTab('ranking')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenCalledTimes(count)
+    expect(vm.activeTab).toBe('usage')
+    observerAuth.isAdminObserver = false
+    observerAuth.accountDataEpoch += 1
+    vm.switchTab('errors')
+    await flushPromises()
+    expect(vm.errRows).toHaveLength(1)
+    expect(wrapper.findAll('[data-testid="usage-detail-tab"]')).toHaveLength(3)
+    wrapper.unmount()
+  })
+
+  it('rejects a pre-downgrade error response after downgrade and after a later regrant', async () => {
+    let finish!: (data: unknown) => void
+    listErrorLogs.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountPermissionView()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.switchTab('errors')
+    await flushPromises()
+    observerAuth.isAdminObserver = true
+    observerAuth.accountDataEpoch += 1
+    observerAuth.isAdminObserver = false
+    observerAuth.accountDataEpoch += 1
+    vm.switchTab('errors')
+    await flushPromises()
+    expect(vm.errRows).toEqual([{ id: 267, error_message: 'private error' }])
+    finish({ items: [{ id: 99, error_message: 'late private error' }], total: 999 })
+    await flushPromises()
+    expect(vm.errRows).toEqual([{ id: 267, error_message: 'private error' }])
+    expect(vm.errTotal).toBe(1)
     wrapper.unmount()
   })
 })

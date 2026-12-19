@@ -4,6 +4,7 @@
     <template #left>
       <DateRangePicker
         ref="dateRangeRef"
+        :include-time="includeTime"
         class="dash-range -ms-1"
         trigger-class="max-sm:h-9 max-sm:min-h-9 max-sm:bg-default max-sm:ring-default"
         :start-date="startDate"
@@ -46,6 +47,7 @@ import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import PageToolbar from '@/components/layout/PageToolbar.vue'
 
 const props = defineProps<{
+  includeTime?: boolean
   startDate: string
   endDate: string
   granularity: string

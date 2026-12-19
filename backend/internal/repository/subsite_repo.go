@@ -44,6 +44,7 @@ var _ service.SubsiteGroupRateHistoryReader = (*subsiteRepository)(nil)
 var _ service.SubsiteUserNoteWriter = (*subsiteRepository)(nil)
 var _ service.SubsiteUserNoteReader = (*subsiteRepository)(nil)
 var _ service.SubsiteUserEmailResolver = (*subsiteRepository)(nil)
+var _ service.SubsiteCommissionSubsiteThawer = (*subsiteRepository)(nil)
 
 func isPGUniqueViolation(err error) bool {
 	var pqErr *pq.Error
@@ -151,6 +152,9 @@ func (r *subsiteRepository) CreateSubsite(ctx context.Context, subsite *service.
 	// and block promotion if they own an active subsite-scoped team.
 	if err := detachUserFromSubsiteTeamsTx(ctx, tx, subsite.OwnerUserID); err != nil {
 		return err
+	}
+	if _, err := tx.ExecContext(ctx, inheritUserPayoutAccountToSubsiteSQL, subsite.ID, subsite.OwnerUserID); err != nil {
+		return fmt.Errorf("inherit user payout account to subsite: %w", err)
 	}
 	if oldSubsiteID, cleared, err := clearUserSubsiteIDInTx(ctx, tx, subsite.OwnerUserID); err != nil {
 		return fmt.Errorf("clear owner prior subsite_id: %w", err)
@@ -1901,6 +1905,13 @@ func (r *subsiteRepository) ListSubsiteGroupToggleHistory(
 	}
 	if filter.Page < 1 {
 		filter.Page = 1
+	} else if filter.Page > service.SubsiteGroupToggleHistoryMaxPage {
+		filter.Page = service.SubsiteGroupToggleHistoryMaxPage
+	}
+	if filter.PageSize < 1 {
+		filter.PageSize = pagination.DefaultPagination().PageSize
+	} else if filter.PageSize > service.SubsiteGroupToggleHistoryMaxPageSize {
+		filter.PageSize = service.SubsiteGroupToggleHistoryMaxPageSize
 	}
 	where := []string{"h.subsite_id = $1"}
 	args := []any{subsiteID}
@@ -1910,7 +1921,11 @@ func (r *subsiteRepository) ListSubsiteGroupToggleHistory(
 	case service.SubsiteGroupToggleActionUnlisted:
 		where = append(where, "h.new_enabled = FALSE")
 	}
-	if search := strings.TrimSpace(filter.Search); search != "" {
+	search := strings.TrimSpace(filter.Search)
+	if runes := []rune(search); len(runes) > service.SubsiteGroupToggleHistoryMaxSearchRunes {
+		search = string(runes[:service.SubsiteGroupToggleHistoryMaxSearchRunes])
+	}
+	if search != "" {
 		pattern := "%" + escapeSQLLike(search) + "%"
 		args = append(args, pattern, search)
 		patternArg := len(args) - 1
@@ -2516,6 +2531,114 @@ func (r *subsiteRepository) ThawDueCommissionsAtomic(ctx context.Context, now ti
 	return res, nil
 }
 
+// ThawDueCommissionsForSubsiteAtomic thaws matured frozen commission entries
+// (both usage spread and unified affiliate rebates) for a single subsite on demand.
+// Preserves global lock order: L3 subsite_commission_ledger(SKIP LOCKED) -> L4 subsite_wallets(FOR UPDATE).
+func (r *subsiteRepository) ThawDueCommissionsForSubsiteAtomic(ctx context.Context, subsiteID int64, now time.Time, batchLimit int) (*service.SubsiteThawResult, error) {
+	if r == nil || r.db == nil || subsiteID <= 0 {
+		return &service.SubsiteThawResult{}, nil
+	}
+	if batchLimit <= 0 {
+		batchLimit = 200
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, spread_amount::text, reversed_amount::text
+		   FROM subsite_commission_ledger
+		  WHERE subsite_id = $1 AND status = 'frozen' AND thaw_at IS NOT NULL AND thaw_at <= $2
+		  ORDER BY thaw_at ASC, id ASC
+		  LIMIT $3
+		  FOR UPDATE SKIP LOCKED`,
+		subsiteID, now.UTC(), batchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]int64, 0)
+	totalAmt := decimal.Zero
+	for rows.Next() {
+		var id int64
+		var spreadRaw, revRaw string
+		if err := rows.Scan(&id, &spreadRaw, &revRaw); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		rem := subsiteParseDecimal(spreadRaw).Sub(subsiteParseDecimal(revRaw))
+		if rem.IsNegative() {
+			rem = decimal.Zero
+		}
+		ids = append(ids, id)
+		totalAmt = totalAmt.Add(subsiteTrunc8(rem))
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	res := &service.SubsiteThawResult{}
+	if len(ids) == 0 {
+		return res, tx.Commit()
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE subsite_commission_ledger
+		    SET status = 'thawed', thawed_at = $1
+		  WHERE id = ANY($2)`,
+		now.UTC(), pq.Array(ids),
+	); err != nil {
+		return nil, err
+	}
+
+	amt := subsiteTrunc8(totalAmt)
+	var frozenRaw, availRaw, debtRaw string
+	if err := tx.QueryRowContext(ctx,
+		`SELECT frozen_commission::text, available_commission::text, debt_balance::text
+		   FROM subsite_wallets WHERE subsite_id = $1 FOR UPDATE`,
+		subsiteID,
+	).Scan(&frozenRaw, &availRaw, &debtRaw); err != nil {
+		return nil, err
+	}
+	frozen := subsiteParseDecimal(frozenRaw).Sub(amt)
+	if frozen.IsNegative() {
+		frozen = decimal.Zero
+	}
+	debt := subsiteParseDecimal(debtRaw)
+	offset := decimal.Min(debt, amt)
+	debt = debt.Sub(offset)
+	avail := subsiteParseDecimal(availRaw).Add(amt.Sub(offset))
+	if debt.IsPositive() && avail.IsPositive() {
+		extraOffset := decimal.Min(debt, avail)
+		debt = debt.Sub(extraOffset)
+		avail = avail.Sub(extraOffset)
+		offset = offset.Add(extraOffset)
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE subsite_wallets
+		    SET frozen_commission = $1, available_commission = $2, debt_balance = $3, updated_at = NOW()
+		  WHERE subsite_id = $4`,
+		subsiteTrunc8(frozen).StringFixed(8),
+		subsiteTrunc8(avail).StringFixed(8),
+		subsiteTrunc8(debt).StringFixed(8),
+		subsiteID,
+	); err != nil {
+		return nil, err
+	}
+
+	res.ThawedCount = len(ids)
+	res.ThawedAmount = amt
+	res.DebtOffset = offset
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func (r *subsiteRepository) ReverseCommissionForUserOrderAtomic(
 	ctx context.Context,
 	subsiteID, userID, orderID int64,
@@ -2567,7 +2690,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderAtomic(
 		rows, err = tx.QueryContext(ctx,
 			`SELECT id, spread_amount::text, reversed_amount::text
 			   FROM subsite_commission_ledger
-			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3
+			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND status = 'frozen' AND spread_amount > reversed_amount AND created_at >= $3
 			  ORDER BY id ASC
 			  FOR UPDATE`,
 			subsiteID, userID, since.UTC(),
@@ -2576,7 +2699,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderAtomic(
 		rows, err = tx.QueryContext(ctx,
 			`SELECT id, spread_amount::text, reversed_amount::text
 			   FROM subsite_commission_ledger
-			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'frozen' AND spread_amount > reversed_amount
+			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND status = 'frozen' AND spread_amount > reversed_amount
 			  ORDER BY id ASC
 			  FOR UPDATE`,
 			subsiteID, userID,
@@ -2646,7 +2769,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderAtomic(
 			thawedRows, tErr = tx.QueryContext(ctx,
 				`SELECT id, spread_amount::text, reversed_amount::text
 				   FROM subsite_commission_ledger
-				  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3
+				  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND status = 'thawed' AND spread_amount > reversed_amount AND created_at >= $3
 				  ORDER BY id ASC
 				  FOR UPDATE`,
 				subsiteID, userID, since.UTC(),
@@ -2655,7 +2778,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderAtomic(
 			thawedRows, tErr = tx.QueryContext(ctx,
 				`SELECT id, spread_amount::text, reversed_amount::text
 				   FROM subsite_commission_ledger
-				  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND status = 'thawed' AND spread_amount > reversed_amount
+				  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND status = 'thawed' AND spread_amount > reversed_amount
 				  ORDER BY id ASC
 				  FOR UPDATE`,
 				subsiteID, userID,
@@ -2825,7 +2948,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderByCumulativeRatioAtomic
 		rows, err = tx.QueryContext(ctx,
 			`SELECT id, status, spread_amount::text, reversed_amount::text
 			   FROM subsite_commission_ledger
-			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND spread_amount > 0 AND status IN ('frozen', 'thawed') AND spread_amount > reversed_amount AND created_at >= $3
+			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND spread_amount > 0 AND status IN ('frozen', 'thawed') AND spread_amount > reversed_amount AND created_at >= $3
 			  ORDER BY id ASC
 			  FOR UPDATE`,
 			subsiteID, userID, since.UTC(),
@@ -2834,7 +2957,7 @@ func (r *subsiteRepository) ReverseCommissionForUserOrderByCumulativeRatioAtomic
 		rows, err = tx.QueryContext(ctx,
 			`SELECT id, status, spread_amount::text, reversed_amount::text
 			   FROM subsite_commission_ledger
-			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND spread_amount > 0 AND status IN ('frozen', 'thawed') AND spread_amount > reversed_amount
+			  WHERE subsite_id = $1 AND user_id = $2 AND funding_scope = 'personal' AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool') AND spread_amount > 0 AND status IN ('frozen', 'thawed') AND spread_amount > reversed_amount
 			  ORDER BY id ASC
 			  FOR UPDATE`,
 			subsiteID, userID,
@@ -4045,7 +4168,13 @@ func (r *subsiteRepository) listCommissionLedgerInternal(ctx context.Context, su
 		pattern := "%" + escapeSQLLike(search) + "%"
 		args = append(args, pattern)
 		p := len(args)
-		where = append(where, fmt.Sprintf(`(l.source_ref_id ILIKE $%d ESCAPE '\' OR COALESCE(u.email, '') ILIKE $%d ESCAPE '\' OR COALESCE(s.site_name, '') ILIKE $%d ESCAPE '\' OR COALESCE(l.note, '') ILIKE $%d ESCAPE '\')`, p, p, p, p))
+		if subsiteID != nil {
+			// Owner view: never match raw email of main-site invitees or cross-subsite users
+			// so search cannot act as a character-by-character email oracle.
+			where = append(where, fmt.Sprintf(`(l.source_ref_id ILIKE $%d ESCAPE '\' OR (l.source_type <> 'main_site_invite_rebate' AND (u.id = s.owner_user_id OR u.subsite_id = l.subsite_id) AND COALESCE(u.email, '') ILIKE $%d ESCAPE '\') OR COALESCE(s.site_name, '') ILIKE $%d ESCAPE '\' OR COALESCE(l.note, '') ILIKE $%d ESCAPE '\')`, p, p, p, p))
+		} else {
+			where = append(where, fmt.Sprintf(`(l.source_ref_id ILIKE $%d ESCAPE '\' OR COALESCE(u.email, '') ILIKE $%d ESCAPE '\' OR COALESCE(s.site_name, '') ILIKE $%d ESCAPE '\' OR COALESCE(l.note, '') ILIKE $%d ESCAPE '\')`, p, p, p, p))
+		}
 	}
 	if filter.StartAt != nil {
 		args = append(args, *filter.StartAt)
@@ -4069,7 +4198,7 @@ func (r *subsiteRepository) listCommissionLedgerInternal(ctx context.Context, su
 	args = append(args, filter.Limit(), filter.Offset())
 	rows, err := r.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT l.id, l.subsite_id, COALESCE(s.site_name, ''), l.source_type, l.source_ref_id,
-		                    l.user_id, COALESCE(u.email, ''), l.group_id, COALESCE(g.name, ''), l.order_id,
+		                    l.user_id, COALESCE(u.email, ''), u.subsite_id, s.owner_user_id, l.group_id, COALESCE(g.name, ''), l.order_id,
 		                    l.billed_amount::double precision, l.platform_cost::double precision,
 		                    l.spread_amount::double precision, l.status, l.thaw_at, l.thawed_at,
 		                    l.reversed_amount::double precision, l.note, l.created_at
@@ -4087,15 +4216,23 @@ func (r *subsiteRepository) listCommissionLedgerInternal(ctx context.Context, su
 	out := make([]service.SubsiteCommissionLedgerEntry, 0)
 	for rows.Next() {
 		var e service.SubsiteCommissionLedgerEntry
-		var userID, groupID, orderID sql.NullInt64
+		var userID, userSubsiteID, ownerUserID, groupID, orderID sql.NullInt64
 		var thawAt, thawedAt sql.NullTime
 		if err := rows.Scan(
 			&e.ID, &e.SubsiteID, &e.SubsiteName, &e.SourceType, &e.SourceRefID,
-			&userID, &e.UserEmail, &groupID, &e.GroupName, &orderID,
+			&userID, &e.UserEmail, &userSubsiteID, &ownerUserID, &groupID, &e.GroupName, &orderID,
 			&e.BilledAmount, &e.PlatformCost, &e.SpreadAmount,
 			&e.Status, &thawAt, &thawedAt, &e.ReversedAmount, &e.Note, &e.CreatedAt,
 		); err != nil {
 			return nil, nil, err
+		}
+		if subsiteID != nil && strings.TrimSpace(e.UserEmail) != "" {
+			isMainSiteRebate := e.SourceType == service.SubsiteLedgerSourceMainSiteInviteRebate
+			isOwnerSelf := userID.Valid && ownerUserID.Valid && userID.Int64 == ownerUserID.Int64
+			isSameSubsiteMember := userSubsiteID.Valid && userSubsiteID.Int64 == e.SubsiteID
+			if isMainSiteRebate || (!isOwnerSelf && !isSameSubsiteMember) {
+				e.UserEmail = service.MaskEmail(e.UserEmail)
+			}
 		}
 		if userID.Valid {
 			v := userID.Int64
@@ -6580,6 +6717,7 @@ func (r *subsiteRepository) SumUserEarnedSpreadSince(ctx context.Context, subsit
 		  WHERE subsite_id = $1
 		    AND user_id = $2
 		    AND funding_scope = 'personal'
+		    AND source_type IN ('usage', 'media', 'batch_image', 'video', 'ws', 'tool')
 		    AND spread_amount > 0
 		    AND status IN ('frozen', 'thawed')
 		    AND created_at >= $3`,
@@ -7432,6 +7570,19 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// L1: Lock any existing owned subsites in deterministic ascending id order
+	// BEFORE locking L6 users so canonical DAG order (L1 subsites -> L6 users)
+	// is preserved and AB-BA deadlocks with withdrawal/merge transactions cannot occur.
+	var existingSubsiteID int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id FROM subsites WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE`,
+		input.UserID,
+	).Scan(&existingSubsiteID); err == nil {
+		return nil, service.ErrSubsiteAlreadyExists
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("check existing owned subsite: %w", err)
+	}
+
 	var (
 		uid               int64
 		userStatus        string
@@ -7459,16 +7610,6 @@ func (r *subsiteRepository) CreateSubsiteApplicationAtomic(ctx context.Context, 
 	}
 	if userSubsiteID.Valid && userSubsiteID.Int64 > 0 {
 		return nil, service.ErrSubsiteDownstreamUserForbidden
-	}
-
-	var existingSubsiteID int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`,
-		input.UserID,
-	).Scan(&existingSubsiteID); err == nil {
-		return nil, service.ErrSubsiteAlreadyExists
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("check existing owned subsite: %w", err)
 	}
 
 	var pendingAppID int64
@@ -7673,6 +7814,19 @@ func (r *subsiteRepository) ApproveApplicationAtomic(ctx context.Context, appID,
 		return nil, nil, fmt.Errorf("lookup subsite application applicant: %w", err)
 	}
 
+	// Lock order: L1 subsites -> teams -> team_members -> L6 users -> subsite_applications
+	// (matching UpdateSubsiteStatus and preventing AB-BA deadlocks with withdrawal/merge
+	// transactions that lock L1 subsites -> L6 users).
+	var existingSubsiteID int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id FROM subsites WHERE owner_user_id = $1 ORDER BY id ASC FOR UPDATE`,
+		applicantID,
+	).Scan(&existingSubsiteID); err == nil {
+		return nil, nil, service.ErrSubsiteAlreadyExists
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, fmt.Errorf("check existing subsite on approve: %w", err)
+	}
+
 	// Lock applicant's subsite teams & team_members BEFORE users to match
 	// DepositToTeamAtomic / team_repo lock order (teams -> team_members -> users)
 	// and prevent AB-BA deadlocks while keeping detachUserFromSubsiteTeamsTx inside
@@ -7718,16 +7872,6 @@ func (r *subsiteRepository) ApproveApplicationAtomic(ctx context.Context, appID,
 	}
 	if appStatus != service.SubsiteApplicationStatusPending {
 		return nil, nil, service.ErrSubsiteApplicationNotPending
-	}
-
-	var existingSubsiteID int64
-	if err := tx.QueryRowContext(ctx,
-		`SELECT id FROM subsites WHERE owner_user_id = $1 FOR UPDATE`,
-		applicantID,
-	).Scan(&existingSubsiteID); err == nil {
-		return nil, nil, service.ErrSubsiteAlreadyExists
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, fmt.Errorf("check existing subsite on approve: %w", err)
 	}
 
 	rebateMode := service.SubsiteDefaultRebateMode
@@ -7803,6 +7947,10 @@ func (r *subsiteRepository) ApproveApplicationAtomic(ctx context.Context, appID,
 		sub.ID,
 	); err != nil {
 		return nil, nil, fmt.Errorf("init subsite wallet on approve: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, inheritUserPayoutAccountToSubsiteSQL, sub.ID, sub.OwnerUserID); err != nil {
+		return nil, nil, fmt.Errorf("inherit user payout account on approve: %w", err)
 	}
 
 	if err := detachUserFromSubsiteTeamsTx(ctx, tx, applicantID); err != nil {

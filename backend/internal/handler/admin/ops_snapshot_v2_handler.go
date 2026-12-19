@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -14,7 +15,7 @@ import (
 )
 
 var opsDashboardSnapshotV2LoadSlots = make(chan struct{}, 4)
-var opsDashboardSnapshotV2Cache = newNamedSnapshotCacheWithLoadSlots("ops-dashboard-snapshot-v2", 30*time.Second, opsDashboardSnapshotV2LoadSlots)
+var opsDashboardSnapshotV2Cache = newNamedSnapshotCacheWithLoadSlots("ops-dashboard-snapshot-v2-exact", 30*time.Second, opsDashboardSnapshotV2LoadSlots)
 
 type opsDashboardSnapshotV2Response struct {
 	GeneratedAt string `json:"generated_at"`
@@ -67,13 +68,9 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 	}
 	bucketSeconds := pickThroughputBucketSeconds(endTime.Sub(startTime))
 
-	keyStep := time.Minute
-	if endTime.Sub(startTime) > 24*time.Hour {
-		keyStep = 5 * time.Minute
-	}
 	keyRaw, _ := json.Marshal(opsDashboardSnapshotV2CacheKey{
-		StartTime:    startTime.UTC().Truncate(keyStep).Format(time.RFC3339),
-		EndTime:      endTime.UTC().Truncate(keyStep).Format(time.RFC3339),
+		StartTime:    startTime.UTC().Format(time.RFC3339Nano),
+		EndTime:      endTime.UTC().Format(time.RFC3339Nano),
 		Platform:     filter.Platform,
 		GroupID:      filter.GroupID,
 		QueryMode:    filter.QueryMode,
@@ -81,16 +78,14 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 	})
 	cacheKey := string(keyRaw)
 
-	cached, hit, err := opsDashboardSnapshotV2Cache.GetOrLoadContext(c.Request.Context(), cacheKey, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(c.Request.Context())
-		defer cancel()
+	cached, hit, err := opsDashboardSnapshotV2Cache.loadReport(c.Request.Context(), cacheKey, false, func(loadCtx context.Context) (any, error) {
 		var (
 			overview *service.OpsDashboardOverview
 			trend    *service.OpsThroughputTrendResponse
 			errTrend *service.OpsErrorTrendResponse
 		)
 		g, gctx := errgroup.WithContext(loadCtx)
-		g.Go(func() error {
+		startReportTask(g, func() error {
 			f := *filter
 			result, loadErr := h.opsService.GetDashboardOverview(gctx, &f)
 			if loadErr != nil {
@@ -99,7 +94,7 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 			overview = result
 			return nil
 		})
-		g.Go(func() error {
+		startReportTask(g, func() error {
 			f := *filter
 			result, loadErr := h.opsService.GetThroughputTrend(gctx, &f, bucketSeconds)
 			if loadErr != nil {
@@ -108,7 +103,7 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 			trend = result
 			return nil
 		})
-		g.Go(func() error {
+		startReportTask(g, func() error {
 			f := *filter
 			result, loadErr := h.opsService.GetErrorTrend(gctx, &f, bucketSeconds)
 			if loadErr != nil {
@@ -128,6 +123,9 @@ func (h *OpsHandler) GetDashboardSnapshotV2(c *gin.Context) {
 		}, nil
 	})
 	if err != nil {
+		if opsReportDisconnected(c, err) {
+			return
+		}
 		response.ErrorFrom(c, err)
 		return
 	}

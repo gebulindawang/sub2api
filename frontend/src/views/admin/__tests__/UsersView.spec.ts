@@ -128,6 +128,7 @@ const DataTableStub = {
         <slot name="cell-balance" :value="row.balance" :row="row" />
         <slot name="cell-last_used_at" :value="row.last_used_at" :row="row" />
         <slot name="cell-total_spent" :row="row" />
+        <div data-test="usage-platform"><slot name="cell-usage_openai" :row="row" /></div>
       </div>
     </div>
   `
@@ -149,7 +150,7 @@ const BulkEditUserModalStub = {
   `
 }
 
-const mountBulkDeleteView = () => mount(UsersView, {
+const mountBulkDeleteView = (realTable = false) => mount(UsersView, {
   global: {
     stubs: {
       Tooltip: { template: '<span><slot /></span>' },
@@ -157,7 +158,7 @@ const mountBulkDeleteView = () => mount(UsersView, {
       TablePageLayout: {
         template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
       },
-      DataTable: DataTableStub,
+      DataTable: realTable ? false : DataTableStub,
       Pagination: PaginationStub,
       ConfirmDialog: {
         props: ['show', 'message'],
@@ -220,6 +221,80 @@ describe('admin UsersView', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('never presents an unavailable usage batch as zero and retries it separately', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('user-hidden-columns', '[]')
+    localStorage.setItem('user-column-settings-version', '5')
+    getBatchUsersUsage.mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' }).mockResolvedValueOnce({
+      stats: { 42: { user_id: 42, today_actual_cost: 0, total_actual_cost: 0,
+        by_platform: [{ platform: 'openai', today_actual_cost: 0, total_actual_cost: 0 }] } }
+    })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    expect(wrapper.get('[data-test="usage-platform"]').text()).toContain('common.loading')
+    await vi.advanceTimersByTimeAsync(60)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="user-total-spent-42"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="usage-platform"]').text()).toContain('common.reportFailed')
+    await wrapper.get('[data-testid="user-usage-status"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="user-total-spent-42"]').text()).toBe('$0.0000')
+    expect(wrapper.get('[data-test="usage-platform"]').text()).toContain('$0.0000')
+    expect(listUsers).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('renders real usage cells with known zero, missing platform and failed search kept distinct', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('user-hidden-columns', '[]')
+    localStorage.setItem('user-column-settings-version', '5')
+    getBatchUsersUsage.mockRejectedValueOnce({ status: 504, code: 504, message: 'Report timed out' }).mockResolvedValueOnce({
+      stats: { 42: { user_id: 42, today_actual_cost: 0, total_actual_cost: 0,
+        by_platform: [{ platform: 'openai', today_actual_cost: 0, total_actual_cost: 0 }] } }
+    })
+    const wrapper = mountBulkDeleteView(true)
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60)
+    await flushPromises()
+    const row = () => wrapper.findAll('tbody tr').find(item => item.text().includes('scoped@example.com'))!
+    const status = '[data-testid="user-usage-status"]'
+    expect(row().text()).toContain('common.reportFailed')
+    expect(row().text()).not.toContain('$0.0000')
+    await wrapper.get(status + ' button').trigger('click')
+    await flushPromises()
+    expect(row().text()).toContain('$0.0000')
+    expect(row().text()).toContain('common.noData')
+    const searchFailure = { status: 500, code: 500, message: 'Search failed' }
+    listUsers.mockRejectedValueOnce(searchFailure)
+    await wrapper.get('input[name="admin-users-search"]').setValue('other-user')
+    await vi.advanceTimersByTimeAsync(350)
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith(searchFailure.message)
+    expect(getBatchUsersUsage).toHaveBeenCalledTimes(2)
+    expect(row().text()).toContain('$0.0000')
+    wrapper.unmount()
+  })
+
+  it('ignores late secondary responses after a page change', async () => {
+    vi.useFakeTimers()
+    localStorage.setItem('user-hidden-columns', '[]')
+    localStorage.setItem('user-column-settings-version', '5')
+    let finish!: (response: unknown) => void
+    getBatchUsersUsage.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ stats: { 42: { user_id: 42, today_actual_cost: 2, total_actual_cost: 3, cumulative_actual_cost: 8 } } })
+    const wrapper = mountBulkDeleteView()
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60)
+    await wrapper.get('[data-test="next-page"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(60)
+    finish({ stats: { 42: { user_id: 42, today_actual_cost: 1, total_actual_cost: 1, cumulative_actual_cost: 1 } } })
+    await flushPromises()
+    expect(getBatchUsersUsage.mock.calls[0][1].signal.aborted).toBe(true)
+    expect(wrapper.get('[data-testid="user-total-spent-42"]').text()).toBe('$8.0000')
+    wrapper.unmount()
   })
 
   it('cancels bulk deletion without deleting or clearing selected users', async () => {

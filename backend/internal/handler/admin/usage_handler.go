@@ -500,13 +500,17 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 		UpstreamModelMismatch: upstreamModelMismatch,
 		StartTime:             &startTime,
 		EndTime:               &endTime,
+		ExactWindow:           startDateStr != "" && endDateStr != "",
 	}
 
 	var stats *usagestats.UsageStats
 	// nocache: 绕过缓存直接回源,刷新者本人拿最新;不回写缓存(管理台"我刷新我自己拿最新"语义,非全局失效)。
 	if parseBoolQueryWithDefault(c.Query("nocache"), false) {
-		s, err := h.usageService.GetStatsWithFilters(c.Request.Context(), filters)
+		s, err := h.usageService.GetStatsWithFilters(usagestats.WithUsageStatsCacheBypass(c.Request.Context()), filters)
 		if err != nil {
+			if reportDisconnected(c) {
+				return
+			}
 			response.ErrorFrom(c, err)
 			return
 		}
@@ -515,6 +519,9 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	} else {
 		s, hit, err := h.getStatsCached(c.Request.Context(), filters)
 		if err != nil {
+			if reportDisconnected(c) {
+				return
+			}
 			response.ErrorFrom(c, err)
 			return
 		}

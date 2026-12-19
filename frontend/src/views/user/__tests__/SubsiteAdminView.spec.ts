@@ -4506,4 +4506,178 @@ describe('SubsiteAdminView', () => {
 
     wrapper.unmount()
   })
+
+  it('refreshes overview when switching back to overview after self-operated panel emits updated (#1258)', async () => {
+    apiMock.listSelfOperatedGroups.mockResolvedValue({
+      items: [
+        {
+          id: 8801,
+          name: 'Self Ops',
+          platform: 'anthropic',
+          rate_multiplier: 1,
+          is_exclusive: false,
+          status: 'active',
+          self_operated_funding_mode: 'bonus_only',
+          account_count: 0,
+          active_account_count: 0,
+          created_at: '2026-12-10T00:00:00Z',
+          updated_at: '2026-12-10T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    const overviewCallsBefore = apiMock.getOverview.mock.calls.length
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.selfOperated')
+    const panel = wrapper.findComponent({ name: 'SubsiteSelfOperatedPanel' })
+    expect(panel.exists()).toBe(true)
+
+    // Mutation on selfOperated tab marks overview dirty without spamming getOverview immediately
+    panel.vm.$emit('updated')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore)
+
+    // Switching back to overview triggers a fresh getOverview
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore + 1)
+
+    // Switching away and back again without new mutations does not re-fetch unnecessarily
+    await clickTab(wrapper, 'subsiteAdmin.tabs.selfOperated')
+    await clickTab(wrapper, 'subsiteAdmin.tabs.overview')
+    await flushPromises()
+    expect(apiMock.getOverview).toHaveBeenCalledTimes(overviewCallsBefore + 1)
+
+    wrapper.unmount()
+  })
+
+  it('preserves user-edited managingUserNote when slow openManageUserModal getUser resolves later (#1274)', async () => {
+    const initialUser = {
+      id: 910001,
+      email: 'vip@sub.test',
+      username: 'VIP',
+      status: 'active',
+      balance: 50,
+      total_spent: 0,
+      total_recharged: 50,
+      allowed_groups: null,
+      note: 'Original note',
+      created_at: '2026-12-10T00:00:00Z',
+    }
+    let resolveSlowDetail!: (val: unknown) => void
+    apiMock.listUsers.mockResolvedValueOnce({
+      items: [initialUser],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+    apiMock.listGroups.mockResolvedValue({ items: [], total: 0 })
+    apiMock.getUser.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSlowDetail = resolve }),
+    )
+    apiMock.listUserApiKeys.mockResolvedValueOnce([])
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    await wrapper.get('[data-testid="manage-user-910001"]').trigger('click')
+    await flushPromises()
+
+    const noteInput = wrapper.get('[data-testid="manage-user-note-input"]')
+    expect((noteInput.element as HTMLTextAreaElement).value).toBe('Original note')
+
+    // Owner starts editing the note BEFORE slow getUser() resolves
+    await noteInput.setValue('Freshly edited by owner')
+    await noteInput.trigger('input')
+
+    resolveSlowDetail({ ...initialUser, note: 'Stale server note' })
+    await flushPromises()
+
+    expect((wrapper.get('[data-testid="manage-user-note-input"]').element as HTMLTextAreaElement).value).toBe(
+      'Freshly edited by owner',
+    )
+
+    wrapper.unmount()
+  })
+
+  it('honors ?tab=finance&subtab=ledger and ?tab=finance&subtab=withdrawals deep links and renders ledger source_type badge', async () => {
+    apiMock.listCommissionLedger.mockResolvedValue({
+      items: [
+        {
+          id: 901,
+          subsite_id: 101,
+          source_type: 'main_site_invite_rebate',
+          source_ref_id: 'aff:order-901',
+          user_id: 900101,
+          user_email: 'invitee@example.test',
+          group_id: 0,
+          group_name: '',
+          billed_amount: 10,
+          platform_cost: 0,
+          spread_amount: 2,
+          status: 'thawed',
+          thaw_at: '2026-12-10T00:00:00Z',
+          created_at: '2026-12-08T00:00:00Z',
+        },
+      ],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pages: 1,
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/subsite-admin', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/subsite-admin?tab=finance&subtab=ledger')
+    await router.isReady()
+
+    const wrapper = mount(SubsiteAdminView, {
+      global: {
+        plugins: [router],
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          PageToolbar: { template: '<div><slot name="left" /><slot name="right" /></div>' },
+          UserPageHeader: { template: '<header><slot name="badge" /><slot name="actions" /></header>' },
+          BaseDialog: { template: '<div v-if="show"><slot /><slot name="footer" /></div>', props: ['show'] },
+          ConfirmDialog: { template: '<div />' },
+          SubsiteWithdrawalsPanel: {
+            template: '<div data-testid="stub-subsite-withdrawals-panel" />',
+            methods: { ensureLoaded: () => Promise.resolve(), refresh: () => Promise.resolve() },
+          },
+          Select: {
+            props: ['modelValue', 'options'],
+            emits: ['update:modelValue'],
+            template: '<select :value="modelValue" @change="$emit(\'update:modelValue\', ($event.target).value)"><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    expect(apiMock.listCommissionLedger).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('subsiteAdmin.finance.ledgerSourceTypes.main_site_invite_rebate')
+
+    // Reactive route query change to withdrawals subtab mounts SubsiteWithdrawalsPanel
+    await router.push('/subsite-admin?tab=finance&subtab=withdrawals')
+    await flushPromises()
+    await vi.waitFor(async () => {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="stub-subsite-withdrawals-panel"]').exists()).toBe(true)
+    })
+
+    wrapper.unmount()
+  })
 })

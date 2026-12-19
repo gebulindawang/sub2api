@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { AxiosError, AxiosHeaders } from 'axios'
 import USelect from '@nuxt/ui/components/Select.vue'
+import UTable from '@nuxt/ui/components/Table.vue'
 import { apiClient } from '@/api/client'
 import ChannelOperationsView from '../ChannelOperationsView.vue'
 import * as channels from '@/api/admin/channels'
@@ -52,6 +53,137 @@ function mockPagedScope() {
 }
 
 describe('channel operations workflow', () => {
+  it('shows the catalog before the statistics query completes', async () => {
+    let done!: (result: ops.Snapshot) => void
+    vi.mocked(ops.snapshot).mockImplementationOnce(() => new Promise(resolve => { done = resolve }))
+    const wrapper = mount(ChannelOperationsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('Canonical')
+    expect(wrapper.findAll('fieldset').some(field => field.element.disabled)).toBe(false)
+    expect(wrapper.find('[data-testid="catalog-loading"]').exists()).toBe(false)
+    expect(wrapper.findAllComponents(UTable).map(table => table.props('loading'))).toEqual([false, false])
+    expect(wrapper.find('[data-testid="applied-scope"]').exists()).toBe(false)
+    done(snapshot())
+    await flushPromises()
+    expect(wrapper.find('[data-testid="applied-scope"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('shows directory loading and retries only the directory without hiding valid statistics', async () => {
+    let failFirst!: (reason: unknown) => void
+    let finishRetry!: (result: ops.Catalog) => void
+    let finishRefresh!: (result: ops.Catalog) => void
+    vi.mocked(ops.catalog)
+      .mockImplementationOnce(() => new Promise((_, reject) => { failFirst = reject }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve }))
+      .mockRejectedValueOnce({ status: 504, code: 504, message: 'Directory timed out' })
+      .mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve }))
+    const wrapper = mount(ChannelOperationsView)
+    await flushPromises()
+    const loading = '[data-testid="catalog-loading"]'
+    const error = '[data-testid="catalog-error"]'
+    expect(wrapper.get(loading).text()).toContain('channelOps.loadingCatalog')
+    expect(wrapper.get('[data-testid="applied-scope"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('channelOps.noUpstream')
+    failFirst({ status: 500, code: 500, message: 'Directory failed' })
+    await flushPromises()
+    expect(wrapper.get(error).text()).toContain('channelOps.catalogFailed')
+    expect(wrapper.find(loading).exists()).toBe(false)
+    await wrapper.get(error + ' button').trigger('click')
+    expect(wrapper.find(loading).exists()).toBe(true)
+    expect(ops.snapshot).toHaveBeenCalledTimes(1)
+    finishRetry(catalog)
+    await flushPromises()
+    expect(button(wrapper, 'Provider (#3) · 1').exists()).toBe(true)
+    expect(wrapper.find(loading).exists()).toBe(false)
+
+    await button(wrapper, 'channelOps.refresh').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('channelOps.previousCatalog')
+    await wrapper.get(error + ' button').trigger('click')
+    expect(wrapper.text()).toContain('channelOps.previousCatalog')
+    expect(wrapper.findAll('fieldset').some(field => field.element.disabled)).toBe(true)
+    expect(wrapper.get('[data-testid="applied-scope"]').exists()).toBe(true)
+    expect(ops.snapshot).toHaveBeenCalledTimes(2)
+    finishRefresh({ ...catalog, upstreams: [], accounts: [], upstream_total: 0, total: 0 })
+    await flushPromises()
+    expect(wrapper.text()).toContain('channelOps.noUpstream')
+    expect(wrapper.text()).not.toContain('channelOps.previousCatalog')
+    expect(wrapper.find(error).exists()).toBe(false)
+    expect(wrapper.find(loading).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['another channel', 'overview'])('ends the old directory load when selecting %s with an invalid statistics window', async target => {
+    const otherChannel = { ...channel, id: 17, name: 'Secondary channel' }
+    vi.mocked(channels.list).mockResolvedValue({ items: [channel, otherChannel], total: 2 })
+    vi.mocked(channels.getById).mockImplementation(async id => id === 7 ? channel : otherChannel)
+    let finishOld!: (result: ops.Catalog) => void
+    vi.mocked(ops.catalog).mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockRejectedValueOnce({ status: 500, code: 500, message: 'Directory failed' })
+      .mockResolvedValue({ ...catalog, upstreams: [{ id: 8, name: 'Secondary provider', members: 1 }] })
+    const wrapper = mount(ChannelOperationsView)
+    try {
+      await flushPromises()
+      const oldSignal = vi.mocked(ops.catalog).mock.calls[0][2]
+      expect(wrapper.find('[data-testid="catalog-loading"]').exists()).toBe(true)
+      await button(wrapper, 'channelOps.advancedFilters').trigger('click')
+      const [from, until] = wrapper.findAll<HTMLInputElement>('input[type="datetime-local"]')
+      const priorEnd = until.element.value
+      await until.setValue(from.element.value)
+      if (target === 'overview') {
+        await button(wrapper, 'channelOps.overview').trigger('click')
+      } else {
+        await wrapper.findAll('button[aria-pressed]').find(control => control.text().includes(otherChannel.name))!.trigger('click')
+      }
+      finishOld(catalog)
+      await flushPromises()
+      expect(oldSignal?.aborted).toBe(true)
+      expect(wrapper.text()).toContain('channelOps.invalidWindow')
+      expect(wrapper.find('[data-testid="catalog-loading"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="applied-scope"]').exists()).toBe(false)
+      expect(button(wrapper, 'channelOps.refresh').element.disabled).toBe(false)
+      expect(wrapper.text()).not.toContain('Provider (#3)')
+      expect(ops.snapshot).toHaveBeenCalledTimes(1)
+      if (target === 'overview') {
+        expect(ops.catalog).toHaveBeenCalledTimes(1)
+      } else {
+        expect(ops.catalog).toHaveBeenLastCalledWith(17, expect.anything(), expect.anything())
+        await wrapper.get('[data-testid="catalog-error"] button').trigger('click')
+        await flushPromises()
+        expect(wrapper.text()).toContain('Secondary provider')
+        expect(wrapper.find('[data-testid="catalog-error"]').exists()).toBe(false)
+        expect(ops.snapshot).toHaveBeenCalledTimes(1)
+      }
+      await until.setValue(priorEnd)
+      await wrapper.findAll('form')[1].trigger('submit')
+      await flushPromises()
+      expect(ops.snapshot).toHaveBeenCalledTimes(2)
+      expect(ops.snapshot).toHaveBeenLastCalledWith(expect.objectContaining({ channel_id: target === 'overview' ? 0 : 17 }), expect.anything())
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('allows scope changes during slow statistics and suppresses stale results from the previous scope', async () => {
+    let finishOld!: (result: ops.Snapshot) => void
+    vi.mocked(ops.snapshot).mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockRejectedValueOnce({ status: 500, code: 500, message: 'Report failed' })
+    const wrapper = mount(ChannelOperationsView)
+    await flushPromises()
+    const oldSignal = vi.mocked(ops.snapshot).mock.calls[0][1]
+    await button(wrapper, 'channelOps.overview').trigger('click')
+    await flushPromises()
+    expect(oldSignal?.aborted).toBe(true)
+    expect(ops.snapshot).toHaveBeenLastCalledWith(expect.objectContaining({ channel_id: 0 }), expect.anything())
+    finishOld(snapshot())
+    await flushPromises()
+    expect(wrapper.text()).toContain('channelOps.failed')
+    expect(wrapper.find('[data-testid="applied-scope"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('channelOps.previousData')
+    wrapper.unmount()
+  })
+
   it('renders applied scope badges from the returned snapshot rather than unsaved filter fields', async () => {
     const value = snapshot(); value.scope = { channel_id: 17, upstream_id: -1, account_id: 19, group_id: 21, model: 'returned-model', model_scope: 'recorded', dimension: 'account' }
     vi.mocked(ops.snapshot).mockResolvedValue(value)

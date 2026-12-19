@@ -450,7 +450,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				requestModel = mappedModel
 			}
 		}
-		upstreamModel := normalizeOpenAIModelForUpstream(account, account.GetMappedModel(requestModel))
+		mappedRequestModel := requestModel
+		if !account.IsOpenAIPassthroughEnabled() {
+			mappedRequestModel = account.GetMappedModel(requestModel)
+		}
+		upstreamModel := normalizeOpenAIModelForUpstream(account, mappedRequestModel)
 		if modelMissing || upstreamModel != originalModel {
 			next, setErr := applyPayloadMutation(normalized, "model", upstreamModel)
 			if setErr != nil {
@@ -1138,7 +1142,11 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		if originalModel != "" {
 			mappedModel = strings.TrimSpace(gjson.GetBytes(payload, "model").String())
 			if mappedModel == "" {
-				mappedModel = normalizeOpenAIModelForUpstream(account, account.GetMappedModel(originalModel))
+				mappedFallback := originalModel
+				if !account.IsOpenAIPassthroughEnabled() {
+					mappedFallback = account.GetMappedModel(originalModel)
+				}
+				mappedModel = normalizeOpenAIModelForUpstream(account, mappedFallback)
 			}
 			needModelReplace = mappedModel != "" && mappedModel != originalModel
 			if needModelReplace {

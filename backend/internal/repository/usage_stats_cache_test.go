@@ -306,6 +306,20 @@ func newUsageStatsTestCache(t *testing.T) (*usageStatsCache, *miniredis.Miniredi
 	}), server
 }
 
+func TestAdminReportUsageStatsCachePanicDoesNotPublish(t *testing.T) {
+	cache, store := newUsageStatsTestCache(t)
+	ctx := context.Background()
+	key := usageStatsCacheKey{Query: "report-panic"}
+	_, err := loadUsageStatsCached(cache, ctx, key, func(context.Context) (int, error) {
+		panic("synthetic repository report failure")
+	})
+	require.EqualError(t, err, "admin report load failed")
+	require.Empty(t, store.Keys())
+	value, err := loadUsageStatsCached(cache, ctx, key, func(context.Context) (int, error) { return 16, nil })
+	require.NoError(t, err)
+	require.Equal(t, 16, value)
+}
+
 func TestUsageStatsCacheCollapsesConcurrentRequests(t *testing.T) {
 	cache, _ := newUsageStatsTestCache(t)
 	key := usageStatsCacheKey{Query: "concurrent", APIKeyID: 7}

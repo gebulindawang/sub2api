@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SubsiteUsagePanel from '../SubsiteUsagePanel.vue'
+import { createPinia } from 'pinia'
 
 const {
   saveAsMock,
@@ -89,6 +90,7 @@ const setAdvancedOpenSpy = vi.fn()
 function mountPanel() {
   return mount(SubsiteUsagePanel, {
     global: {
+      plugins: [createPinia()],
       stubs: {
         UsageStatsCards: {
           name: 'UsageStatsCards',

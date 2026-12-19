@@ -9,7 +9,7 @@ import (
 )
 
 func TestPG18P0IndexesV252Migrations(t *testing.T) {
-	violations := validateNewMigrations(FS, migrationGuardBaseline)
+	violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory)
 	require.Empty(t, violations, "migration guard violations: %v", violations)
 
 	cases := []struct {

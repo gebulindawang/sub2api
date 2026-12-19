@@ -200,6 +200,8 @@
 
       <!-- Users Table -->
       <template #table>
+        <ReportStatus v-if="hasVisibleUsageColumn || hasVisibleCumulativeSpendColumn" data-testid="user-usage-status"
+          :failed="usageFailed" :loading="usageLoading" :stale="Object.keys(usageStats).length > 0" @retry="refreshCurrentPageSecondaryData" />
         <DataTable
           :columns="columns"
           :data="sortedUsers"
@@ -390,11 +392,13 @@
 
           <template #cell-total_spent="{ row }">
             <span
+              v-if="usageStats[row.id] && cumulativeLoaded"
               class="whitespace-nowrap font-medium tabular-nums text-highlighted"
               :data-testid="`user-total-spent-${row.id}`"
             >
               ${{ (usageStats[row.id]?.cumulative_actual_cost ?? 0).toFixed(4) }}
             </span>
+            <span v-else class="text-xs text-muted">{{ usagePlaceholder }}</span>
           </template>
 
           <!-- Usage columns: a sort menu (today / last 30 days, desc → asc → off) sorts the current page only -->
@@ -432,15 +436,17 @@
 
           <template #cell-usage="{ row }">
             <PlatformUsageBreakdown
+              v-if="usageStats[row.id]"
               :today="usageStats[row.id]?.today_actual_cost ?? 0"
               :total="usageStats[row.id]?.total_actual_cost ?? 0"
               :by-platform="usageStats[row.id]?.by_platform"
             />
+            <span v-else class="text-xs text-muted">{{ usagePlaceholder }}</span>
           </template>
-          <template #cell-usage_anthropic="{ row }"><PlatformCostCell :usage="getPlatformUsage(row.id, 'anthropic')" /></template>
-          <template #cell-usage_openai="{ row }"><PlatformCostCell :usage="getPlatformUsage(row.id, 'openai')" /></template>
-          <template #cell-usage_gemini="{ row }"><PlatformCostCell :usage="getPlatformUsage(row.id, 'gemini')" /></template>
-          <template #cell-usage_antigravity="{ row }"><PlatformCostCell :usage="getPlatformUsage(row.id, 'antigravity')" /></template>
+          <template v-for="key in PLATFORM_USAGE_COLUMNS" :key="key" #[`cell-${key}`]="{ row }">
+            <PlatformCostCell v-if="platformsLoaded && getPlatformUsage(row.id, USAGE_COLUMN_PLATFORMS[key]!)" :usage="getPlatformUsage(row.id, USAGE_COLUMN_PLATFORMS[key]!)" />
+            <span v-else class="text-xs text-muted">{{ usagePlaceholder }}</span>
+          </template>
 
           <template #cell-concurrency="{ row }">
             <UserConcurrencyCell :user-id="row.id" :current="row.current_concurrency ?? 0" :max="row.concurrency" />
@@ -571,6 +577,8 @@ import type { Column } from '@/components/common/types'
 import type { SelectOption } from '@/components/common/Select.vue'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import TablePageLayout from '@/components/layout/TablePageLayout.vue'
+import ReportStatus from '@/components/common/ReportStatus.vue'
+import { isReportCanceled } from '@/utils/adminReport'
 import DataTable from '@/components/common/DataTable.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
@@ -1106,6 +1114,11 @@ const getAttributeDefinition = (attrId: number): UserAttributeDefinition | undef
   return attributeDefinitions.value.find(d => d.id === attrId)
 }
 const usageStats = ref<Record<string, BatchUserUsageStats>>({})
+const usageFailed = ref(false)
+const usageLoading = ref(false)
+const cumulativeLoaded = ref(false)
+const platformsLoaded = ref(false)
+const usagePlaceholder = computed(() => t(usageLoading.value ? 'common.loading' : usageFailed.value ? 'common.reportFailed' : 'common.noData'))
 const platformQuotaStats = ref<Record<number, PlatformQuotaItem[]>>({})
 
 const getPlatformUsage = (userId: number, platform: string) =>
@@ -1114,7 +1127,7 @@ const getPlatformUsage = (userId: number, platform: string) =>
 // 用量列前端排序：DataTable 工作在 server-side-sort 模式，所有 sortable
 // 字段都会触发后端查询，而用量列数据是异步批量拉取后再合并到当前页，
 // 因此采用独立的前端排序状态对当前页 users 做本地排序。
-// 排序状态独立于后端 sortState 持久化；缺失数据按 0 处理（desc 沉底、asc 置顶）。
+// 排序状态独立于后端 sortState 持久化。
 type UsageMetric = 'today' | 'total'
 type UsageSortState = { key: string; metric: UsageMetric; order: 'asc' | 'desc' } | null
 const USAGE_SORT_STORAGE_KEY = 'admin-users-usage-sort'
@@ -1187,15 +1200,15 @@ const usageSortMenuItems = (key: string): DropdownMenuItem[][] => [
   [{ type: 'label' as const, label: t('admin.users.sortCurrentPageOnly') }]
 ]
 
-const getUsageValue = (userId: number, key: string, metric: UsageMetric): number => {
+const getUsageValue = (userId: number, key: string, metric: UsageMetric): number | undefined => {
   const stats = usageStats.value[userId]
-  if (!stats) return 0
+  if (!stats) return undefined
   const platform = USAGE_COLUMN_PLATFORMS[key]
   if (platform === null) {
     return metric === 'today' ? stats.today_actual_cost ?? 0 : stats.total_actual_cost ?? 0
   }
   const p = stats.by_platform?.find((x) => x.platform === platform)
-  if (!p) return 0
+  if (!p) return undefined
   return metric === 'today' ? p.today_actual_cost ?? 0 : p.total_actual_cost ?? 0
 }
 
@@ -1209,6 +1222,7 @@ const sortedUsers = computed(() => {
     .sort((a, b) => {
       const av = getUsageValue(a.row.id, s.key, s.metric)
       const bv = getUsageValue(b.row.id, s.key, s.metric)
+      if (av === undefined || bv === undefined) return Number(av === undefined) - Number(bv === undefined)
       if (av !== bv) return s.order === 'asc' ? av - bv : bv - av
       return a.index - b.index
     })
@@ -1268,6 +1282,7 @@ const closePlatformQuotaModal = () => {
 }
 let abortController: AbortController | null = null
 let secondaryDataSeq = 0
+let usageController: AbortController | undefined
 
 const isStaleSecondary = (signal?: AbortSignal, expectedSeq?: number) =>
   Boolean(signal?.aborted) || (typeof expectedSeq === 'number' && expectedSeq !== secondaryDataSeq)
@@ -1308,19 +1323,37 @@ const loadUsersSecondaryData = async (
   if (hasVisibleUsageColumn.value || hasVisibleCumulativeSpendColumn.value) {
     tasks.push(
       (async () => {
+        usageController?.abort()
+        usageController = new AbortController()
+        const request = usageController
+        const abort = () => request.abort()
+        signal?.addEventListener('abort', abort, { once: true })
+        const generation = getViewCacheGeneration()
+        const obsolete = () => request.signal.aborted || isStaleSecondary(signal, expectedSeq) || !isViewCacheGenerationCurrent(generation)
+        usageLoading.value = true
+        usageFailed.value = false
         try {
+          const includeCumulativeSpend = hasVisibleCumulativeSpendColumn.value
           const includePlatformBreakdown = ['usage_anthropic', 'usage_openai', 'usage_gemini', 'usage_antigravity']
             .some(key => !hiddenColumns.has(key))
           const usageResponse = await adminAPI.dashboard.getBatchUsersUsage(userIds, {
-            signal,
+            signal: request.signal,
             includePlatformBreakdown,
-            includeCumulativeSpend: hasVisibleCumulativeSpendColumn.value
+            includeCumulativeSpend
           })
-          if (isStaleSecondary(signal, expectedSeq)) return
-          usageStats.value = keepOnly(usageResponse.stats, idSet)
-        } catch (e) {
-          if (isStaleSecondary(signal, expectedSeq)) return
-          console.error('Failed to load usage stats:', e)
+          if (obsolete()) return
+          const next = keepOnly(usageResponse.stats, idSet)
+          if (userIds.some(id => !Number.isFinite(next[id]?.today_actual_cost) || !Number.isFinite(next[id]?.total_actual_cost))) {
+            throw new Error('Incomplete user usage response')
+          }
+          usageStats.value = next
+          platformsLoaded.value = includePlatformBreakdown
+          cumulativeLoaded.value = includeCumulativeSpend
+        } catch (error) {
+          if (!obsolete() && !isReportCanceled(error)) usageFailed.value = true
+        } finally {
+          signal?.removeEventListener('abort', abort)
+          if (usageController === request) usageLoading.value = false
         }
       })()
     )
@@ -1536,11 +1569,10 @@ const fetchUsers = async (silent = false) => {
         sortOrder: reqSortOrder
       }, { generation: cacheGen })
     }
-    // 清空上一页二级数据，避免同 ID 更新或请求失败时短暂展示过期数字。
-    if (!isSilent) {
-      usageStats.value = {}
-      userAttributeValues.value = {}
-    }
+    usageStats.value = keepOnly(usageStats.value, currentUserIdSet(response.items.map(user => user.id)))
+    usageFailed.value = false
+    usageLoading.value = response.items.length > 0 && (hasVisibleUsageColumn.value || hasVisibleCumulativeSpendColumn.value)
+    if (!isSilent) userAttributeValues.value = {}
     // 配额随列表响应一起到达，不再逐行发请求。
     platformQuotaStats.value = collectInlinePlatformQuotas(response.items)
 

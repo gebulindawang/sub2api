@@ -24,7 +24,7 @@ func TestMigration454GroupsSubsiteOnly(t *testing.T) {
 	if !strings.Contains(content, "ADD COLUMN IF NOT EXISTS subsite_only BOOLEAN NOT NULL DEFAULT FALSE;") {
 		t.Fatalf("migration %s must add subsite_only BOOLEAN NOT NULL DEFAULT FALSE column", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

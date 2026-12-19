@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"golang.org/x/sync/singleflight"
@@ -176,6 +175,9 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 	keyForID func(int64) string,
 	loader func(ctx context.Context, missedIDs []int64) (map[int64]*T, error),
 ) (map[int64]*T, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	result := make(map[int64]*T, len(ids))
 	if len(ids) == 0 {
 		return result, true, nil
@@ -198,6 +200,9 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 	}
 
 	sharedHits, stillMissedKeys := c.getSharedBatch(missedKeys)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 	if len(sharedHits) > 0 {
 		c.setLocalBatch(sharedHits, now)
 		for k, stats := range sharedHits {
@@ -211,7 +216,8 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 
 	sort.Strings(stillMissedKeys)
 	sfKey := strings.Join(stillMissedKeys, ",")
-	ch := c.sf.DoChan(sfKey, func() (any, error) {
+	ch := c.sf.DoChan(sfKey, func() (result any, err error) {
+		defer usagestats.RecoverReportLoad(&err)
 		now := time.Now()
 		reLocal, remKeys := c.getLocalBatch(stillMissedKeys, now)
 		if len(remKeys) == 0 {
@@ -250,6 +256,9 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 		if err != nil {
 			return nil, err
 		}
+		if err := loadCtx.Err(); err != nil {
+			return nil, err
+		}
 		toStore := make(map[string]T, len(missedIDs))
 		for _, id := range missedIDs {
 			k := keyForID(id)
@@ -268,6 +277,9 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 	case <-ctx.Done():
 		return nil, false, ctx.Err()
 	case res := <-ch:
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		if res.Err != nil {
 			return nil, false, res.Err
 		}
@@ -286,9 +298,10 @@ func (c *accountStatsPerIDCache[T]) loadBatch(
 func loadAccountTodayStatsPerID(
 	ctx context.Context,
 	accountIDs []int64,
+	startTime time.Time,
 	loader func(ctx context.Context, missedIDs []int64) (map[int64]*service.WindowStats, error),
 ) (map[int64]*service.WindowStats, bool, error) {
-	day := timezone.Today().Format("2006-01-02")
+	day := startTime.Format("2006-01-02")
 	return accountTodayStatsPerIDCache.loadBatch(ctx, accountIDs, func(id int64) string {
 		return day + ":" + strconv.FormatInt(id, 10)
 	}, loader)

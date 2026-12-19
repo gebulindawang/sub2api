@@ -10,9 +10,9 @@
       </UCollapsible>
       <UAlert v-if="error" role="alert" color="error" variant="subtle" icon="i-lucide-circle-alert" :title="error" />
       <UAlert v-if="notice" role="status" color="success" variant="subtle" icon="i-lucide-circle-check" :title="notice" />
-      <UAlert v-if="showLoadingAlert" role="status" color="neutral" variant="subtle" icon="i-lucide-loader-circle" :title="t('channelOps.loading')" />
+      <UAlert v-if="showLoadingAlert || (snapshotLoading && snapshotStale)" role="status" color="neutral" variant="subtle" icon="i-lucide-loader-circle" :title="t('channelOps.loading')" />
       <UAlert v-if="snapshotStale" role="status" color="warning" variant="subtle" icon="i-lucide-history" :title="t('channelOps.previousData')" />
-      <fieldset :disabled="busy || loading" class="min-w-0 space-y-5">
+      <fieldset :disabled="busy" class="min-w-0 space-y-5">
         <UPageCard :title="t('channelOps.channels')" variant="outline" :ui="cardUi">
           <div class="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
             <form class="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto sm:flex-1" @submit.prevent="channelPage = 1; refresh()">
@@ -32,7 +32,7 @@
               <UBadge :color="channel.status === 'active' ? 'success' : 'neutral'" variant="subtle" size="sm">{{ t(channel.status === 'active' ? 'channelOps.channelActive' : 'channelOps.channelDisabled') }}</UBadge>
             </UButton>
           </div>
-          <div v-else-if="!channelsError" class="rounded-lg border border-dashed border-default px-4 py-8 text-center text-sm text-muted">{{ loading ? t('channelOps.loading') : t('channelOps.empty') }}</div>
+          <div v-else-if="!channelsError" class="rounded-lg border border-dashed border-default px-4 py-8 text-center text-sm text-muted">{{ channelsLoading ? t('channelOps.loading') : t('channelOps.empty') }}</div>
           <div class="flex flex-wrap items-center justify-between gap-3 border-t border-default pt-3">
             <span class="text-sm tabular-nums text-muted">{{ t('channelOps.pageSummary', { page: channelPage, total: channelTotal }) }}</span>
             <div class="flex gap-2"><UButton color="neutral" variant="outline" size="sm" :disabled="channelPage <= 1" :label="t('channelOps.previous')" @click="channelPage--; refresh()" /><UButton color="neutral" variant="outline" size="sm" :disabled="channelPage * pageSize >= channelTotal" :label="t('channelOps.next')" @click="channelPage++; refresh()" /></div>
@@ -146,17 +146,21 @@
         </UPageCard>
         <UPageCard v-if="channelId" :title="t('channelOps.membership')" variant="outline" :ui="cardUi">
           <p class="text-sm leading-6 text-muted">{{ t('channelOps.membershipNote') }}</p>
-          <UAlert v-if="catalogError" role="alert" color="error" variant="subtle" :title="catalogError" />
-          <fieldset v-if="catalog" :disabled="catalogStale || catalogChannelId !== channelId" class="min-w-0 space-y-4">
+          <UAlert v-if="catalogLoading" data-testid="catalog-loading" role="status" icon="i-lucide-loader-circle" color="neutral" variant="subtle" :title="t('channelOps.loadingCatalog')" />
+          <UAlert v-if="catalogError" data-testid="catalog-error" role="alert" color="error" variant="subtle" :title="catalogError">
+            <template #actions><UButton color="neutral" variant="outline" :disabled="busy" :label="t('channelOps.refresh')" @click="refreshCatalog" /></template>
+          </UAlert>
+          <p v-if="catalogStale" role="status" class="text-sm text-warning">{{ t('channelOps.previousCatalog') }}</p>
+          <fieldset v-if="catalog" :disabled="catalogLoading || catalogStale || catalogChannelId !== channelId" class="min-w-0 space-y-4">
             <form class="flex flex-wrap items-center gap-2" @submit.prevent="upstreamPage = 1; refresh()"><UInput v-model="upstreamSearch" icon="i-lucide-search" class="w-full sm:w-64" maxlength="100" :placeholder="t('channelOps.searchUpstream')" :aria-label="t('channelOps.searchUpstream')" /><UButton type="submit" color="neutral" variant="outline" :label="t('channelOps.apply')" /><UButton icon="i-lucide-plus" :label="t('channelOps.createUpstream')" @click="dialogError = ''; upstreamEdit = { id: 0, name: '' }" /></form>
-            <UTable :data="catalog.upstreams" :loading="tableLoading" :columns="[{ accessorKey: 'name', header: t('channelOps.upstream') }, { id: 'actions', header: t('channelOps.actions') }]" :ui="tableUi">
+            <UTable :data="catalog.upstreams" :loading="catalogLoading" :columns="[{ accessorKey: 'name', header: t('channelOps.upstream') }, { id: 'actions', header: t('channelOps.actions') }]" :ui="tableUi">
               <template #name-cell="{ row }"><UButton color="neutral" variant="link" class="px-0 tabular-nums" :label="`${row.original.name} (#${row.original.id}) · ${row.original.members}`" @click="upstreamId = row.original.id; accountId = 0; statsPage = 1; qualityBefore = 0; refresh()" /></template>
               <template #actions-cell="{ row }"><div class="flex justify-end gap-2"><UButton color="neutral" variant="ghost" size="sm" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('channelOps.rename')" @click="dialogError = ''; upstreamEdit = { id: row.original.id, name: row.original.name }" /><UButton color="error" variant="ghost" size="sm" class="max-sm:min-h-11 pointer-coarse:min-h-11" :label="t('channelOps.deleteUpstream')" @click="queueMutation({ action: 'delete_upstream', upstream_id: row.original.id, confirm: true })" /></div></template>
               <template #empty><div class="sticky left-0 w-[calc(100vw-4rem)] max-w-full whitespace-normal px-4 py-6 text-center sm:w-full">{{ t('channelOps.noUpstream') }}</div></template>
             </UTable>
             <div class="flex flex-wrap items-center justify-between gap-3"><span class="text-sm tabular-nums text-muted">{{ t('channelOps.pageSummary', { page: upstreamPage, total: catalog.upstream_total }) }}</span><div class="flex gap-2"><UButton color="neutral" variant="outline" size="sm" class="max-sm:min-h-11 pointer-coarse:min-h-11" :disabled="upstreamPage <= 1" :label="t('channelOps.previous')" @click="upstreamPage--; refresh()" /><UButton data-testid="upstream-next" color="neutral" variant="outline" size="sm" class="max-sm:min-h-11 pointer-coarse:min-h-11" :disabled="upstreamPage * pageSize >= catalog.upstream_total" :label="t('channelOps.next')" @click="upstreamPage++; refresh()" /></div></div>
             <form class="flex flex-wrap items-end gap-3 border-t border-default pt-4" @submit.prevent="memberPage = 1; refresh()"><UFormField :label="t('channelOps.searchAccount')" class="w-full sm:w-64"><UInput v-model="memberSearch" icon="i-lucide-search" maxlength="100" class="w-full" /></UFormField><UFormField :label="t('channelOps.members')" class="w-full sm:w-40"><USelect v-model="membership" class="w-full" :items="[{ value: 'all', label: t('channelOps.all') }, { value: 'assigned', label: t('channelOps.assigned') }, { value: 'unassigned', label: t('channelOps.unassigned') }]" /></UFormField><UButton type="submit" color="neutral" variant="outline" :label="t('channelOps.apply')" /></form>
-            <UTable :data="catalog.accounts" :loading="tableLoading" :columns="[{ accessorKey: 'name', header: t('channelOps.account') }, { id: 'state', header: t('channelOps.state') }, { accessorKey: 'upstream_id', header: t('channelOps.upstream') }, { id: 'actions', header: t('channelOps.actions') }]" :ui="tableUi">
+            <UTable :data="catalog.accounts" :loading="catalogLoading" :columns="[{ accessorKey: 'name', header: t('channelOps.account') }, { id: 'state', header: t('channelOps.state') }, { accessorKey: 'upstream_id', header: t('channelOps.upstream') }, { id: 'actions', header: t('channelOps.actions') }]" :ui="tableUi">
               <template #name-cell="{ row }"><UButton color="neutral" variant="link" class="px-0 tabular-nums" :label="`${row.original.name} #${row.original.id}`" @click="accountId = row.original.id; upstreamId = 0; statsPage = 1; qualityBefore = 0; refresh()" /><p class="text-xs text-muted">{{ row.original.platform }}</p></template>
               <template #state-cell="{ row }"><div class="flex items-center gap-2"><UBadge :color="row.original.status === 'active' ? 'success' : 'neutral'" variant="subtle">{{ t(row.original.status === 'active' ? 'channelOps.channelActive' : row.original.status === 'disabled' ? 'channelOps.channelDisabled' : row.original.status === 'error' ? 'channelOps.accountError' : 'channelOps.otherState') }}</UBadge><span class="tabular-nums">{{ row.original.concurrency }}</span></div><p v-if="!row.original.eligible" class="mt-1 text-xs text-warning">{{ t('channelOps.ineligible') }}</p></template>
               <template #upstream_id-cell="{ row }">{{ upstreamLabel(row.original.upstream_id) }}</template>
@@ -212,11 +216,13 @@ import * as ops from '@/api/admin/channelOperations'
 import type { Channel } from '@/api/admin/channels'
 import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { isReportCanceled } from '@/utils/adminReport'
 
 interface ChannelOpsInitCache {
   channels: Channel[]
   channelTotal: number
   snapshot: ops.Snapshot | null
+  snapshotKey: string
 }
 const CHANNEL_OPS_CACHE_KEY = 'admin:channel-operations:init'
 
@@ -242,9 +248,11 @@ const catalog = ref<ops.Catalog | null>(null), snapshot = ref<ops.Snapshot | nul
 const catalogChannelId = ref(0), catalogStale = ref(false), snapshotStale = ref(false)
 const memberPage = ref(1), memberSearch = ref(''), upstreamPage = ref(1), upstreamSearch = ref(''), membership = ref('all'), statsPage = ref(1), qualityBefore = ref(0), accountMode = ref(false)
 const from = ref(localDate(new Date(Date.now() - 24 * 3600_000))), until = ref(localDate(new Date())), groupId = ref(0), model = ref(''), modelScope = ref('public')
-const loading = ref(false), busy = ref(false), error = ref(''), notice = ref(''), channelsError = ref(''), catalogError = ref(''), dialogError = ref('')
-const showLoadingAlert = useDelayedLoading(loading, { delayMs: 180, hasData: () => Boolean(snapshot.value || channels.value.length > 0) })
-const tableLoading = useDelayedLoading(loading, { delayMs: 180, hasData: () => Boolean(snapshot.value) })
+const channelsLoading = ref(false), catalogLoading = ref(false), snapshotLoading = ref(false)
+const loading = computed(() => channelsLoading.value || catalogLoading.value || snapshotLoading.value)
+const busy = ref(false), error = ref(''), notice = ref(''), channelsError = ref(''), catalogError = ref(''), dialogError = ref('')
+const showLoadingAlert = useDelayedLoading(snapshotLoading, { delayMs: 180, hasData: () => Boolean(snapshot.value) })
+const tableLoading = useDelayedLoading(snapshotLoading, { delayMs: 180, hasData: () => Boolean(snapshot.value) })
 const channelEdit = ref<{ id: number; name: string; description: string; status: string } | null>(null), upstreamEdit = ref<{ id: number; name: string } | null>(null), assigning = ref<ops.Member | null>(null), targetUpstream = ref(0)
 type Pending = { kind: 'channel'; channel: Channel } | { kind: 'mutation'; body: ops.Mutation; channelId: number }
 const pending = ref<Pending | null>(null)
@@ -267,6 +275,8 @@ function diagnosticLabel(value: string) {
   return value ? t('channelOps.' + (labels[value] || 'diagnosticOther')) : '—'
 }
 let request = 0, alive = true, controller: AbortController | undefined
+let catalogController: AbortController | undefined, catalogKey: string | undefined
+let snapshotKey = cachedChannelOps?.snapshotKey
 function positiveId(value: unknown) { const n = Number(value); return Number.isSafeInteger(n) && n > 0 ? n : 0 }
 function localDate(date: Date) { return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16) }
 function date(value: string | null) {
@@ -277,40 +287,102 @@ function date(value: string | null) {
 function ms(value: number | null) { return value == null ? '—' : Math.round(value).toLocaleString() }
 function message(e: unknown) { return (e as { status?: number } | null)?.status === 409 ? t('channelOps.conflict') : t('channelOps.failed') }
 function upstreamLabel(id: number) { return id <= 0 ? t('channelOps.unassigned') : catalog.value?.upstreams.find(u => u.id === id)?.name || `#${id}` }
-async function refresh(silent = false) {
+async function refreshCatalog() {
+  catalogController?.abort()
+  const requestedChannel = channelId.value
+  const query = { page: memberPage.value, page_size: pageSize, search: memberSearch.value, upstream_page: upstreamPage.value, upstream_search: upstreamSearch.value, upstream_id: 0, membership: membership.value }
+  const key = JSON.stringify([requestedChannel, query])
+  if (key !== catalogKey) {
+    catalog.value = null
+    catalogChannelId.value = 0
+    catalogStale.value = false
+  }
+  catalogError.value = ''
+  catalogLoading.value = !!requestedChannel
+  if (!requestedChannel) return
+
+  catalogController = new AbortController()
+  const { signal } = catalogController
+  const cacheGen = getViewCacheGeneration()
+  const current = () => alive && !signal.aborted && requestedChannel === channelId.value && isViewCacheGenerationCurrent(cacheGen)
+  try {
+    const result = await ops.catalog(requestedChannel, query, signal)
+    if (!current()) return
+    catalog.value = result
+    catalogChannelId.value = requestedChannel
+    catalogKey = key
+    catalogStale.value = false
+  } catch (reason) {
+    if (!current() || isReportCanceled(reason)) return
+    catalogError.value = t('channelOps.catalogFailed')
+    catalogStale.value = !!catalog.value
+  } finally {
+    if (current()) catalogLoading.value = false
+  }
+}
+async function refresh() {
   const current = ++request; controller?.abort(); controller = new AbortController(); const signal = controller.signal
   const cacheGen = getViewCacheGeneration()
-  if (!silent) loading.value = true
-  error.value = channelsError.value = catalogError.value = ''
+  error.value = channelsError.value = ''
   if (!channelId.value) upstreamId.value = 0
+  void refreshCatalog()
   const start = new Date(from.value), end = new Date(until.value)
-  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start || end.getTime() - start.getTime() > 31 * 86400_000) { error.value = t('channelOps.invalidWindow'); loading.value = false; return }
+  if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start || end.getTime() - start.getTime() > 31 * 86400_000) {
+    error.value = t('channelOps.invalidWindow')
+    channelsLoading.value = snapshotLoading.value = false
+    if (snapshot.value?.scope.channel_id !== channelId.value) snapshot.value = null
+    snapshotStale.value = !!snapshot.value
+    return
+  }
   const requestedChannel = channelId.value
   const wasDefaultScope = isDefaultOverviewScope()
-  const results = await Promise.allSettled([
-    channelsAPI.list(channelPage.value, pageSize, { search: channelSearch.value }, { signal }),
-    channelId.value ? channelsAPI.getById(channelId.value) : Promise.resolve(null),
-    channelId.value ? ops.catalog(channelId.value, { page: memberPage.value, page_size: pageSize, search: memberSearch.value, upstream_page: upstreamPage.value, upstream_search: upstreamSearch.value, upstream_id: 0, membership: membership.value }, signal) : Promise.resolve(null),
-    ops.snapshot({ channel_id: channelId.value, upstream_id: upstreamId.value, account_id: accountId.value, group_id: groupId.value || 0, from: start.toISOString(), until: end.toISOString(), model: model.value, model_scope: modelScope.value, dimension: dimension.value, page: statsPage.value, page_size: pageSize, quality_before: qualityBefore.value }, signal)
-  ])
-  if (!alive || request !== current || !isViewCacheGenerationCurrent(cacheGen)) return
-  const [list, selected, members, stats] = results
-  if (list.status === 'fulfilled') { channels.value = list.value.items; channelTotal.value = list.value.total } else channelsError.value = message(list.reason)
-  if (selected.status === 'fulfilled') selectedChannel.value = selected.value; else catalogError.value = message(selected.reason)
-  if (members.status === 'fulfilled') { catalog.value = members.value; catalogChannelId.value = requestedChannel; catalogStale.value = false } else { catalogError.value = message(members.reason); catalogStale.value = true }
-  if (stats.status === 'fulfilled') {
-    const next = keepSuccessfulSections(snapshot.value, stats.value)
+  const currentScope = () => alive && request === current && !signal.aborted && isViewCacheGenerationCurrent(cacheGen)
+  const query: ops.SnapshotQuery = { channel_id: requestedChannel, upstream_id: upstreamId.value, account_id: accountId.value, group_id: groupId.value || 0,
+    from: start.toISOString(), until: end.toISOString(), model: model.value, model_scope: modelScope.value, dimension: dimension.value,
+    page: statsPage.value, page_size: pageSize, quality_before: qualityBefore.value }
+  const queryKey = JSON.stringify(query)
+  if (queryKey !== snapshotKey) snapshot.value = null
+  snapshotStale.value = !!snapshot.value
+  channelsLoading.value = snapshotLoading.value = true
+  const list = channelsAPI.list(channelPage.value, pageSize, { search: channelSearch.value }, { signal }).then(result => {
+    if (!currentScope()) return false
+    channels.value = result.items
+    channelTotal.value = result.total
+    return true
+  }, reason => {
+    if (currentScope() && !isReportCanceled(reason)) channelsError.value = message(reason)
+    return false
+  }).finally(() => {
+    if (currentScope()) channelsLoading.value = false
+  })
+  const selected = (requestedChannel ? channelsAPI.getById(requestedChannel, { signal }) : Promise.resolve(null)).then(result => {
+    if (currentScope()) selectedChannel.value = result
+  }, reason => { if (currentScope() && !isReportCanceled(reason)) channelsError.value = message(reason) })
+  const stats = ops.snapshot(query, signal).then(result => {
+    if (!currentScope()) return false
+    const next = keepSuccessfulSections(snapshot.value, result)
     snapshot.value = next
+    snapshotKey = queryKey
     snapshotStale.value = (['usage', 'quality', 'errors', 'capacity'] as const).some(key => !!next[key].stale_error)
-  } else { error.value = message(stats.reason); snapshotStale.value = !!snapshot.value }
-  if (wasDefaultScope && isDefaultOverviewScope() && list.status === 'fulfilled' && stats.status === 'fulfilled') {
+    return true
+  }, reason => {
+    if (!currentScope() || isReportCanceled(reason)) return false
+    error.value = message(reason)
+    snapshotStale.value = !!snapshot.value
+    return false
+  }).finally(() => {
+    if (currentScope()) snapshotLoading.value = false
+  })
+  const [listReady, statsReady] = await Promise.all([list, stats, selected])
+  if (!currentScope()) return
+  if (wasDefaultScope && isDefaultOverviewScope() && listReady && statsReady) {
     setViewCache<ChannelOpsInitCache>(CHANNEL_OPS_CACHE_KEY, {
       channels: channels.value,
       channelTotal: channelTotal.value,
       snapshot: snapshot.value,
+      snapshotKey: queryKey,
     }, { generation: cacheGen })
   }
-  loading.value = false
   void router.replace({ query: { ...route.query, channel_id: channelId.value || undefined, upstream_id: upstreamId.value || undefined, account_id: accountId.value || undefined } })
 }
 async function selectChannel(id: number) {
@@ -328,9 +400,9 @@ async function saveChannel() {
   if (!channelEdit.value || busy.value) return; const draft = { ...channelEdit.value }; busy.value = true; dialogError.value = ''; notice.value = ''
   try { const body = { name: draft.name.trim(), description: draft.description }; const channel = draft.id ? await channelsAPI.update(draft.id, { ...body, status: draft.status }) : await channelsAPI.create(body); if (!channel || !positiveId(channel.id)) throw new Error('Invalid channel response'); invalidateViewCache('admin:channel-operations'); channelEdit.value = null; if (channel.id !== channelId.value) await selectChannel(channel.id); else await refresh(); notice.value = t('channelOps.saved') } catch (e) { dialogError.value = message(e) } finally { busy.value = false }
 }
-function queueMutation(body: Omit<ops.Mutation, 'revision'>) { if (!catalog.value || catalogStale.value || catalogChannelId.value !== channelId.value) return; error.value = ''; pending.value = { kind: 'mutation', body: { ...body, revision: catalog.value.revision }, channelId: channelId.value } }
+function queueMutation(body: Omit<ops.Mutation, 'revision'>) { if (!catalog.value || catalogLoading.value || catalogStale.value || catalogChannelId.value !== channelId.value) return; error.value = ''; pending.value = { kind: 'mutation', body: { ...body, revision: catalog.value.revision }, channelId: channelId.value } }
 async function performMutation(body: ops.Mutation, id = channelId.value) {
-  if (busy.value || catalogStale.value || catalogChannelId.value !== id) return; busy.value = true; dialogError.value = ''; error.value = ''; notice.value = ''
+  if (busy.value || catalogLoading.value || catalogStale.value || catalogChannelId.value !== id) return; busy.value = true; dialogError.value = ''; error.value = ''; notice.value = ''
   try { await ops.mutate(id, body); invalidateViewCache('admin:channel-operations'); pending.value = null; upstreamEdit.value = null; assigning.value = null; notice.value = t('channelOps.saved'); await refresh() } catch (e) { const failure = message(e); pending.value = null; await refresh(); dialogError.value = error.value = failure } finally { busy.value = false }
 }
 async function saveUpstream() { if (!upstreamEdit.value || !catalog.value) return; await performMutation({ action: upstreamEdit.value.id ? 'update_upstream' : 'create_upstream', upstream_id: upstreamEdit.value.id, name: upstreamEdit.value.name.trim(), revision: catalog.value.revision }) }
@@ -341,6 +413,6 @@ async function confirmPending() {
   busy.value = true; error.value = ''; notice.value = ''
   try { await channelsAPI.remove(action.channel.id); invalidateViewCache('admin:channel-operations'); pending.value = null; await selectChannel(0); notice.value = t('channelOps.saved') } catch (e) { pending.value = null; error.value = message(e) } finally { busy.value = false }
 }
-onMounted(() => void refresh(Boolean(cachedChannelOps)))
-onBeforeUnmount(() => { alive = false; request++; controller?.abort() })
+onMounted(() => void refresh())
+onBeforeUnmount(() => { alive = false; request++; controller?.abort(); catalogController?.abort() })
 </script>

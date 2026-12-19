@@ -104,7 +104,7 @@
         </p>
         <UserBreakdownSubTable
           :items="breakdownItems"
-          :loading="breakdownLoading"
+          :loading="breakdownLoading" :failed="breakdownFailed" @retry="retryBreakdown"
           :show-account-cost="showAccountCost"
         />
       </template>
@@ -148,6 +148,7 @@
 
 <script setup lang="ts">
 import { computed, h, ref } from 'vue'
+import { useUserBreakdown } from '@/composables/useUserBreakdown'
 import { useI18n } from 'vue-i18n'
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import type { TableColumn } from '@nuxt/ui'
@@ -156,7 +157,7 @@ import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
 import DistributionPanel from './DistributionPanel.vue'
 import { chartTooltipStyle, doughnutDataset, segmentedTabsUi, useChartTheme } from './chartTheme'
-import type { ModelStat, UserSpendingRankingItem, UserBreakdownItem } from '@/types'
+import type { ModelStat, UserSpendingRankingItem } from '@/types'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
 
@@ -207,39 +208,21 @@ const props = withDefaults(defineProps<{
   rankingError: false
 })
 
-const expandedKey = ref<string | null>(null)
+const { expandedKey, breakdownItems, breakdownLoading, breakdownFailed, toggle, retryBreakdown } =
+  useUserBreakdown(() => [props.startDate, props.endDate, props.filters, props.enableBreakdown, props.source])
 const expandedModelName = computed(() =>
   expandedKey.value?.startsWith('model-') ? expandedKey.value.slice('model-'.length) : ''
 )
-const breakdownItems = ref<UserBreakdownItem[]>([])
-const breakdownLoading = ref(false)
 
-const toggleBreakdown = async (type: string, id: string) => {
+const toggleBreakdown = (type: string, id: string) => {
   if (!props.enableBreakdown) return
-  const key = `${type}-${id}`
-  if (expandedKey.value === key) {
-    expandedKey.value = null
-    return
-  }
-  expandedKey.value = key
-  breakdownLoading.value = true
-  breakdownItems.value = []
-  try {
-    const { getUserBreakdown } = await import('@/api/admin/dashboard')
-    const res = await getUserBreakdown({
-      ...props.filters,
-      start_date: props.startDate,
-      end_date: props.endDate,
-      model: id,
-      model_source: props.source,
-    })
-    if (expandedKey.value !== key) return
-    breakdownItems.value = res.users || []
-  } catch {
-    if (expandedKey.value === key) breakdownItems.value = []
-  } finally {
-    if (expandedKey.value === key) breakdownLoading.value = false
-  }
+  return toggle(`${type}-${id}`, {
+    ...props.filters,
+    start_date: props.startDate,
+    end_date: props.endDate,
+    model: id,
+    model_source: props.source
+  })
 }
 
 const emit = defineEmits<{

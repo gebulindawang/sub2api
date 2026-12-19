@@ -59,22 +59,9 @@ WITH stats AS (
 )
 `
 
-	countSQL := baseCTE + `SELECT COUNT(*) FROM stats`
 	var total int64
-	if err := r.db.QueryRowContext(ctx, countSQL, baseArgs...).Scan(&total); err != nil {
-		return nil, err
-	}
-
-	querySQL := baseCTE + `
-SELECT
-  model,
-  request_count,
-  avg_tokens_per_sec,
-  avg_first_token_ms,
-  total_output_tokens,
-  avg_duration_ms,
-  requests_with_first_token
-FROM stats
+	querySQL := baseCTE + `, page AS (
+SELECT * FROM stats
 ORDER BY request_count DESC, model ASC`
 
 	args := make([]any, 0, len(baseArgs)+2)
@@ -89,6 +76,13 @@ ORDER BY request_count DESC, model ASC`
 		args = append(args, filter.PageSize, offset)
 	}
 
+	querySQL += `
+)
+SELECT totals.total, page.model, COALESCE(page.request_count, 0), page.avg_tokens_per_sec,
+       page.avg_first_token_ms, COALESCE(page.total_output_tokens, 0), COALESCE(page.avg_duration_ms, 0),
+       COALESCE(page.requests_with_first_token, 0)
+FROM (SELECT COUNT(*) AS total FROM stats) totals LEFT JOIN page ON true
+ORDER BY page.request_count DESC, page.model ASC`
 	rows, err := r.db.QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, err
@@ -98,10 +92,11 @@ ORDER BY request_count DESC, model ASC`
 	items := make([]*service.OpsOpenAITokenStatsItem, 0, 32)
 	for rows.Next() {
 		item := &service.OpsOpenAITokenStatsItem{}
+		var model sql.NullString
 		var avgTPS sql.NullFloat64
 		var avgFirstToken sql.NullFloat64
 		if err := rows.Scan(
-			&item.Model,
+			&total, &model,
 			&item.RequestCount,
 			&avgTPS,
 			&avgFirstToken,
@@ -111,6 +106,10 @@ ORDER BY request_count DESC, model ASC`
 		); err != nil {
 			return nil, err
 		}
+		if !model.Valid {
+			continue
+		}
+		item.Model = model.String
 		if avgTPS.Valid {
 			v := avgTPS.Float64
 			item.AvgTokensPerSec = &v

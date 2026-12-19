@@ -36,7 +36,7 @@ func TestMigration455SubsiteMainSiteAffPolicy(t *testing.T) {
 	if strings.Contains(content, "VALIDATE CONSTRAINT") {
 		t.Fatalf("migration %s must NOT run VALIDATE CONSTRAINT in the same transaction as ADD COLUMN/ADD CONSTRAINT", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }
@@ -62,7 +62,7 @@ func TestMigration457ValidateSubsiteMainSiteAffPolicy(t *testing.T) {
 	if strings.Contains(content, "ADD COLUMN") || strings.Contains(content, "ADD CONSTRAINT") {
 		t.Fatalf("migration %s must only validate constraint in its own transaction", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }
@@ -91,7 +91,7 @@ func TestMigration456UsersSubsiteBoundAt(t *testing.T) {
 	if !strings.Contains(content, "ADD COLUMN IF NOT EXISTS subsite_pre_migration_balance NUMERIC(20,8) NOT NULL DEFAULT 0") {
 		t.Fatalf("migration %s must add subsite_pre_migration_balance NUMERIC(20,8) NOT NULL DEFAULT 0", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

@@ -12,51 +12,60 @@
                 trigger-class="max-sm:h-10 max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
                 v-model:start-date="startDate"
                 v-model:end-date="endDate"
-                @change="onDateRangeChange"
+                @change="onDateRangeChange($event, 'toolbar')"
               />
             </div>
             <div class="usage-control-cluster">
               <span class="text-sm font-medium text-default">{{ t('admin.dashboard.granularity') }}:</span>
               <div class="w-36">
-                <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
+                <Select v-model="granularity" :options="granularityOptions" @change="onGranularityChange" />
               </div>
             </div>
           </div>
         </template>
       </AdminPageHeader>
       <section class="usage-summary-strip">
-        <UsageStatsCards :stats="usageStats" />
+        <ReportStatus data-testid="usage-stats-status" :failed="statsFailed" :loading="endpointStatsLoading" :stale="!!usageStats" @retry="loadStats(true)" />
+        <UsageStatsCards v-if="usageStats" :stats="usageStats" />
       </section>
       <!-- Charts Section -->
       <section class="usage-analysis-workspace">
         <div class="usage-chart-grid">
-          <ModelDistributionChart
-            v-model:source="modelDistributionSource"
-            v-model:metric="modelDistributionMetric"
-            :model-stats="requestedModelStats"
-            :upstream-model-stats="upstreamModelStats"
-            :mapping-model-stats="mappingModelStats"
-            :loading="showModelStatsLoading"
-            :show-source-toggle="true"
-            :show-metric-toggle="true"
-            :start-date="startDate"
-            :end-date="endDate"
-            :filters="breakdownFilters"
-            :enable-breakdown="!isObserver"
-          />
-          <GroupDistributionChart
-            v-model:metric="groupDistributionMetric"
-            :group-stats="groupStats"
-            :loading="showChartsLoading"
-            :show-metric-toggle="true"
-            :start-date="startDate"
-            :end-date="endDate"
-            :filters="breakdownFilters"
-            :enable-breakdown="!isObserver"
-          />
+          <div class="min-w-0">
+            <ReportStatus data-testid="usage-model-status" :failed="modelsFailed" :loading="modelStatsLoading" :stale="hasModels" @retry="loadModelStats(modelDistributionSource, true, true)" />
+            <ModelDistributionChart
+              v-model:source="modelDistributionSource"
+              v-model:metric="modelDistributionMetric"
+              :model-stats="requestedModelStats"
+              :upstream-model-stats="upstreamModelStats"
+              :mapping-model-stats="mappingModelStats"
+              :loading="showModelStatsLoading"
+              :model-stats-error="modelsFailed"
+              :show-source-toggle="true"
+              :show-metric-toggle="true"
+              :start-date="startDate"
+              :end-date="endDate"
+              :filters="breakdownFilters"
+              :enable-breakdown="!isObserver"
+            />
+          </div>
+          <div class="min-w-0">
+            <ReportStatus data-testid="usage-charts-status" :failed="chartsFailed" :loading="chartsLoading" :stale="hasLoadedChartsOnce" @retry="loadChartData(true)" />
+            <GroupDistributionChart
+              v-if="!chartsFailed || hasLoadedChartsOnce"
+              v-model:metric="groupDistributionMetric"
+              :group-stats="groupStats"
+              :loading="showChartsLoading"
+              :show-metric-toggle="true"
+              :start-date="startDate"
+              :end-date="endDate"
+              :filters="breakdownFilters"
+              :enable-breakdown="!isObserver"
+            />
+          </div>
         </div>
         <div class="usage-chart-grid">
-          <EndpointDistributionChart
+          <EndpointDistributionChart v-if="usageStats || endpointStatsLoading"
             v-model:source="endpointDistributionSource"
             v-model:metric="endpointDistributionMetric"
             :endpoint-stats="inboundEndpointStats"
@@ -71,7 +80,7 @@
             :filters="breakdownFilters"
             :enable-breakdown="!isObserver"
           />
-          <TokenUsageTrend :trend-data="trendData" :loading="showChartsLoading" />
+          <TokenUsageTrend v-if="!chartsFailed || hasLoadedChartsOnce" :trend-data="trendData" :loading="showChartsLoading" />
         </div>
       </section>
       <!-- 明细区：tab 栏 + 筛选 + 内容收进同一张卡片，消除割裂感 -->
@@ -113,7 +122,7 @@
           :end-date="endDate"
           :exporting="exporting"
           :model-options="modelNameOptions"
-          @date-range-change="onDateRangeChange"
+          @date-range-change="onDateRangeChange($event, 'filters')"
           @query="queryFilters"
           @refresh="refreshData"
           @reset="resetFilters"
@@ -185,7 +194,7 @@
           />
           <Pagination v-if="pagination.total > 0" :page="pagination.page" :total="pagination.total" :page-size="pagination.page_size" @update:page="handlePageChange" @update:pageSize="handlePageSizeChange" />
         </div>
-        <div v-if="errorsMounted" v-show="activeTab === 'errors'" class="usage-detail-content rounded-b-xl">
+        <div v-if="!isObserver && errorsMounted" v-show="activeTab === 'errors'" class="usage-detail-content rounded-b-xl">
           <OpsErrorLogTable
             flat
             :rows="errRows" :total="errTotal" :loading="errLoading"
@@ -200,7 +209,7 @@
             @ipGeoBatchFailed="handleIpGeoBatchFailed" />
         </div>
         <!-- 懒挂载：首次切到该 tab 才请求排行数据，之后随筛选自动刷新 -->
-        <div v-if="rankingMounted" v-show="activeTab === 'ranking'" class="usage-detail-content rounded-b-xl">
+        <div v-if="!isObserver && rankingMounted" v-show="activeTab === 'ranking'" class="usage-detail-content rounded-b-xl">
           <UserTokenRanking
             ref="rankingRef"
             :start-date="startDate"
@@ -261,6 +270,8 @@ import { useRoute, useRouter } from 'vue-router'
 import { useAppStore } from '@/stores/app'; import { adminAPI } from '@/api/admin'; import { adminUsageAPI } from '@/api/admin/usage'
 import { useAuthStore } from '@/stores/auth'
 import { getPersistedPageSize } from '@/composables/usePersistedPageSize'
+import ReportStatus from '@/components/common/ReportStatus.vue'
+import { isReportCanceled, lastDayRange } from '@/utils/adminReport'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 import { useAsyncUsageExport } from '@/composables/useAsyncUsageExport'
 import { getViewCache, getViewCacheGeneration, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
@@ -326,6 +337,8 @@ interface AdminUsageInitCache {
   logs?: AdminUsageLog[]
   total?: number
   pageSize: number
+  startDate: string
+  endDate: string
   stats?: AdminUsageStatsResponse | null
   requestedModels?: ModelStat[]
   trendData?: TrendDataPoint[]
@@ -345,10 +358,14 @@ const hasRouteQueryFilters = Boolean(
   route.query.end_date
 )
 const initialPageSize = getPersistedPageSize()
-const cachedUsageInit = !hasRouteQueryFilters
+const defaultRange = lastDayRange()
+const initialUsageCache = !hasRouteQueryFilters
   ? getViewCache<AdminUsageInitCache>(USAGE_CACHE_KEY)
   : undefined
-const hydratedUsageCache = Boolean(cachedUsageInit && cachedUsageInit.pageSize === initialPageSize)
+const cachedUsageInit = initialUsageCache?.startDate === defaultRange.start && initialUsageCache.endDate === defaultRange.end
+  ? initialUsageCache
+  : undefined
+const hydratedUsageCache = cachedUsageInit?.pageSize === initialPageSize
 const hydratedUsageLogs = Boolean(hydratedUsageCache && cachedUsageInit?.logs !== undefined)
 
 const usageStats = ref<AdminUsageStatsResponse | null>(hydratedUsageCache ? (cachedUsageInit?.stats ?? null) : null)
@@ -377,7 +394,7 @@ const requestedModelStats = ref<ModelStat[]>(hydratedUsageCache ? (cachedUsageIn
 const upstreamModelStats = ref<ModelStat[]>([])
 const mappingModelStats = ref<ModelStat[]>([])
 const groupStats = ref<GroupStat[]>(hydratedUsageCache ? (cachedUsageInit?.groupStats ?? []) : [])
-const chartsLoading = ref(false)
+const chartsLoading = ref(true)
 const modelStatsLoading = ref(false)
 const granularity = ref<'day' | 'hour'>('hour')
 const modelDistributionMetric = ref<DistributionMetric>('tokens')
@@ -399,21 +416,19 @@ const tableLoading = useDelayedLoading(loading, {
   delayMs: 180,
   hasData: () => hasLoadedLogsOnce.value || usageLogs.value.length > 0,
 })
-const showChartsLoading = useDelayedLoading(chartsLoading, {
-  delayMs: 180,
-  hasData: () => hasLoadedChartsOnce.value || trendData.value.length > 0 || groupStats.value.length > 0,
-})
-const showModelStatsLoading = useDelayedLoading(modelStatsLoading, {
-  delayMs: 180,
-  hasData: () =>
-    requestedModelStats.value.length > 0 ||
-    upstreamModelStats.value.length > 0 ||
-    mappingModelStats.value.length > 0,
-})
-const showEndpointStatsLoading = useDelayedLoading(endpointStatsLoading, {
-  delayMs: 180,
-  hasData: () => usageStats.value !== null,
-})
+const statsFailed = ref(false)
+const chartsFailed = ref(false)
+const modelsFailed = ref(false)
+const hasModels = computed(() => loadedModelSources[modelDistributionSource.value] || (
+  modelDistributionSource.value === 'requested' ? requestedModelStats.value.length > 0 :
+    modelDistributionSource.value === 'upstream' ? upstreamModelStats.value.length > 0 : mappingModelStats.value.length > 0
+))
+const showChartsLoading = computed(() => chartsLoading.value && !hasLoadedChartsOnce.value)
+const showModelStatsLoading = computed(() => modelStatsLoading.value && !hasModels.value)
+const showEndpointStatsLoading = computed(() => endpointStatsLoading.value && !usageStats.value)
+let statsRequest: AbortController | undefined
+let chartRequest: AbortController | undefined
+let modelRequest: AbortController | undefined
 let abortController: AbortController | null = null
 let silentAbortController: AbortController | null = null
 let chartInitTimer: ReturnType<typeof setTimeout> | null = null
@@ -444,11 +459,15 @@ const modelNameOptions = computed(() =>
 
 const handleUserClick = async (userId: number) => {
   if (isObserver.value) return
+  const epoch = authStore.accountDataEpoch
+  const generation = getViewCacheGeneration()
   try {
     const user = await adminAPI.users.getById(userId, true)
+    if (unmounted || isObserver.value || epoch !== authStore.accountDataEpoch || !isViewCacheGenerationCurrent(generation)) return
     balanceHistoryUser.value = user
     showBalanceHistoryModal.value = true
   } catch {
+    if (unmounted || isObserver.value || epoch !== authStore.accountDataEpoch || !isViewCacheGenerationCurrent(generation)) return
     appStore.showError(t('admin.usage.failedToLoadUser'))
   }
 }
@@ -456,6 +475,7 @@ const handleUserClick = async (userId: number) => {
 // Drill down from the per-user token ranking: scope the whole usage view to
 // that user and jump to the usage-detail tab so the drill-down is visible.
 const handleRankingSelectUser = (userId: number, email: string) => {
+  if (isObserver.value) return
   filters.value = { ...filters.value, user_id: userId }
   draftFilters.value = { ...draftFilters.value, user_id: userId }
   usageFiltersRef.value?.setUserKeyword?.(email || `#${userId}`)
@@ -467,30 +487,12 @@ const granularityOptions = computed(() => [
   { value: 'day', label: t('admin.dashboard.day'), icon: 'i-lucide-calendar-days' },
   { value: 'hour', label: t('admin.dashboard.hour'), icon: 'i-lucide-clock' }
 ])
-// Use local timezone to avoid UTC timezone issues
-const formatLD = (d: Date) => {
-  const year = d.getFullYear()
-  const month = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  const time = [d.getHours(), d.getMinutes(), d.getSeconds()]
-    .map(value => String(value).padStart(2, '0')).join(':')
-  return `${year}-${month}-${day}T${time}`
-}
-const getLast24HoursRangeDates = (): { start: string; end: string } => {
-  const end = new Date()
-  const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
-  return {
-    start: formatLD(start),
-    end: formatLD(end)
-  }
-}
 const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
   const startTime = new Date(start.includes('T') ? start : `${start}T00:00:00`).getTime()
   const endTime = new Date(end.includes('T') ? end : `${end}T00:00:00`).getTime()
   const daysDiff = Math.ceil((endTime - startTime) / (1000 * 60 * 60 * 24))
   return daysDiff <= 1 ? 'hour' : 'day'
 }
-const defaultRange = getLast24HoursRangeDates()
 const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
 const isDefaultDateRange = ref(true)
 const buildInitialFilters = (): AdminUsageQueryParams => ({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
@@ -571,9 +573,11 @@ const loadRouteUserFilterLabel = async () => {
     return
   }
   const userSearchRevision = usageFiltersRef.value?.getUserSearchRevision?.()
+  const epoch = authStore.accountDataEpoch
 
   const routeUserFilterIsCurrent = () => (
-    filters.value.user_id === requestedUserId
+    !unmounted && !isObserver.value && authStore.accountDataEpoch === epoch
+    && filters.value.user_id === requestedUserId
     && usageFiltersRef.value?.getUserSearchRevision?.() === userSearchRevision
   )
 
@@ -595,9 +599,11 @@ const loadRouteAccountFilterLabel = async () => {
     return
   }
   const accountSearchRevision = usageFiltersRef.value?.getAccountSearchRevision?.()
+  const epoch = authStore.accountDataEpoch
 
   const routeAccountFilterIsCurrent = () => (
-    filters.value.account_id === requestedAccountId
+    !unmounted && !isObserver.value && authStore.accountDataEpoch === epoch
+    && filters.value.account_id === requestedAccountId
     && usageFiltersRef.value?.getAccountSearchRevision?.() === accountSearchRevision
   )
 
@@ -611,7 +617,9 @@ const loadRouteAccountFilterLabel = async () => {
   }
 }
 
-const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
+let activeRangePicker: 'toolbar' | 'filters' = 'toolbar'
+const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }, picker: typeof activeRangePicker = 'toolbar') => {
+  activeRangePicker = picker
   isDefaultDateRange.value = false
   startDate.value = range.startDate
   endDate.value = range.endDate
@@ -663,6 +671,7 @@ const inflightHasMore = computed(() => inflightRows.value.length < inflightTotal
 let inflightGeneration = 0
 const loadInflight = async (append = false) => {
   const generation = ++inflightGeneration
+  const cacheGeneration = getViewCacheGeneration()
   const page = append ? inflightPage.value + 1 : 1
   inflightLoading.value = true
   inflightError.value = ''
@@ -673,14 +682,14 @@ const loadInflight = async (append = false) => {
       page_size: 10,
       inflight_only: true,
     })
-    if (generation !== inflightGeneration) return
+    if (unmounted || generation !== inflightGeneration || !isViewCacheGenerationCurrent(cacheGeneration)) return
     const items = res.items || []
     inflightRows.value = append ? inflightRows.value.concat(items) : items
     inflightTotal.value = res.total || 0
     inflightPage.value = page
     inflightLoaded.value = true
   } catch (error) {
-    if (generation !== inflightGeneration) return
+    if (unmounted || generation !== inflightGeneration || !isViewCacheGenerationCurrent(cacheGeneration)) return
     inflightError.value = t('usage.inflightLoadFailed')
     console.error('Failed to load inflight usage:', error)
   } finally {
@@ -721,10 +730,11 @@ const persistUsageCache = (
   if (unmounted || !wasDefaultQuery || !isDefaultUsageQuery() || !isViewCacheGenerationCurrent(cacheGen)) return
   const existing = getViewCache<AdminUsageInitCache>(USAGE_CACHE_KEY)
   const targetPageSize = patch.pageSize ?? pagination.page_size
+  const range = { startDate: startDate.value, endDate: endDate.value }
   const base: AdminUsageInitCache =
-    existing && existing.pageSize === targetPageSize
+    existing && existing.pageSize === targetPageSize && existing.startDate === range.startDate && existing.endDate === range.endDate
       ? { ...existing }
-      : { pageSize: targetPageSize }
+      : { pageSize: targetPageSize, ...range }
   if (patch.logs !== undefined) base.logs = patch.logs
   if (patch.total !== undefined) base.total = patch.total
   if (patch.stats !== undefined) base.stats = patch.stats
@@ -782,6 +792,10 @@ const loadLogs = async (silent = false) => {
   }
 }
 const loadStats = async (force = false) => {
+  statsRequest?.abort()
+  statsRequest = new AbortController()
+  const { signal } = statsRequest
+  statsFailed.value = false
   const seq = ++statsReqSeq
   const cacheGen = getViewCacheGeneration()
   const wasDefaultQuery = isDefaultUsageQuery()
@@ -790,6 +804,7 @@ const loadStats = async (force = false) => {
     const requestType = filters.value.request_type
     const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
     const s = await adminAPI.usage.getStats({
+      signal,
       ...filters.value,
       stream: legacyStream === null ? undefined : legacyStream,
       ...(force ? { nocache: 1 } : {}),
@@ -802,10 +817,7 @@ const loadStats = async (force = false) => {
     persistUsageCache(cacheGen, wasDefaultQuery, { stats: s })
   } catch (error) {
     if (unmounted || seq !== statsReqSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    console.error('Failed to load usage stats:', error)
-    inboundEndpointStats.value = []
-    upstreamEndpointStats.value = []
-    endpointPathStats.value = []
+    if (!isReportCanceled(error)) statsFailed.value = true
   } finally {
     if (seq === statsReqSeq) endpointStatsLoading.value = false
   }
@@ -818,12 +830,16 @@ const invalidateModelStatsCache = () => {
   loadedModelSources.mapping = false
 }
 
-const loadModelStats = async (source: ModelDistributionSource, force = false) => {
+const loadModelStats = async (source: ModelDistributionSource, force = false, refresh = false) => {
+  modelRequest?.abort()
+  const seq = ++modelStatsReqSeq
+  modelsFailed.value = false
   if (!force && loadedModelSources[source]) {
+    modelStatsLoading.value = false
     return
   }
-
-  const seq = ++modelStatsReqSeq
+  modelRequest = new AbortController()
+  const { signal } = modelRequest
   const cacheGen = getViewCacheGeneration()
   const wasDefaultQuery = isDefaultUsageQuery()
   modelStatsLoading.value = true
@@ -842,10 +858,10 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
       stream: legacyStream === null ? undefined : legacyStream,
       native_compaction_v2: filters.value.native_compaction_v2,
       billing_type: filters.value.billing_type,
-	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
+      upstream_model_mismatch: filters.value.upstream_model_mismatch,
     }
 
-    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source })
+    const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source, signal, ...(refresh ? { refresh } : {}) })
 
     if (unmounted || seq !== modelStatsReqSeq || !isViewCacheGenerationCurrent(cacheGen)) return
 
@@ -861,21 +877,31 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
     loadedModelSources[source] = true
   } catch (error) {
     if (unmounted || seq !== modelStatsReqSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    console.error('Failed to load model stats:', error)
-    if (source === 'requested') {
-      requestedModelStats.value = []
-    } else if (source === 'upstream') {
-      upstreamModelStats.value = []
-    } else {
-      mappingModelStats.value = []
+    if (!isReportCanceled(error)) {
+      modelsFailed.value = true
+      loadedModelSources[source] = false
     }
-    loadedModelSources[source] = false
   } finally {
     if (seq === modelStatsReqSeq) modelStatsLoading.value = false
   }
 }
 
-const loadChartData = async () => {
+const onGranularityChange = () => {
+  hasLoadedChartsOnce.value = false
+  trendData.value = []
+  groupStats.value = []
+  void loadChartData()
+}
+
+const loadChartData = async (refresh = false) => {
+  if (chartInitTimer !== null) {
+    clearTimeout(chartInitTimer)
+    chartInitTimer = null
+  }
+  chartRequest?.abort()
+  chartRequest = new AbortController()
+  const { signal } = chartRequest
+  chartsFailed.value = false
   const seq = ++chartReqSeq
   const cacheGen = getViewCacheGeneration()
   const wasDefaultQuery = isDefaultUsageQuery()
@@ -884,6 +910,8 @@ const loadChartData = async () => {
     const requestType = filters.value.request_type
     const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
     const snapshot = await adminAPI.dashboard.getSnapshotV2({
+      signal,
+      ...(refresh ? { refresh } : {}),
       start_date: filters.value.start_date || startDate.value,
       end_date: filters.value.end_date || endDate.value,
       granularity: granularity.value,
@@ -896,7 +924,7 @@ const loadChartData = async () => {
       stream: legacyStream === null ? undefined : legacyStream,
       native_compaction_v2: filters.value.native_compaction_v2,
       billing_type: filters.value.billing_type,
-	  upstream_model_mismatch: filters.value.upstream_model_mismatch,
+      upstream_model_mismatch: filters.value.upstream_model_mismatch,
       include_stats: false,
       include_trend: true,
       include_model_stats: false,
@@ -907,11 +935,16 @@ const loadChartData = async () => {
     trendData.value = snapshot.trend || []
     groupStats.value = snapshot.groups || []
     hasLoadedChartsOnce.value = true
-    persistUsageCache(cacheGen, wasDefaultQuery, {
+    persistUsageCache(cacheGen, wasDefaultQuery && granularity.value === 'hour', {
       trendData: trendData.value,
       groupStats: groupStats.value,
     })
-  } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
+  } catch (error) {
+    if (unmounted || seq !== chartReqSeq || !isViewCacheGenerationCurrent(cacheGen)) return
+    if (!isReportCanceled(error)) chartsFailed.value = true
+  } finally {
+    if (seq === chartReqSeq) chartsLoading.value = false
+  }
 }
 // 「查询」按钮 / 筛选输入框回车：把草稿整份复制为生效条件（新对象，之后再改草稿不会污染已生效值），
 // 由 applyFilters 重置分页并只发一轮请求。
@@ -925,7 +958,25 @@ const queryFilters = () => {
   draftFilters.value = { ...filters.value }
   applyFilters()
 }
+const activeReportKey = () => JSON.stringify(Object.entries(filters.value).sort(([left], [right]) => left.localeCompare(right)))
+let reportKey = ''
+const syncReportScope = () => {
+  const nextKey = activeReportKey()
+  if (reportKey === nextKey) return
+  reportKey = nextKey
+  usageStats.value = null
+  endpointPathStats.value = []
+  inboundEndpointStats.value = []
+  upstreamEndpointStats.value = []
+  requestedModelStats.value = []
+  upstreamModelStats.value = []
+  mappingModelStats.value = []
+  trendData.value = []
+  groupStats.value = []
+  hasLoadedChartsOnce.value = false
+}
 const applyFilters = () => {
+  syncReportScope()
   pagination.page = 1
   invalidateModelStatsCache()
   loadLogs()
@@ -949,28 +1000,30 @@ const refreshData = () => {
   // 刷新时先把还在使用中的快捷时间窗（近24小时等）滑到当前时刻。
   // 页面默认窗口是加载那一刻算出来的，不滑的话新记录一直落在 end_date 之外，
   // 看起来就是"点了刷新没反应"。自定义范围原样保留。
-  const presetRange =
-    usageFiltersRef.value?.refreshActivePreset?.() ??
-    rangeToolbarRef.value?.refreshActivePreset?.() ??
-    null
+  const picker = activeRangePicker === 'filters' ? usageFiltersRef.value : rangeToolbarRef.value
+  const presetRange = picker?.refreshActivePreset?.()
   if (presetRange) {
-    startDate.value = presetRange.startDate
-    endDate.value = presetRange.endDate
-    filters.value = { ...filters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
-    draftFilters.value = { ...draftFilters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
+    if (startDate.value !== presetRange.startDate || endDate.value !== presetRange.endDate) {
+      startDate.value = presetRange.startDate
+      endDate.value = presetRange.endDate
+      filters.value = { ...filters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
+      draftFilters.value = { ...draftFilters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
+    }
     pagination.page = 1
   }
+  syncReportScope()
   invalidateModelStatsCache()
   loadLogs()
   if (inflightOpen.value) void loadInflight(false)
   loadStats(true)
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  loadModelStats(modelDistributionSource.value, true, true)
+  loadChartData(true)
   if (activeTab.value === 'errors') loadAdminErrors()
   if (rankingMounted.value) rankingRef.value?.reload()
 }
 const resetFilters = () => {
-  const range = getLast24HoursRangeDates()
+  const range = lastDayRange()
+  activeRangePicker = 'toolbar'
   isDefaultDateRange.value = true
   startDate.value = range.start
   endDate.value = range.end
@@ -1211,6 +1264,7 @@ const errSortBy = ref('created_at')
 const errSortOrder = ref<'asc' | 'desc'>('desc')
 const showErrorModal = ref(false)
 const selectedErrorId = ref<number | null>(null)
+let errRequestSeq = 0
 
 // 注意：'YYYY-MM-DDT00:00:00' 无时区后缀，按本地时区解析后再转 UTC——与页面其它日期处理语义一致，刻意如此，勿改成 'T00:00:00Z'
 const toRFC3339 = (d: string | undefined, endOfRange = false): string | undefined => {
@@ -1221,7 +1275,12 @@ const toRFC3339 = (d: string | undefined, endOfRange = false): string | undefine
 }
 
 const loadAdminErrors = async () => {
-  if (isObserver.value) return
+  if (isObserver.value || unmounted) return
+  const seq = ++errRequestSeq
+  const epoch = authStore.accountDataEpoch
+  const generation = getViewCacheGeneration()
+  const current = () => !unmounted && !isObserver.value && seq === errRequestSeq
+    && epoch === authStore.accountDataEpoch && isViewCacheGenerationCurrent(generation)
   errLoading.value = true
   try {
     const resp = await listErrorLogs({
@@ -1242,13 +1301,15 @@ const loadAdminErrors = async () => {
       sort_by: errSortBy.value,
       sort_order: errSortOrder.value,
     })
+    if (!current()) return
     errRows.value = resp.items
     errTotal.value = resp.total
   } catch (error) {
+    if (!current()) return
     console.error('Failed to load admin errors:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
-    errLoading.value = false
+    if (current()) errLoading.value = false
   }
 }
 
@@ -1260,7 +1321,11 @@ const onErrSort = (sortBy: string, sortOrder: 'asc' | 'desc') => {
 }
 const onErrPage = (p: number) => { errPage.value = p; loadAdminErrors() }
 const onErrPageSize = (s: number) => { errPageSize.value = s; errPage.value = 1; loadAdminErrors() }
-const openError = (id: number) => { selectedErrorId.value = id; showErrorModal.value = true }
+const openError = (id: number) => {
+  if (isObserver.value) return
+  selectedErrorId.value = id
+  showErrorModal.value = true
+}
 
 const zeroOutputDiagVisible = ref(false)
 const zeroOutputDiagRow = ref<AdminUsageLog | null>(null)
@@ -1321,6 +1386,60 @@ const columnMenuItems = computed<DropdownMenuItem[]>(() => (
 let routeQueryMounted = false
 
 watch(
+  [() => authStore.accountDataEpoch, isObserver],
+  () => {
+    // Scope changes invalidate component-local values as well as cached reports.
+    errRequestSeq += 1
+    activeTab.value = 'usage'
+    errorsMounted.value = false
+    rankingMounted.value = false
+    errRows.value = []
+    errTotal.value = 0
+    errPage.value = 1
+    errLoading.value = false
+    showErrorModal.value = false
+    selectedErrorId.value = null
+    showBalanceHistoryModal.value = false
+    balanceHistoryUser.value = null
+    cleanupDialogVisible.value = false
+    closeZeroOutputDiagnostic()
+    usageFiltersRef.value?.setUserKeyword?.('')
+    usageFiltersRef.value?.setAccountKeyword?.('')
+    usageLogs.value = []
+    pagination.total = 0
+    pagination.page = 1
+    hasLoadedLogsOnce.value = false
+    usageStats.value = null
+    trendData.value = []
+    groupStats.value = []
+    inboundEndpointStats.value = []
+    upstreamEndpointStats.value = []
+    endpointPathStats.value = []
+    hasLoadedChartsOnce.value = false
+    requestedModelStats.value = []
+    upstreamModelStats.value = []
+    mappingModelStats.value = []
+    invalidateModelStatsCache()
+    inflightGeneration += 1
+    inflightRows.value = []
+    inflightTotal.value = 0
+    inflightLoaded.value = false
+    inflightLoading.value = false
+    inflightError.value = ''
+    inflightOpen.value = false
+  },
+  { flush: 'sync' },
+)
+
+watch([() => authStore.accountDataEpoch, isObserver], () => {
+  if (!routeQueryMounted || unmounted) return
+  loadLogs()
+  loadStats()
+  loadModelStats(modelDistributionSource.value, true)
+  loadChartData()
+})
+
+watch(
   [
     () => route.query.user_id,
     () => route.query.account_id,
@@ -1343,6 +1462,7 @@ onMounted(() => {
   applyRouteQueryFilters()
   void loadRouteUserFilterLabel()
   void loadRouteAccountFilterLabel()
+  reportKey = activeReportKey()
   loadLogs(hydratedUsageLogs)
   loadStats()
   loadModelStats(modelDistributionSource.value, true)
@@ -1359,6 +1479,9 @@ onMounted(() => {
 })
 onUnmounted(() => {
   unmounted = true
+  statsRequest?.abort()
+  chartRequest?.abort()
+  modelRequest?.abort()
   idleUsageModalsPrewarm.cancel()
   if (chartInitTimer !== null) {
     clearTimeout(chartInitTimer)

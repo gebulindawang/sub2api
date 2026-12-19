@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -22,7 +23,8 @@ const channelOperationsUsageBase = `WITH base AS (
  AND ($5::bigint=0 OR u.account_id=$5) AND ($6::bigint=0 OR u.group_id=$6)
  AND ($7='' OR CASE $8 WHEN 'public' THEN COALESCE(NULLIF(u.requested_model,''),u.model) WHEN 'recorded' THEN u.model WHEN 'upstream' THEN u.upstream_model END=$7)
 ), measured AS (
- SELECT *, CASE WHEN stream AND measured AND first_token_ms>0 THEN first_token_ms END AS ttft,
+ SELECT %s AS dimension_id, public_model, model, upstream_model, model_mapping_chain, created_at,
+ stream AND measured AS measured_stream, CASE WHEN stream AND measured AND first_token_ms>0 THEN first_token_ms END AS ttft,
  CASE WHEN measured AND duration_ms>0 THEN duration_ms END AS duration
  FROM base
 )`
@@ -78,12 +80,18 @@ func (r *channelRepository) ReadChannelOperations(ctx context.Context, f service
 		dimension = `account_id`
 		names = `COALESCE((SELECT name FROM accounts WHERE id=b.dimension_id),'已删除账号')`
 	}
-	aggregate := `count(*) AS requests,count(*) FILTER(WHERE ttft IS NOT NULL) AS samples,count(*) FILTER(WHERE stream AND measured AND ttft IS NULL) AS unknown_samples,count(*) FILTER(WHERE duration IS NOT NULL) AS duration_samples,
- percentile_cont(.5) WITHIN GROUP(ORDER BY ttft) AS p50_ms,percentile_cont(.9) WITHIN GROUP(ORDER BY ttft) AS p90_ms,percentile_cont(.95) WITHIN GROUP(ORDER BY ttft) AS p95_ms,
+	aggregate := `count(*) AS requests,count(*) FILTER(WHERE ttft IS NOT NULL) AS samples,count(*) FILTER(WHERE measured_stream AND ttft IS NULL) AS unknown_samples,count(*) FILTER(WHERE duration IS NOT NULL) AS duration_samples,
+ percentile_cont(ARRAY[.5,.9,.95]) WITHIN GROUP(ORDER BY ttft) AS ttft_quantiles,
  percentile_cont(.9) WITHIN GROUP(ORDER BY duration) AS duration_p90_ms,max(created_at) AS latest_sample_at`
-	out.Usage = r.operationsSection(ctx, channelOperationsUsageBase+`, buckets AS (SELECT `+dimension+` AS dimension_id,`+aggregate+` FROM measured GROUP BY `+dimension+`), summary AS (SELECT `+aggregate+` FROM measured), lineage AS (
+	out.Usage = r.operationsSection(ctx, fmt.Sprintf(channelOperationsUsageBase, dimension)+`, aggregates AS (
+ SELECT dimension_id, GROUPING(dimension_id) AS overall, `+aggregate+`
+ FROM measured GROUP BY GROUPING SETS ((dimension_id), ())
+ ), totals AS (
+ SELECT dimension_id,overall,requests,samples,unknown_samples,duration_samples,
+ ttft_quantiles[1] AS p50_ms,ttft_quantiles[2] AS p90_ms,ttft_quantiles[3] AS p95_ms,duration_p90_ms,latest_sample_at FROM aggregates
+ ), buckets AS (SELECT * FROM totals WHERE overall=0), lineage AS (
  SELECT public_model,model AS recorded_model,upstream_model,model_mapping_chain,count(*) AS samples FROM measured GROUP BY public_model,model,upstream_model,model_mapping_chain
- ) SELECT jsonb_build_object('source','usage_logs.channel_id / persisted first_token_ms','attribution','current_operational_membership','latency_measurement','legacy_forward_stream_ttft','summary',(SELECT to_jsonb(s) FROM summary s),'total',(SELECT count(*) FROM buckets),'rows',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM (SELECT b.*,`+names+` AS name FROM buckets b ORDER BY b.requests DESC,b.dimension_id LIMIT $9 OFFSET $10)x),'[]'::jsonb),'lineage',COALESCE((SELECT jsonb_agg(to_jsonb(l)) FROM (SELECT * FROM lineage ORDER BY samples DESC,public_model,recorded_model,upstream_model,model_mapping_chain LIMIT 50)l),'[]'::jsonb),'lineage_total',(SELECT count(*) FROM lineage),'error_rate',NULL,'error_scope','no_complete_request_failure_denominator')`, args...)
+ ) SELECT jsonb_build_object('source','usage_logs.channel_id / persisted first_token_ms','attribution','current_operational_membership','latency_measurement','legacy_forward_stream_ttft','summary',(SELECT to_jsonb(s)-'overall'-'dimension_id' FROM totals s WHERE overall=1),'total',(SELECT count(*) FROM buckets),'rows',COALESCE((SELECT jsonb_agg(to_jsonb(x)) FROM (SELECT b.dimension_id,b.requests,b.samples,b.unknown_samples,b.duration_samples,b.p50_ms,b.p90_ms,b.p95_ms,b.duration_p90_ms,b.latest_sample_at,`+names+` AS name FROM buckets b ORDER BY b.requests DESC,b.dimension_id LIMIT $9 OFFSET $10)x),'[]'::jsonb),'lineage',COALESCE((SELECT jsonb_agg(to_jsonb(l)) FROM (SELECT * FROM lineage ORDER BY samples DESC,public_model,recorded_model,upstream_model,model_mapping_chain LIMIT 50)l),'[]'::jsonb),'lineage_total',(SELECT count(*) FROM lineage),'error_rate',NULL,'error_scope','no_complete_request_failure_denominator')`, args...)
 	if f.Model != "" && f.ModelScope != "upstream" {
 		out.Quality = service.ChannelOperationsSection{Status: "unsupported_scope", Data: json.RawMessage("null"), Error: "质量模型是探测模型，不能推断公开或已记录模型别名", QueriedAt: time.Now().UTC()}
 	} else {

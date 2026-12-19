@@ -51,7 +51,7 @@
       <template #expanded>
         <UserBreakdownSubTable
           :items="breakdownItems"
-          :loading="breakdownLoading"
+          :loading="breakdownLoading" :failed="breakdownFailed" @retry="retryBreakdown"
           :show-account-cost="showAccountCost"
         />
       </template>
@@ -63,7 +63,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, ref } from 'vue'
+import { computed, h } from 'vue'
+import { useUserBreakdown } from '@/composables/useUserBreakdown'
 import { useI18n } from 'vue-i18n'
 import { Chart as ChartJS, ArcElement, Tooltip, Legend } from 'chart.js'
 import type { TableColumn } from '@nuxt/ui'
@@ -71,7 +72,7 @@ import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import UserBreakdownSubTable from './UserBreakdownSubTable.vue'
 import DistributionPanel from './DistributionPanel.vue'
 import { chartTooltipStyle, doughnutDataset, segmentedTabsUi, useChartTheme } from './chartTheme'
-import type { GroupStat, UserBreakdownItem } from '@/types'
+import type { GroupStat } from '@/types'
 
 ChartJS.register(ArcElement, Tooltip, Legend)
 
@@ -102,36 +103,18 @@ const emit = defineEmits<{
   'update:metric': [value: DistributionMetric]
 }>()
 
-const expandedKey = ref<string | null>(null)
-const breakdownItems = ref<UserBreakdownItem[]>([])
-const breakdownLoading = ref(false)
+const { expandedKey, breakdownItems, breakdownLoading, breakdownFailed, toggle, retryBreakdown } =
+  useUserBreakdown(() => [props.startDate, props.endDate, props.filters, props.enableBreakdown])
 const showAccountCost = computed(() => props.showAccountCost)
 
-const toggleBreakdown = async (type: string, id: number | string) => {
+const toggleBreakdown = (type: string, id: number | string) => {
   if (!props.enableBreakdown) return
-  const key = `${type}-${id}`
-  if (expandedKey.value === key) {
-    expandedKey.value = null
-    return
-  }
-  expandedKey.value = key
-  breakdownLoading.value = true
-  breakdownItems.value = []
-  try {
-    const { getUserBreakdown } = await import('@/api/admin/dashboard')
-    const res = await getUserBreakdown({
-      ...props.filters,
-      start_date: props.startDate,
-      end_date: props.endDate,
-      group_id: Number(id),
-    })
-    if (expandedKey.value !== key) return
-    breakdownItems.value = res.users || []
-  } catch {
-    if (expandedKey.value === key) breakdownItems.value = []
-  } finally {
-    if (expandedKey.value === key) breakdownLoading.value = false
-  }
+  return toggle(`${type}-${id}`, {
+    ...props.filters,
+    start_date: props.startDate,
+    end_date: props.endDate,
+    group_id: Number(id)
+  })
 }
 
 const theme = useChartTheme()

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
@@ -313,8 +314,16 @@ func writeDashboardSnapshotHeaders(c *gin.Context, hit, forceRefresh bool) {
 	c.Header("X-Snapshot-Cache", dashboardCacheStatusHeader(hit, forceRefresh))
 }
 
+func reportDisconnected(c *gin.Context) bool {
+	if !errors.Is(c.Request.Context().Err(), context.Canceled) {
+		return false
+	}
+	c.AbortWithStatus(pkghttputil.StatusClientClosedRequest)
+	return true
+}
+
 func formatDashboardDateRange(startTime, endTime time.Time) (string, string) {
-	return startTime.Format("2006-01-02"), endTime.Add(-24 * time.Hour).Format("2006-01-02")
+	return startTime.Format("2006-01-02"), endTime.Add(-time.Nanosecond).Format("2006-01-02")
 }
 
 // GetUsageTrend handles getting usage trend data
@@ -332,6 +341,9 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 	forceRefresh := isDashboardRefreshRequested(c)
 	trend, hit, err := h.getUsageTrendCached(c.Request.Context(), startTime, endTime, granularity, f.userID, f.apiKeyID, f.accountID, f.groupID, f.model, f.requestType, f.stream, f.nativeCompactionV2, f.billingType, f.upstreamModelMismatch, forceRefresh)
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get usage trend")
 		return
 	}
@@ -351,14 +363,17 @@ func (h *DashboardHandler) GetUsageTrend(c *gin.Context) {
 func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 	startTime, endTime := parseTimeRange(c)
 
-	f, ok := parseDashboardUsageFilterParams(c, false, true)
+	f, ok := parseDashboardUsageFilterParams(c, true, true)
 	if !ok {
 		return
 	}
 
 	forceRefresh := isDashboardRefreshRequested(c)
-	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, f.userID, f.apiKeyID, f.accountID, f.groupID, f.modelSource, f.requestType, f.stream, f.nativeCompactionV2, f.billingType, f.upstreamModelMismatch, forceRefresh)
+	stats, hit, err := h.getModelStatsCached(c.Request.Context(), startTime, endTime, f.userID, f.apiKeyID, f.accountID, f.groupID, f.model, f.modelSource, f.requestType, f.stream, f.nativeCompactionV2, f.billingType, f.upstreamModelMismatch, forceRefresh)
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get model statistics")
 		return
 	}
@@ -377,14 +392,17 @@ func (h *DashboardHandler) GetModelStats(c *gin.Context) {
 func (h *DashboardHandler) GetGroupStats(c *gin.Context) {
 	startTime, endTime := parseTimeRange(c)
 
-	f, ok := parseDashboardUsageFilterParams(c, false, false)
+	f, ok := parseDashboardUsageFilterParams(c, true, false)
 	if !ok {
 		return
 	}
 
 	forceRefresh := isDashboardRefreshRequested(c)
-	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, f.userID, f.apiKeyID, f.accountID, f.groupID, f.requestType, f.stream, f.nativeCompactionV2, f.billingType, f.upstreamModelMismatch, forceRefresh)
+	stats, hit, err := h.getGroupStatsCached(c.Request.Context(), startTime, endTime, f.userID, f.apiKeyID, f.accountID, f.groupID, f.model, f.requestType, f.stream, f.nativeCompactionV2, f.billingType, f.upstreamModelMismatch, forceRefresh)
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get group statistics")
 		return
 	}
@@ -413,6 +431,9 @@ func (h *DashboardHandler) serveRankedUsageTrend(
 	forceRefresh := isDashboardRefreshRequested(c)
 	trend, hit, err := load(c.Request.Context(), startTime, endTime, granularity, limit, forceRefresh)
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, errMsg)
 		return
 	}
@@ -485,15 +506,13 @@ func (h *DashboardHandler) GetUserSpendingRanking(c *gin.Context) {
 		Limit         int    `json:"limit"`
 	}{
 		RollupVersion: reportCacheVersion(),
-		Start:         startTime.UTC().Format(time.RFC3339),
-		End:           endTime.UTC().Format(time.RFC3339),
+		Start:         startTime.Format(time.RFC3339),
+		End:           endTime.Format(time.RFC3339),
 		Limit:         limit,
 	})
 	cacheKey := string(keyRaw)
 	forceRefresh := isDashboardRefreshRequested(c)
-	cached, hit, err := dashboardUsersRankingCache.GetOrLoadContextWithRefresh(c.Request.Context(), cacheKey, forceRefresh, func() (any, error) {
-		loadCtx, cancel := dashboardReportLoadContext(c.Request.Context(), forceRefresh)
-		defer cancel()
+	cached, hit, err := dashboardUsersRankingCache.loadReport(c.Request.Context(), cacheKey, forceRefresh, func(loadCtx context.Context) (any, error) {
 		ranking, err := h.dashboardService.GetUserSpendingRanking(loadCtx, startTime, endTime, limit)
 		if err != nil {
 			return nil, err
@@ -504,10 +523,13 @@ func (h *DashboardHandler) GetUserSpendingRanking(c *gin.Context) {
 			"total_requests":    ranking.TotalRequests,
 			"total_tokens":      ranking.TotalTokens,
 			"start_date":        startTime.Format("2006-01-02"),
-			"end_date":          endTime.Add(-24 * time.Hour).Format("2006-01-02"),
+			"end_date":          endTime.Add(-time.Nanosecond).Format("2006-01-02"),
 		}, nil
 	})
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get user spending ranking")
 		return
 	}
@@ -552,9 +574,7 @@ func (h *DashboardHandler) GetBatchUsersUsage(c *gin.Context) {
 		Cumulative: includeCumulativeSpend,
 	})
 	cacheKey := string(keyRaw)
-	cached, hit, err := dashboardBatchUsersUsageCache.GetOrLoadContext(c.Request.Context(), cacheKey, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(c.Request.Context())
-		defer cancel()
+	cached, hit, err := dashboardBatchUsersUsageCache.loadReport(c.Request.Context(), cacheKey, false, func(loadCtx context.Context) (any, error) {
 		stats, loadErr := h.dashboardService.GetBatchUserUsageStats(loadCtx, userIDs, time.Time{}, time.Time{}, includePlatformBreakdown, includeCumulativeSpend)
 		if loadErr != nil {
 			return nil, loadErr
@@ -562,6 +582,9 @@ func (h *DashboardHandler) GetBatchUsersUsage(c *gin.Context) {
 		return gin.H{"stats": stats}, nil
 	})
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get user usage stats")
 		return
 	}
@@ -598,9 +621,7 @@ func (h *DashboardHandler) GetBatchAPIKeysUsage(c *gin.Context) {
 		APIKeyIDs: apiKeyIDs,
 	})
 	cacheKey := string(keyRaw)
-	cached, hit, err := dashboardBatchAPIKeysUsageCache.GetOrLoadContext(c.Request.Context(), cacheKey, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(c.Request.Context())
-		defer cancel()
+	cached, hit, err := dashboardBatchAPIKeysUsageCache.loadReport(c.Request.Context(), cacheKey, false, func(loadCtx context.Context) (any, error) {
 		stats, loadErr := h.dashboardService.GetBatchAPIKeyUsageStats(loadCtx, apiKeyIDs, time.Time{}, time.Time{})
 		if loadErr != nil {
 			return nil, loadErr
@@ -608,6 +629,9 @@ func (h *DashboardHandler) GetBatchAPIKeysUsage(c *gin.Context) {
 		return gin.H{"stats": stats}, nil
 	})
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get API key usage stats")
 		return
 	}
@@ -677,6 +701,9 @@ func (h *DashboardHandler) GetUserBreakdown(c *gin.Context) {
 		c.Request.Context(), startTime, endTime, dim, limit,
 	)
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get user breakdown stats")
 		return
 	}

@@ -24,7 +24,7 @@ func TestMigration436SubsiteGroupHideDescription(t *testing.T) {
 	if !strings.Contains(content, "ADD COLUMN IF NOT EXISTS hide_description BOOLEAN NOT NULL DEFAULT FALSE") {
 		t.Fatalf("migration %s must add hide_description BOOLEAN column with FALSE default", name)
 	}
-	if violations := validateNewMigrations(FS, migrationGuardBaseline); len(violations) > 0 {
+	if violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory); len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
 }

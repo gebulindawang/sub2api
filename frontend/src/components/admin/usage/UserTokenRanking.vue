@@ -116,8 +116,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useAuthStore } from '@/stores/auth'
+import { getViewCacheGeneration, isViewCacheGenerationCurrent } from '@/utils/viewCache'
 import type { UserBreakdownParams } from '@/api/admin/dashboard'
 import { formatCompactNumber, formatCostFixed } from '@/utils/format'
 import type { UserBreakdownItem } from '@/types'
@@ -160,6 +162,7 @@ const props = withDefaults(defineProps<{
 defineEmits<{ (e: 'select-user', userId: number, email: string): void }>()
 
 const { t } = useI18n()
+const auth = useAuthStore()
 
 type SortKey = NonNullable<UserBreakdownParams['sort_by']>
 const sortableColumns: { key: SortKey; adminLabel: string; userLabel: string }[] = [
@@ -201,6 +204,20 @@ const loading = ref(false)
 const sortBy = ref<SortKey>('total_tokens')
 const limit = ref(50)
 let reqSeq = 0
+let unmounted = false
+const canLoad = () => Boolean(props.fetchFn) || !auth.isAdminObserver
+
+watch(
+  [() => auth.accountDataEpoch, () => auth.isAdminObserver],
+  () => {
+    reqSeq += 1
+    items.value = []
+    selfRank.value = null
+    loading.value = false
+  },
+  { flush: 'sync' },
+)
+onUnmounted(() => { unmounted = true; reqSeq += 1 })
 
 const fmtTokens = (v: number) => formatCompactNumber(v)
 const fmtCost = (v: number) => formatCostFixed(v, 4)
@@ -212,7 +229,12 @@ const setSort = (key: SortKey) => {
 }
 
 const load = async () => {
+  if (unmounted || !canLoad()) return
   const seq = ++reqSeq
+  const epoch = auth.accountDataEpoch
+  const generation = getViewCacheGeneration()
+  const current = () => !unmounted && seq === reqSeq && epoch === auth.accountDataEpoch
+    && canLoad() && isViewCacheGenerationCurrent(generation)
   loading.value = true
   try {
     const params: UserBreakdownParams = {
@@ -226,21 +248,21 @@ const load = async () => {
     const res = props.fetchFn
       ? await props.fetchFn(params)
       : await (await import('@/api/admin/dashboard')).getUserBreakdown(params)
-    if (seq !== reqSeq) return
+    if (!current()) return
     items.value = (res.users || []) as RankingRowItem[]
     selfRank.value = 'self_rank' in res ? (res.self_rank ?? null) : null
   } catch {
-    if (seq !== reqSeq) return
+    if (!current()) return
     items.value = []
     selfRank.value = null
   } finally {
-    if (seq === reqSeq) loading.value = false
+    if (current()) loading.value = false
   }
 }
 
 // Reload when the shared filters / date range / model change.
 watch(
-  [() => props.startDate, () => props.endDate, () => props.model, () => JSON.stringify(props.filters)],
+  [() => props.startDate, () => props.endDate, () => props.model, () => JSON.stringify(props.filters), () => auth.accountDataEpoch, () => auth.isAdminObserver],
   () => void load(),
   { immediate: true }
 )

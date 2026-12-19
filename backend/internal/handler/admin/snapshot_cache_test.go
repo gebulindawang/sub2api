@@ -253,6 +253,98 @@ func TestSnapshotCache_SharedLockUnlockUsesHoistedScript(t *testing.T) {
 	require.False(t, mr.Exists(lockKey))
 }
 
+type snapshotWaiterContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (ctx *snapshotWaiterContext) Done() <-chan struct{} {
+	ctx.once.Do(func() { close(ctx.waiting) })
+	return ctx.Context.Done()
+}
+
+func TestSnapshotCache_ReportPanicReleasesWaitersAndResources(t *testing.T) {
+	store := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: store.Addr()})
+	ConfigureReportCacheRedis(client)
+	t.Cleanup(func() {
+		ConfigureReportCacheRedis(nil)
+		_ = client.Close()
+	})
+	for _, mode := range []struct {
+		name    string
+		refresh bool
+	}{{"normal", false}, {"refresh", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			const key = "shared-report"
+			slots := make(chan struct{}, 1)
+			cache := newNamedSnapshotCacheWithLoadSlots("panic-"+mode.name, time.Minute, slots)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			defer unblock()
+			started := make(chan struct{})
+			var calls atomic.Int32
+			load := func(context.Context) (any, error) {
+				if calls.Add(1) == 1 {
+					close(started)
+				}
+				<-release
+				panic("synthetic report failure")
+			}
+			launch := func(waitCtx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := cache.loadReport(waitCtx, key, mode.refresh, load)
+					done <- err
+				}()
+				return done
+			}
+			leader, disconnect := context.WithCancel(ctx)
+			defer disconnect()
+			leaderResult := launch(leader)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("shared load did not start")
+			}
+			require.Len(t, slots, 1)
+			lockKey := cache.redisKey(key) + ":lock"
+			require.Equal(t, !mode.refresh, store.Exists(lockKey))
+			waiters := make([]<-chan error, 0, 3)
+			for range cap(waiters) {
+				waiter := &snapshotWaiterContext{Context: ctx, waiting: make(chan struct{})}
+				waiters = append(waiters, launch(waiter))
+				select {
+				case <-waiter.waiting:
+				case <-ctx.Done():
+					t.Fatal("waiter did not join shared load")
+				}
+			}
+			disconnect()
+			require.ErrorIs(t, <-leaderResult, context.Canceled)
+			unblock()
+			for _, result := range waiters {
+				require.EqualError(t, <-result, "admin report load failed")
+			}
+			require.Equal(t, int32(1), calls.Load())
+			require.Empty(t, slots)
+			require.False(t, store.Exists(lockKey))
+			require.False(t, store.Exists(cache.redisKey(key)))
+			_, exists := cache.Get(key)
+			require.False(t, exists)
+			entry, hit, err := cache.loadReport(ctx, key, mode.refresh, func(context.Context) (any, error) { return 42, nil })
+			require.NoError(t, err)
+			require.False(t, hit)
+			require.Equal(t, 42, entry.Payload)
+			require.True(t, store.Exists(cache.redisKey(key)))
+		})
+	}
+}
+
 func TestSnapshotCache_GetOrLoadContextWithRefresh_BypassesUpdatesAndDebounces(t *testing.T) {
 	c := newSnapshotCache(time.Minute)
 	c.refreshCooldown = 40 * time.Millisecond

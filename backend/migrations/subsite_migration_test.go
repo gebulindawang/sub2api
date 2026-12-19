@@ -319,6 +319,7 @@ func TestSubsiteMigrationsInvariants(t *testing.T) {
 	})
 
 	t.Run("400_to_405_unique_numeric_prefixes", func(t *testing.T) {
+		require.Empty(t, validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory))
 		entries, err := FS.ReadDir(".")
 		require.NoError(t, err)
 		seen := make(map[string]string)
@@ -331,7 +332,8 @@ func TestSubsiteMigrationsInvariants(t *testing.T) {
 			if !ok || prefix < "400" || prefix > "499" {
 				continue
 			}
-			if prev, dup := seen[prefix]; dup {
+			// The complete 495/496 groups and fixed source checksums were validated above.
+			if prev, dup := seen[prefix]; dup && prefix != "495" && prefix != "496" {
 				t.Fatalf("duplicate migration prefix %s: %s and %s", prefix, prev, name)
 			}
 			seen[prefix] = name

@@ -1597,8 +1597,12 @@ func (s *AccountUsageService) GetTodayStats(ctx context.Context, accountID int64
 	}, nil
 }
 
-// GetTodayStatsBatch 批量获取账号今日统计，优先走批量 SQL，失败时回退单账号查询。
+// GetTodayStatsBatch 批量获取账号今日统计，仅不支持批量的仓库使用单账号查询。
 func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs []int64) (map[int64]*WindowStats, error) {
+	return s.GetTodayStatsBatchFrom(ctx, accountIDs, timezone.Today())
+}
+
+func (s *AccountUsageService) GetTodayStatsBatchFrom(ctx context.Context, accountIDs []int64, startTime time.Time) (map[int64]*WindowStats, error) {
 	uniqueIDs := make([]int64, 0, len(accountIDs))
 	seen := make(map[int64]struct{}, len(accountIDs))
 	for _, accountID := range accountIDs {
@@ -1617,15 +1621,15 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 		return result, nil
 	}
 
-	startTime := timezone.Today()
 	if batchReader, ok := s.usageLogRepo.(accountWindowStatsBatchReader); ok {
 		statsByAccount, err := batchReader.GetAccountWindowStatsBatch(ctx, uniqueIDs, startTime)
-		if err == nil {
-			for _, accountID := range uniqueIDs {
-				result[accountID] = windowStatsFromAccountStats(statsByAccount[accountID])
-			}
-			return result, nil
+		if err != nil {
+			return nil, err
 		}
+		for _, accountID := range uniqueIDs {
+			result[accountID] = windowStatsFromAccountStats(statsByAccount[accountID])
+		}
+		return result, nil
 	}
 
 	var mu sync.Mutex
@@ -1633,11 +1637,15 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 	g.SetLimit(8)
 
 	for _, accountID := range uniqueIDs {
+		if gctx.Err() != nil {
+			break
+		}
 		id := accountID
-		g.Go(func() error {
+		g.Go(func() (err error) {
+			defer usagestats.RecoverReportLoad(&err)
 			stats, err := s.usageLogRepo.GetAccountWindowStats(gctx, id, startTime)
 			if err != nil {
-				return nil
+				return err
 			}
 			mu.Lock()
 			result[id] = windowStatsFromAccountStats(stats)
@@ -1646,12 +1654,11 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 		})
 	}
 
-	_ = g.Wait()
-
-	for _, accountID := range uniqueIDs {
-		if _, ok := result[accountID]; !ok {
-			result[accountID] = &WindowStats{}
-		}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }

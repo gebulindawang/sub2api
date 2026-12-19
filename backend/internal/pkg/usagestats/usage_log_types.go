@@ -331,6 +331,7 @@ type UsageLogFilters struct {
 	UpstreamModelMismatch *bool
 	StartTime             *time.Time
 	EndTime               *time.Time
+	ExactWindow           bool
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
 	ExactTotal bool
 	// CursorMode enables keyset cursor pagination (skipping COUNT(*) and OFFSET) for drift-free exports.

@@ -1,6 +1,7 @@
 package migrations
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"os"
@@ -21,10 +22,11 @@ var (
 )
 
 // validateNewMigrations enforces two invariants for any SQL migration numbered > migrationGuardBaseline:
-//  1. Its numeric prefix must be unique across all migrations > migrationGuardBaseline.
+//  1. Its numeric prefix must be unique, except an explicitly supplied complete historical
+//     group whose exact filenames and source-byte SHA256 values all match.
 //  2. Non-*_notx.sql migrations must set a transaction-scoped lock_timeout (SET LOCAL lock_timeout)
 //     to avoid blocking live production queries during blue-green upgrades.
-func validateNewMigrations(fsys fs.FS, baseline int) []string {
+func validateNewMigrations(fsys fs.FS, baseline int, history ...map[int]map[string]string) []string {
 	files, err := fs.Glob(fsys, "*.sql")
 	if err != nil {
 		return []string{fmt.Sprintf("glob *.sql: %v", err)}
@@ -32,7 +34,7 @@ func validateNewMigrations(fsys fs.FS, baseline int) []string {
 	sort.Strings(files)
 
 	var violations []string
-	seenPrefix := make(map[int]string)
+	prefixGroups := make(map[int][]string)
 
 	for _, name := range files {
 		matches := migrationPrefixRe.FindStringSubmatch(name)
@@ -44,14 +46,7 @@ func validateNewMigrations(fsys fs.FS, baseline int) []string {
 			continue
 		}
 
-		if prev, dup := seenPrefix[num]; dup {
-			violations = append(violations, fmt.Sprintf(
-				"duplicate numeric migration prefix %d (> %d): %s conflicts with %s",
-				num, baseline, name, prev,
-			))
-		} else {
-			seenPrefix[num] = name
-		}
+		prefixGroups[num] = append(prefixGroups[num], name)
 
 		if strings.HasSuffix(strings.ToLower(name), "_notx.sql") {
 			continue
@@ -67,6 +62,45 @@ func validateNewMigrations(fsys fs.FS, baseline int) []string {
 				"transactional migration %s (> %d) must contain SET LOCAL lock_timeout",
 				name, baseline,
 			))
+		}
+	}
+
+	var historical map[int]map[string]string
+	if len(history) > 0 {
+		historical = history[0]
+	}
+	prefixes := make([]int, 0, len(prefixGroups)+len(historical))
+	for prefix := range prefixGroups {
+		prefixes = append(prefixes, prefix)
+	}
+	for prefix := range historical {
+		if _, present := prefixGroups[prefix]; !present {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	sort.Ints(prefixes)
+	for _, prefix := range prefixes {
+		names := prefixGroups[prefix]
+		expected, historicalGroup := historical[prefix]
+		if !historicalGroup {
+			if len(names) > 1 {
+				violations = append(violations, fmt.Sprintf("duplicate numeric migration prefix %d (> %d): %s", prefix, baseline, strings.Join(names, ", ")))
+			}
+			continue
+		}
+		if len(names) != len(expected) {
+			violations = append(violations, fmt.Sprintf("historical migration prefix %d requires exactly %d files, got %d", prefix, len(expected), len(names)))
+		}
+		for _, name := range names {
+			checksum, known := expected[name]
+			if !known {
+				violations = append(violations, fmt.Sprintf("unrecognized file in historical migration prefix %d: %s", prefix, name))
+				continue
+			}
+			raw, err := fs.ReadFile(fsys, name)
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != checksum {
+				violations = append(violations, fmt.Sprintf("historical migration checksum mismatch: %s", name))
+			}
 		}
 	}
 
@@ -225,8 +259,21 @@ func TestEmbeddedMigrationsMatchVisibleSQLFiles(t *testing.T) {
 	}
 }
 
+// These independently published migrations share numeric prefixes. The runner records
+// complete filenames and checksums. Preserve their original names and SQL bytes.
+var publishedMigrationPrefixHistory = map[int]map[string]string{
+	495: {
+		"495_explicit_observer_role.sql":                          "1f2f183f06736536ba4433d6bbb2978f95d9bdccdf48920dfb8b70e13334c1c7",
+		"495_usage_dashboard_hourly_users_user_id_index_notx.sql": "15a575f75499c032b943d7b458361666b18c6739d262aa654a6fce90b29826d0",
+	},
+	496: {
+		"496_user_acquisition_attribution.sql":       "5eab9548f3b5977f51fee09dce36768926610c5ece65579ea602fceaf9c03ab6",
+		"496_user_affiliates_withdrawal_columns.sql": "86b93dfda5dd5c715d386ed5d6993a4b321c2cc497e09f03bcf15ed9b862b341",
+	},
+}
+
 func TestNewMigrationsGuard(t *testing.T) {
-	violations := validateNewMigrations(FS, migrationGuardBaseline)
+	violations := validateNewMigrations(FS, migrationGuardBaseline, publishedMigrationPrefixHistory)
 	if len(violations) > 0 {
 		t.Fatalf("migration guard violations:\n- %s", strings.Join(violations, "\n- "))
 	}
@@ -297,6 +344,76 @@ func TestValidateNewMigrationsRules(t *testing.T) {
 		}
 		if got := validateNewMigrations(mockFS, migrationGuardBaseline); len(got) != 0 {
 			t.Fatalf("expected no violations when comment openers appear inside literals, got %v", got)
+		}
+	})
+}
+
+func TestPublishedMigrationPrefixHistoryIntegrity(t *testing.T) {
+	fixture := func(t *testing.T) fstest.MapFS {
+		t.Helper()
+		files := fstest.MapFS{}
+		for _, names := range publishedMigrationPrefixHistory {
+			for name := range names {
+				raw, err := fs.ReadFile(FS, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files[name] = &fstest.MapFile{Data: raw}
+			}
+		}
+		return files
+	}
+	t.Run("accepts only the complete published groups", func(t *testing.T) {
+		if got := validateNewMigrations(fixture(t), migrationGuardBaseline, publishedMigrationPrefixHistory); len(got) != 0 {
+			t.Fatal(got)
+		}
+	})
+	for prefix, names := range publishedMigrationPrefixHistory {
+		for name := range names {
+			for _, mutation := range []string{"remove", "rename", "change content", "remove lock timeout"} {
+				t.Run(name+"/"+mutation, func(t *testing.T) {
+					files := fixture(t)
+					switch mutation {
+					case "remove":
+						delete(files, name)
+					case "rename":
+						files[fmt.Sprintf("%d_replacement.sql", prefix)] = files[name]
+						delete(files, name)
+					case "change content":
+						files[name].Data = append(files[name].Data, []byte("\n-- changed")...)
+					case "remove lock timeout":
+						files[name].Data = []byte("SELECT 1;")
+					}
+					if got := validateNewMigrations(files, migrationGuardBaseline, publishedMigrationPrefixHistory); len(got) == 0 {
+						t.Fatal("modified historical group was accepted")
+					}
+				})
+			}
+		}
+		t.Run(fmt.Sprintf("%d rejects a third file", prefix), func(t *testing.T) {
+			files := fixture(t)
+			files[fmt.Sprintf("%d_third.sql", prefix)] = &fstest.MapFile{Data: []byte("SET LOCAL lock_timeout = '5s'; SELECT 1;")}
+			if got := validateNewMigrations(files, migrationGuardBaseline, publishedMigrationPrefixHistory); len(got) == 0 {
+				t.Fatal("third historical prefix file was accepted")
+			}
+		})
+	}
+	t.Run("rejects removal of an entire historical group", func(t *testing.T) {
+		files := fixture(t)
+		for name := range publishedMigrationPrefixHistory[495] {
+			delete(files, name)
+		}
+		if got := validateNewMigrations(files, migrationGuardBaseline, publishedMigrationPrefixHistory); len(got) == 0 {
+			t.Fatal("missing historical group was accepted")
+		}
+	})
+	t.Run("keeps every other duplicate prefix forbidden", func(t *testing.T) {
+		files := fixture(t)
+		files["508_first.sql"] = &fstest.MapFile{Data: []byte("SET LOCAL lock_timeout = '5s'; SELECT 1;")}
+		files["508_second.sql"] = &fstest.MapFile{Data: []byte("SET LOCAL lock_timeout = '5s'; SELECT 2;")}
+		got := validateNewMigrations(files, migrationGuardBaseline, publishedMigrationPrefixHistory)
+		if len(got) != 1 || !strings.Contains(got[0], "duplicate numeric migration prefix 508") {
+			t.Fatalf("new duplicate escaped validation: %v", got)
 		}
 	})
 }

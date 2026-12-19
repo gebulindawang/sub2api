@@ -1059,12 +1059,13 @@ func (h *GroupHandler) GetUsageSummary(c *gin.Context) {
 	todayStart := service.GroupUsageTodayStart(time.Now())
 	cacheKey := reportCacheVersion() + ":" + todayStart.UTC().Format(time.RFC3339)
 
-	cached, hit, err := groupUsageSummaryCache.GetOrLoadContext(c.Request.Context(), cacheKey, func() (any, error) {
-		loadCtx, cancel := reportCacheLoadContext(c.Request.Context())
-		defer cancel()
+	cached, hit, err := groupUsageSummaryCache.loadReport(c.Request.Context(), cacheKey, false, func(loadCtx context.Context) (any, error) {
 		return h.dashboardService.GetGroupUsageSummary(loadCtx, todayStart)
 	})
 	if err != nil {
+		if reportDisconnected(c) {
+			return
+		}
 		response.Error(c, 500, "Failed to get group usage summary")
 		return
 	}

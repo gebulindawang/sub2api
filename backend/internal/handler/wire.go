@@ -75,6 +75,7 @@ func ProvideAdminHandlers(
 	accountHandler.SetStepUpDependencies(totpService, userService, settingService)
 	// 破玻璃重置 2FA：装配在用户 handler 上，路由 POST /users/:id/reset-2fa。
 	userHandler.SetAdmin2FAResetService(admin2FAReset)
+	userHandler.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
 	usageHandler.SetExportService(usageExportService)
 	return &AdminHandlers{
 		DebugDump:             admin.NewDebugDumpHandler(),
@@ -390,9 +391,14 @@ func ProvideUserHandler(
 	affiliateService *service.AffiliateService,
 	userPlatformQuotaRepo service.UserPlatformQuotaRepository,
 	totpService *service.TotpService,
+	subsiteConsoleSvc *service.SubsiteConsoleService,
 ) *UserHandler {
 	h := NewUserHandler(userService, authService, emailService, emailCache, affiliateService, userPlatformQuotaRepo)
+	if affiliateService != nil {
+		affiliateService.SetOnUserBalanceChanged(InvalidateCurrentUserCacheForUser)
+	}
 	h.SetTotpService(totpService)
+	h.SetSubsiteConsoleService(subsiteConsoleSvc)
 	return h
 }
 

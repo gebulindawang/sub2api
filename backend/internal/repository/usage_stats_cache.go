@@ -375,7 +375,8 @@ func loadUsageStatsCachedWithFreshMaxAge[T any](
 	}
 	// Only the waiter uses the request deadline. Disconnecting one caller must
 	// neither cancel the shared database query nor prevent populating Redis.
-	ch := cache.sf.DoChan(sfKey, func() (any, error) {
+	ch := cache.sf.DoChan(sfKey, func() (data any, err error) {
+		defer usagestats.RecoverReportLoad(&err)
 		base := context.WithoutCancel(ctx)
 		var startGen uint64
 		if !bypass {
