@@ -48,7 +48,8 @@ describe('legal catalog', () => {
 
   it('ships both locales for the OpenLux document set', () => {
     expect(bundledLegalMarkdown('about', 'zh')).toContain('MENGHUAN CLOUD LLC')
-    expect(bundledLegalMarkdown('about', 'zh')).toContain('湖北梦幻云上网络科技有限公司')
+    expect(bundledLegalMarkdown('about', 'zh')).toContain('中国区的技术支持由湖北梦幻云上网络科技有限公司提供。')
+    expect(bundledLegalMarkdown('about', 'zh')).not.toContain('中国区用户的技术支持')
     expect(bundledLegalMarkdown('about', 'en')).toContain('2026-002147824')
     expect(bundledLegalMarkdown('disclaimer', 'zh')).toContain('免责条款')
     expect(bundledLegalMarkdown('disclaimer', 'en')).toContain('Disclaimer')

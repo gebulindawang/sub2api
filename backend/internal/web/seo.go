@@ -596,7 +596,7 @@ func resolveRouteSEO(path string, query url.Values, site seoSiteMeta) routeSEO {
 		if entry, ok := seoLegalByID[rawID]; ok {
 			desc := fmt.Sprintf("%s %s：%s", siteName, entry.Title, entry.Description)
 			if entry.ID == "about" && !site.IsSubsite {
-				entry.Summary = "本服务由 MENGHUAN CLOUD LLC 运营。中国区用户的技术支持由湖北梦幻云上网络科技有限公司提供。"
+				entry.Summary = "本服务由 MENGHUAN CLOUD LLC 运营。中国区的技术支持由湖北梦幻云上网络科技有限公司提供。"
 			}
 			return routeSEO{
 				Title:          fmt.Sprintf("%s - %s", entry.Title, siteName),

@@ -77,6 +77,16 @@ SKIP_PATHS = (
 
 FIXTURE_ALLOWLIST_PATH = ".github/privacy-fixture-allowlist.json"
 
+# Reviewed public author identity from the official v2.5.19 history.
+# https://github.com/kiss-kedaya/sub2api/commit/7c76864fe1906ed96dea3190a1823df5684f18ef
+# Pin the complete raw commit as well as its Git object ID. This allowance is
+# limited to that author's identity. Committers, messages, files and new
+# publishing identities retain their normal checks.
+PUBLIC_UPSTREAM_AUTHOR_METADATA = {
+    "7c76864fe1906ed96dea3190a1823df5684f18ef":
+        "573cd3a5c83e3f3252ce2726ebb7b800115a66d94dad7801ef455e22a862aaf7",
+}
+
 # Documentation may quote public vendor endpoints; these are the vendors the
 # product genuinely supports.
 ALLOWED_DOMAINS = {
@@ -270,7 +280,14 @@ def commit_metadata(ref):
     fields = raw.split("\x00", 2)
     if len(fields) != 3:
         raise ValueError("unable to read commit metadata")
-    return metadata_privacy_problems("\n".join(fields[:2]), fields[2], sha)
+    identity = "\n".join(fields[:2])
+    public_commit_digest = PUBLIC_UPSTREAM_AUTHOR_METADATA.get(sha)
+    if public_commit_digest is not None:
+        commit = _git_bytes(["git", "cat-file", "commit", sha])
+        if hashlib.sha256(commit).hexdigest() != public_commit_digest:
+            raise ValueError("unable to verify public upstream author metadata")
+        identity = fields[1]
+    return metadata_privacy_problems(identity, fields[2], sha)
 
 
 def range_metadata(revision_range):

@@ -250,7 +250,8 @@ func TestSEO_AboutPageByTenant(t *testing.T) {
 			require.Contains(t, resp.Header().Get("Vary"), "Host")
 			assertNoStoreHTMLHeaders(t, resp.Header())
 			if tenant == nil {
-				require.Contains(t, body, "本服务由 MENGHUAN CLOUD LLC 运营。中国区用户的技术支持由湖北梦幻云上网络科技有限公司提供。")
+				require.Contains(t, body, "本服务由 MENGHUAN CLOUD LLC 运营。中国区的技术支持由湖北梦幻云上网络科技有限公司提供。")
+				require.NotContains(t, body, "中国区用户的技术支持")
 			} else {
 				require.Contains(t, body, "请参阅本站关于页及站内联系渠道")
 				for _, other := range []string{mainHost, alpha.Domain, beta.Domain} {

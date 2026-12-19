@@ -87,6 +87,10 @@ describe('LegalDocumentView', () => {
       if (main) {
         expect(body).toContain('MENGHUAN CLOUD LLC')
         expect(body).toContain('湖北梦幻云上网络科技有限公司')
+        if (lang === 'zh') {
+          expect(body).toContain('中国区的技术支持由湖北梦幻云上网络科技有限公司提供。')
+          expect(body).not.toContain('中国区用户的技术支持')
+        }
       } else {
         expect(body).toContain(name)
         expect(body).toContain(domain)

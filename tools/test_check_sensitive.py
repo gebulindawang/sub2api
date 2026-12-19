@@ -34,6 +34,18 @@ sys.argv = [scanner_path] + (["--all"] if mode == "all" else [])
 raise SystemExit(main())
 """
 
+PUBLIC_UPSTREAM_RUNNER = """
+import json
+import runpy
+import sys
+
+scanner_path, *arguments = sys.argv[1:]
+main = runpy.run_path(scanner_path)["main"]
+main.__globals__["PUBLIC_UPSTREAM_AUTHOR_METADATA"] = json.load(sys.stdin)
+sys.argv = [scanner_path, *arguments]
+raise SystemExit(main())
+"""
+
 
 class SensitiveOutputCanaryTests(unittest.TestCase):
     def run_scanner(self, fixtures, mode):
@@ -230,6 +242,105 @@ class EmptyCommitMetadataTests(unittest.TestCase):
         self.assertTrue("[REDACTED]" in output, "missing redaction marker")
         self.assertTrue(all(value not in output for value in hidden),
                         "metadata diagnostic exposed synthetic private values")
+
+    def public_upstream_fixture(self, *, message="fix: public upstream change",
+                                private_committer=False):
+        environment = self.environment | {
+            "GIT_AUTHOR_EMAIL": "987654321" + "@qq.com",
+        }
+        if private_committer:
+            environment["GIT_COMMITTER_EMAIL"] = "123456789" + "@163.com"
+        self.run_git("commit", "--quiet", "--allow-empty", "-m", message,
+                     environment=environment)
+        commit = self.run_git("rev-parse", "HEAD").stdout.decode().strip()
+        raw = self.run_git("cat-file", "commit", commit).stdout
+        return commit, {commit: hashlib.sha256(raw).hexdigest()}
+
+    def run_public_upstream_cli(self, audit, *arguments, environment=None):
+        return subprocess.run(
+            [sys.executable, "-B", "-c", PUBLIC_UPSTREAM_RUNNER,
+             str(SCANNER.resolve()), *arguments],
+            input=json.dumps(audit), cwd=self.repo,
+            env=environment or self.environment,
+            capture_output=True, text=True, encoding="utf-8",
+            timeout=10, check=False,
+        )
+
+    def test_exact_public_upstream_author_audit_passes_metadata_and_range(self):
+        base = self.run_git("rev-parse", "HEAD").stdout.decode().strip()
+        commit, audit = self.public_upstream_fixture()
+        self.assert_private_blocked(self.run_cli("--metadata", commit),
+                                    "personal mailbox", ("987654321" + "@qq.com",))
+        for arguments in (("--metadata", commit),
+                          ("--all", "--metadata-range", base + "..HEAD")):
+            with self.subTest(arguments=arguments):
+                result = self.run_public_upstream_cli(audit, *arguments)
+                self.assertEqual(result.returncode, 0, "exact public author audit should pass")
+                self.assertEqual(result.stderr, "")
+
+    def test_public_upstream_author_audit_requires_full_commit_and_object_digest(self):
+        commit, audit = self.public_upstream_fixture()
+        result = self.run_public_upstream_cli(
+            {commit[:12]: audit[commit]}, "--metadata", commit)
+        self.assert_private_blocked(result, "personal mailbox",
+                                    ("987654321" + "@qq.com",))
+        result = self.run_public_upstream_cli(
+            {commit: "0" * 64}, "--metadata", commit)
+        self.assertEqual(result.returncode, 2, "changed audited object must fail closed")
+        self.assertNotIn("987654321" + "@qq.com", result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+
+    def test_public_upstream_author_audit_rejects_new_commit_with_same_author(self):
+        base = self.run_git("rev-parse", "HEAD").stdout.decode().strip()
+        _commit, audit = self.public_upstream_fixture()
+        new_commit, _new_audit = self.public_upstream_fixture(message="fix: similar new change")
+        for arguments in (("--metadata", new_commit),
+                          ("--metadata-range", base + "..HEAD")):
+            with self.subTest(arguments=arguments):
+                self.assert_private_blocked(
+                    self.run_public_upstream_cli(audit, *arguments),
+                    "personal mailbox", ("987654321" + "@qq.com",))
+
+    def test_public_upstream_author_audit_keeps_new_identity_checks(self):
+        commit, audit = self.public_upstream_fixture()
+        for field in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+            with self.subTest(field=field):
+                private_email = "123456789" + "@126.com"
+                environment = self.environment | {field: private_email}
+                self.assert_private_blocked(
+                    self.run_public_upstream_cli(
+                        audit, "--metadata", commit, "--identity", environment=environment),
+                    "personal mailbox", (private_email,))
+
+    def test_public_upstream_author_audit_keeps_committer_checks(self):
+        commit, audit = self.public_upstream_fixture(private_committer=True)
+        self.assert_private_blocked(
+            self.run_public_upstream_cli(audit, "--metadata", commit),
+            "personal mailbox", ("123456789" + "@163.com",))
+
+    def test_public_upstream_author_audit_keeps_message_checks(self):
+        private_email = "123456789" + "@126.com"
+        token = "sk-" + "A1b2C3d4" * 4
+        private_path = "C:/Users/canary-maintainer/project"
+        commit, audit = self.public_upstream_fixture(
+            message="fix: safe subject\n\n" + private_email + " " + token + " " + private_path)
+        result = self.run_public_upstream_cli(audit, "--metadata", commit)
+        for label in ("personal mailbox", "api key", "personal Windows profile path"):
+            self.assert_private_blocked(result, label, (private_email, token, private_path))
+
+    def test_public_upstream_author_audit_keeps_file_checks_in_both_snapshots(self):
+        commit, audit = self.public_upstream_fixture()
+        private_email = "123456789" + "@126.com"
+        token = "sk-" + "A1b2C3d4" * 4
+        path = self.repo / "docs" / "canary.md"
+        path.parent.mkdir()
+        path.write_text(private_email + " " + token, encoding="utf-8")
+        self.run_git("add", "--", str(path.relative_to(self.repo)))
+        for arguments in (("--metadata", commit), ("--all", "--metadata", commit)):
+            with self.subTest(arguments=arguments):
+                result = self.run_public_upstream_cli(audit, *arguments)
+                for label in ("personal mailbox", "api key"):
+                    self.assert_private_blocked(result, label, (private_email, token))
 
     def test_identity_checks_empty_index_with_effective_git_identity(self):
         private_email = "987654321" + "@qq.com"
