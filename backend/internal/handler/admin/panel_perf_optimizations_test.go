@@ -21,6 +21,8 @@ import (
 func TestSnapshotCache_StableVersionAndPerFamilySlots(t *testing.T) {
 	require.Equal(t, "v1", reportCacheVersion())
 	require.Equal(t, 15*time.Second, reportCacheLoadTimeout)
+	require.Equal(t, 45*time.Second, reportCacheSQLQueueTimeout)
+	require.Equal(t, 60*time.Second, reportCacheTotalTimeout)
 
 	slotsA := reportCacheSlotsForFamily("usage-stats-test-a")
 	slotsB := reportCacheSlotsForFamily("usage-stats-test-b")
@@ -29,6 +31,8 @@ func TestSnapshotCache_StableVersionAndPerFamilySlots(t *testing.T) {
 	require.NotEqual(t, slotsA, slotsB, "distinct report families must not share one global slot pool")
 	require.Equal(t, reportCacheFamilyMaxLoads, cap(slotsA))
 	require.Equal(t, reportCacheLoadSlots, reportCacheSlotsForFamily("default"))
+	require.Equal(t, 2, cap(reportCacheGlobalLoadSlots))
+	require.Equal(t, 12, cap(reportCachePendingLoads))
 }
 
 func TestAccountPerIDStatsCache_ReusesCachedAccountsAndQueriesMissedOnly(t *testing.T) {

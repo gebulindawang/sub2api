@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -12,8 +13,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -24,6 +27,9 @@ const (
 	// Keep cold report loads bounded so a slow query cannot pin connections or
 	// starve other admin panels.
 	reportCacheLoadTimeout     = 15 * time.Second
+	reportCacheSQLQueueTimeout = 45 * time.Second
+	reportCacheTotalTimeout    = reportCacheSQLQueueTimeout + reportCacheLoadTimeout
+	reportCacheMaxPending      = 12
 	reportCacheMaxEntries      = 256
 	reportCacheMaxLoads        = 2
 	reportCacheFamilyMaxLoads  = 3
@@ -36,9 +42,15 @@ const (
 // get their own slot pool via reportCacheSlotsForFamily so one slow report
 // family cannot block unrelated admin pages.
 var reportCacheLoadSlots = make(chan struct{}, reportCacheMaxLoads)
+
+var reportCacheGlobalLoadSlots = make(chan struct{}, reportCacheMaxLoads)
+var reportCachePendingLoads = make(chan struct{}, reportCacheMaxPending)
+var errReportQueueFull = errors.New("admin report queue is full")
 var reportCacheFamilySlots sync.Map // map[string]chan struct{}
 var reportCacheRedis atomic.Pointer[redis.Client]
 var snapshotCacheReleaseLockScript = redis.NewScript(`if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end`)
+
+type reportQueueDeadlineKey struct{}
 
 const dashboardStatsRevisionRedisKey = "sub2api:admin:report:v1:dashboard-stats-rev"
 
@@ -105,6 +117,43 @@ func reportCacheSlotsForFamily(namespace string) chan struct{} {
 	return ch
 }
 
+func acquireReportLoadSlots(ctx context.Context) (func(), time.Duration, error) {
+	startedAt := time.Now()
+	queueCtx, cancel := reportQueueContext(ctx)
+	defer cancel()
+	globalSlots, pending := reportCacheGlobalLoadSlots, reportCachePendingLoads
+	select {
+	case pending <- struct{}{}:
+	default:
+		return nil, time.Since(startedAt), errReportQueueFull
+	}
+	select {
+	case globalSlots <- struct{}{}:
+	case <-queueCtx.Done():
+		<-pending
+		return nil, time.Since(startedAt), queueCtx.Err()
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			<-globalSlots
+			<-pending
+		})
+	}
+	if err := queueCtx.Err(); err != nil {
+		release()
+		return nil, time.Since(startedAt), err
+	}
+	return release, time.Since(startedAt), nil
+}
+
+func reportQueueContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if deadline, ok := ctx.Value(reportQueueDeadlineKey{}).(time.Time); ok {
+		return context.WithDeadline(ctx, deadline)
+	}
+	return context.WithTimeout(ctx, reportCacheSQLQueueTimeout)
+}
+
 // ConfigureReportCacheRedis installs the shared cache used by all API
 // replicas. A nil client disables the distributed layer and keeps the local
 // cache fallback fully functional.
@@ -120,6 +169,20 @@ func reportCacheLoadContext(parent context.Context) (context.Context, context.Ca
 		base = context.WithoutCancel(parent)
 	}
 	return context.WithTimeout(base, reportCacheLoadTimeout)
+}
+
+func dashboardReportLoadContext(parent context.Context, forceRefresh bool) (context.Context, context.CancelFunc) {
+	base := context.Background()
+	if parent != nil {
+		base = context.WithoutCancel(parent)
+	}
+	loadCtx, cancel := context.WithTimeout(base, reportCacheTotalTimeout)
+	loadCtx = context.WithValue(loadCtx, reportQueueDeadlineKey{}, time.Now().Add(reportCacheSQLQueueTimeout))
+	loadCtx = usagestats.WithUsageStatsLoadScheduler(loadCtx, acquireDashboardReportSource)
+	if forceRefresh {
+		loadCtx = usagestats.WithUsageStatsCacheBypass(loadCtx)
+	}
+	return loadCtx, cancel
 }
 
 // reportCacheVersion identifies the cache key schema version so each cache's
@@ -189,6 +252,10 @@ func newNamedSnapshotCacheWithLoadSlots(namespace string, ttl time.Duration, loa
 	}
 }
 
+func (c *snapshotCache) managesUsageStats() bool {
+	return c.namespace == "usage-stats" || strings.HasPrefix(c.namespace, "dashboard-") && !strings.HasPrefix(c.namespace, "dashboard-batch-")
+}
+
 func (c *snapshotCache) redisKey(key string) string {
 	sum := sha256.Sum256([]byte(key))
 	return fmt.Sprintf("sub2api:admin:report:v1:%s:%x", c.namespace, sum[:])
@@ -236,7 +303,13 @@ func (c *snapshotCache) sharedLock(ctx context.Context, key string) (string, str
 	}
 	token := fmt.Sprintf("%d", time.Now().UnixNano())
 	lockKey := c.redisKey(key) + ":lock"
-	ok, err := client.SetNX(ctx, lockKey, token, reportCacheLoadTimeout+5*time.Second).Result()
+	ttl := reportCacheLoadTimeout + 5*time.Second
+	if c.managesUsageStats() {
+		ttl = reportCacheTotalTimeout + 15*time.Second
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	ok, err := client.SetNX(lockCtx, lockKey, token, ttl).Result()
 	if err != nil {
 		// Redis is an optimization. Continue locally if it is unavailable.
 		return "", "", true
@@ -493,6 +566,93 @@ func (c *snapshotCache) GetOrLoadContext(ctx context.Context, key string, load f
 	return c.GetOrLoadContextWithRefresh(ctx, key, false, load)
 }
 
+type reportLoadPhase string
+
+const (
+	reportLoadPhaseCache    reportLoadPhase = "cache"
+	reportLoadPhaseLock     reportLoadPhase = "redis_lock"
+	reportLoadPhaseSlot     reportLoadPhase = "report_slot"
+	reportLoadPhaseDatabase reportLoadPhase = "sql"
+	reportLoadPhaseResponse reportLoadPhase = "response"
+)
+
+func reportLoadRootError(err error) error {
+	for {
+		unwrapped := errors.Unwrap(err)
+		if unwrapped == nil {
+			return err
+		}
+		err = unwrapped
+	}
+}
+
+func reportLoadErrorClass(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, errReportQueueFull):
+		return "queue_full"
+	case usagestats.IsStatementTimeout(err):
+		return "statement_timeout"
+	case usagestats.IsStatementCanceledByRequest(err):
+		return "statement_canceled_by_request"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		return "context_canceled"
+	default:
+		return fmt.Sprintf("%T", reportLoadRootError(err))
+	}
+}
+
+func logReportLoadFailure(ctx context.Context, namespace string, forceRefresh bool, phase reportLoadPhase, total, queue, lockWait, slotWait, sqlDuration time.Duration, err error) {
+	if err == nil {
+		return
+	}
+	logger.FromContext(ctx).Error("admin report load failed",
+		zap.String("report_family", namespace),
+		zap.Bool("refresh", forceRefresh),
+		zap.String("phase", string(phase)),
+		zap.String("error_class", reportLoadErrorClass(err)),
+		zap.Int64("total_ms", total.Milliseconds()),
+		zap.Int64("queue_ms", queue.Milliseconds()),
+		zap.Int64("lock_wait_ms", lockWait.Milliseconds()),
+		zap.Int64("slot_wait_ms", slotWait.Milliseconds()),
+		zap.Int64("sql_ms", sqlDuration.Milliseconds()),
+	)
+}
+
+func acquireDashboardReportSource(ctx context.Context, name string) (context.Context, func(), error) {
+	startedAt := time.Now()
+	release, slotWait, err := acquireReportLoadSlots(ctx)
+	if err != nil {
+		logReportLoadFailure(ctx, name, usagestats.ShouldBypassUsageStatsCache(ctx), reportLoadPhaseSlot, time.Since(startedAt), slotWait, 0, slotWait, 0, err)
+		return ctx, nil, err
+	}
+	sqlCtx, cancel := context.WithTimeout(ctx, reportCacheLoadTimeout)
+	sqlStartedAt := time.Now()
+	var once sync.Once
+	return sqlCtx, func() {
+		once.Do(func() {
+			if err := sqlCtx.Err(); err != nil {
+				logReportLoadFailure(ctx, name, usagestats.ShouldBypassUsageStatsCache(ctx), reportLoadPhaseDatabase, time.Since(startedAt), slotWait, 0, slotWait, time.Since(sqlStartedAt), err)
+			}
+			cancel()
+			release()
+		})
+	}, nil
+}
+
+func runDashboardReportSection(ctx context.Context, namespace string, forceRefresh bool, load func(context.Context) error) error {
+	startedAt := time.Now()
+	err := load(ctx)
+	if err != nil {
+		logReportLoadFailure(ctx, namespace, forceRefresh, reportLoadPhaseDatabase, time.Since(startedAt), 0, 0, 0, 0, err)
+	}
+	return err
+}
+
 func (c *snapshotCache) loadReport(ctx context.Context, key string, forceRefresh bool, load func(context.Context) (any, error)) (snapshotCacheEntry, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return snapshotCacheEntry{}, false, err
@@ -514,19 +674,43 @@ func (c *snapshotCache) loadReport(ctx context.Context, key string, forceRefresh
 		return entry, true, nil
 	}
 	pending := c.sf.DoChan(flight, func() (result any, err error) {
+		startedAt := time.Now()
+		phase := reportLoadPhaseCache
+		var lockWait, slotWait, sqlDuration time.Duration
+		defer func() {
+			if err != nil {
+				logReportLoadFailure(ctx, c.namespace, forceRefresh, phase, time.Since(startedAt), lockWait+slotWait, lockWait, slotWait, sqlDuration, err)
+			}
+		}()
 		defer usagestats.RecoverReportLoad(&err)
-		loadCtx, cancel := dashboardReportLoadContext(ctx, forceRefresh)
+		managed := c.managesUsageStats()
+		var loadCtx context.Context
+		var cancel context.CancelFunc
+		if managed {
+			loadCtx, cancel = dashboardReportLoadContext(ctx, forceRefresh)
+		} else {
+			loadCtx, cancel = reportCacheLoadContext(ctx)
+			if forceRefresh {
+				loadCtx = usagestats.WithUsageStatsCacheBypass(loadCtx)
+			}
+		}
 		defer cancel()
 		startGen := c.currentRefreshGen(key)
 		if entry, ok := lookup(key); ok {
 			return snapshotCacheLoadResult{Entry: entry, Hit: true}, nil
 		}
 		if !forceRefresh {
+			phase = reportLoadPhaseLock
+			lockStartedAt := time.Now()
 			if entry, ok := c.sharedGet(loadCtx, key); ok {
+				lockWait = time.Since(lockStartedAt)
 				stored, _ := c.setIfGenerationCurrent(key, startGen, entry.Payload)
 				return snapshotCacheLoadResult{Entry: stored, Hit: true}, nil
 			}
-			lockKey, token, shared, hit, err := c.acquireReportLock(loadCtx, key)
+			lockCtx, cancelLockWait := reportQueueContext(loadCtx)
+			lockKey, token, shared, hit, err := c.acquireReportLock(lockCtx, key)
+			cancelLockWait()
+			lockWait = time.Since(lockStartedAt)
 			if err != nil {
 				return nil, err
 			}
@@ -536,20 +720,28 @@ func (c *snapshotCache) loadReport(ctx context.Context, key string, forceRefresh
 			}
 			defer c.sharedUnlock(lockKey, token)
 		}
-		slots := c.loadSlots
-		if slots == nil {
-			slots = reportCacheLoadSlots
-		}
-		select {
-		case slots <- struct{}{}:
-			defer func() { <-slots }()
-		case <-loadCtx.Done():
-			return nil, loadCtx.Err()
+		phase = reportLoadPhaseSlot
+		if !managed {
+			familySlots := c.loadSlots
+			if familySlots == nil {
+				familySlots = reportCacheSlotsForFamily(c.namespace)
+			}
+			slotStartedAt := time.Now()
+			select {
+			case familySlots <- struct{}{}:
+				defer func() { <-familySlots }()
+			case <-loadCtx.Done():
+				return nil, loadCtx.Err()
+			}
+			slotWait = time.Since(slotStartedAt)
 		}
 		if err := loadCtx.Err(); err != nil {
 			return nil, err
 		}
+		phase = reportLoadPhaseDatabase
+		sqlStartedAt := time.Now()
 		payload, err := load(loadCtx)
+		sqlDuration = time.Since(sqlStartedAt)
 		if err != nil {
 			return nil, err
 		}

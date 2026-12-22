@@ -133,9 +133,10 @@ func TestAccountCacheStatsRealHandlerRoleAndOwnerMatrix(t *testing.T) {
 	}{
 		{"primary", service.RoleAdmin, 1, 7, 200, []string{"11", "12", "13", "14", "15", "19"}},
 		{"configured-delegated", service.RoleAdmin, 7, 1, 200, []string{"11", "14", "15"}},
-		{"unconfigured-delegated", service.RoleAdmin, 7, 0, 200, []string{"11", "14", "15"}},
+		{"unconfigured-delegated", service.RoleAdmin, 7, 0, 200, []string{"11", "12", "13", "14", "15", "19"}},
 		{"configured-pool-owner", service.RoleAdmin, 7, 7, 200, []string{"11", "12", "13", "14", "15", "19"}},
 		{"observer", service.RoleObserver, 8, 1, 403, nil},
+		{"unconfigured-observer", service.RoleObserver, 8, 0, 403, nil},
 		{"subsite-owner-role-user", service.RoleUser, 9, 0, 403, nil},
 	} {
 		for _, method := range []string{http.MethodPost, http.MethodGet} {
@@ -188,6 +189,12 @@ func TestAccountCacheStatsRealHandlerRoleAndOwnerMatrix(t *testing.T) {
 						keys = append(keys, id)
 					}
 					require.ElementsMatch(t, tc.visible, keys)
+					if slices.Contains(tc.visible, "12") {
+						require.NotNil(t, stats["12"].CacheRate)
+						require.Equal(t, 1.0, *stats["12"].CacheRate)
+						require.NotNil(t, stats["13"].CacheRate)
+						require.Zero(t, *stats["13"].CacheRate)
+					}
 					require.InDelta(t, 0.8, *stats["11"].CacheRate, 1e-9)
 					require.InDelta(t, 0.8, *stats["11"].RequestHitRate, 1e-9)
 					require.Nil(t, stats["14"].CacheRate)
@@ -240,13 +247,20 @@ func TestAccountCacheStatsChecksGroupBeforeCacheOr304(t *testing.T) {
 func TestAccountCacheStatsRechecksVisibilityOnWarmCache(t *testing.T) {
 	h, repo := newCacheStatsAccessFixture(t)
 	primary, primaryToken := cacheStatsAccessRouter(t, h, 1, 1, service.RoleAdmin)
-	own, ownToken := cacheStatsAccessRouter(t, h, 7, 0, service.RoleAdmin)
+	unconfigured, unconfiguredToken := cacheStatsAccessRouter(t, h, 7, 0, service.RoleAdmin)
+	own, ownToken := cacheStatsAccessRouter(t, h, 7, 1, service.RoleAdmin)
 	body := `{"account_ids":[11,12,17],"window_minutes":5}`
 	rec := cacheStatsAccessRequest(primary, primaryToken, http.MethodPost, "/cache-stats/batch", body, "")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	etag := rec.Header().Get("ETag")
 	require.NotEmpty(t, etag)
 	rec = cacheStatsAccessRequest(own, ownToken, http.MethodPost, "/cache-stats/batch", body, etag)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Empty(t, rec.Header().Get("ETag"))
+	rec = cacheStatsAccessRequest(unconfigured, unconfiguredToken, http.MethodPost, "/cache-stats/batch", body, etag)
+	require.Equal(t, http.StatusNotModified, rec.Code, rec.Body.String())
+	require.Equal(t, 1, repo.calls)
+	rec = cacheStatsAccessRequest(own, ownToken, http.MethodPost, "/cache-stats/batch", `{"account_ids":[11,17]}`, etag)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	require.NotEqual(t, etag, rec.Header().Get("ETag"))
 	var response struct {
@@ -259,6 +273,9 @@ func TestAccountCacheStatsRechecksVisibilityOnWarmCache(t *testing.T) {
 	require.NotNil(t, response.Data.Stats["11"])
 	require.Equal(t, 1, repo.calls)
 	rec = cacheStatsAccessRequest(own, ownToken, http.MethodPost, "/cache-stats/batch", `{"account_ids":[12,17,999]}`, etag)
+	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+	require.Empty(t, rec.Header().Get("ETag"))
+	rec = cacheStatsAccessRequest(unconfigured, unconfiguredToken, http.MethodPost, "/cache-stats/batch", `{"account_ids":[17,999]}`, etag)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var emptyResponse struct {
 		Data struct {
@@ -284,12 +301,15 @@ func TestAccountCacheStatsUnconfiguredMixedBatchKeepsReadableRows(t *testing.T) 
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
 	require.Zero(t, response.Data.GroupID)
-	require.Len(t, response.Data.Stats, 4)
+	require.Len(t, response.Data.Stats, 7)
 	require.InDelta(t, 0.8, *response.Data.Stats["11"].CacheRate, 1e-9)
 	require.InDelta(t, 0.6, *response.Data.Stats["16"].CacheRate, 1e-9)
+	require.Equal(t, 1.0, *response.Data.Stats["12"].CacheRate)
+	require.Zero(t, *response.Data.Stats["13"].CacheRate)
+	require.Zero(t, *response.Data.Stats["19"].CacheRate)
 	require.Nil(t, response.Data.Stats["14"].CacheRate)
 	require.Zero(t, *response.Data.Stats["15"].CacheRate)
-	require.ElementsMatch(t, []int64{11, 14, 15, 16}, repo.lastAccountIDs)
+	require.ElementsMatch(t, []int64{11, 12, 13, 14, 15, 16, 19}, repo.lastAccountIDs)
 	require.Zero(t, repo.lastGroupID)
 	next := cacheStatsAccessRequest(router, token, http.MethodPost, "/cache-stats/batch", body, rec.Header().Get("ETag"))
 	require.Equal(t, http.StatusNotModified, next.Code, next.Body.String())

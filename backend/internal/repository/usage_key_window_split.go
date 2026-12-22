@@ -96,7 +96,11 @@ func readKeyWindow[T any](
 	if parts == nil {
 		return read(ctx, keyWindowPart{start: start, end: end, ttl: wholeTTL, whole: true})
 	}
-	return readKeyWindowPartsWithMode(ctx, parts, canParallelizeWave8CachedParts(r, len(parts)), read, merge)
+	parallel := canParallelizeWave8CachedParts(r, len(parts))
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		parallel = false
+	}
+	return readKeyWindowPartsWithMode(ctx, parts, parallel, read, merge)
 }
 
 func readKeyWindowPartsWithMode[T any](

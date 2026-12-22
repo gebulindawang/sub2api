@@ -97,18 +97,15 @@ type GroupCacheSummaryAggregate struct {
 	RequestHitRate      *float64 `json:"request_hit_rate"`
 }
 
-func ensureAccountCacheStatsOwnerScope(c *gin.Context) bool {
+func requireAccountCacheStatsIdentity(c *gin.Context) bool {
 	if _, _, scoped := service.AccountOwnerScopeDetail(c.Request.Context()); scoped {
 		return true
 	}
-	subject, ok := middleware.GetAuthSubjectFromContext(c)
-	if !ok || subject.UserID <= 0 {
-		response.Unauthorized(c, "Authorization required")
-		return false
+	if subject, ok := middleware.GetAuthSubjectFromContext(c); ok && subject.UserID > 0 {
+		return true
 	}
-	ctx := service.WithAccountOwnerScope(c.Request.Context(), subject.UserID, service.PrimaryAdminUserID)
-	c.Request = c.Request.WithContext(ctx)
-	return true
+	response.Unauthorized(c, "Authorization required")
+	return false
 }
 
 func (h *AccountHandler) getMainSiteCacheStatsGroup(ctx context.Context, groupID int64) (*service.Group, error) {
@@ -125,7 +122,7 @@ func (h *AccountHandler) getMainSiteCacheStatsGroup(ctx context.Context, groupID
 	return group, nil
 }
 
-func (h *AccountHandler) filterAccountCacheStatsIDs(c *gin.Context, ids []int64, requireAllIDs bool) ([]int64, bool) {
+func (h *AccountHandler) filterAccountCacheStatsIDs(c *gin.Context, ids []int64) ([]int64, bool) {
 	accounts, err := h.adminService.GetAccountsByIDs(c.Request.Context(), ids)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -137,12 +134,12 @@ func (h *AccountHandler) filterAccountCacheStatsIDs(c *gin.Context, ids []int64,
 			byID[account.ID] = account
 		}
 	}
-	adminID, fullPool, _ := service.AccountOwnerScopeDetail(c.Request.Context())
+	adminID, fullPool, scoped := service.AccountOwnerScopeDetail(c.Request.Context())
 	visible := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		account := byID[id]
-		if account == nil || !service.AccountVisibleToOwner(account.CreatedBy, adminID, fullPool) {
-			if requireAllIDs {
+		if account == nil || (scoped && !service.AccountVisibleToOwner(account.CreatedBy, adminID, fullPool)) {
+			if scoped {
 				response.ErrorFrom(c, service.ErrAccountNotFound)
 				return nil, false
 			}
@@ -177,8 +174,7 @@ func (h *AccountHandler) GetBatchCacheStats(c *gin.Context) {
 		response.BadRequest(c, "Too many account_ids (maximum 200 per request)")
 		return
 	}
-	_, _, existingScope := service.AccountOwnerScopeDetail(c.Request.Context())
-	if !ensureAccountCacheStatsOwnerScope(c) {
+	if !requireAccountCacheStatsIdentity(c) {
 		return
 	}
 	if groupID > 0 {
@@ -189,7 +185,7 @@ func (h *AccountHandler) GetBatchCacheStats(c *gin.Context) {
 	}
 	if len(accountIDs) > 0 {
 		var ok bool
-		accountIDs, ok = h.filterAccountCacheStatsIDs(c, accountIDs, existingScope)
+		accountIDs, ok = h.filterAccountCacheStatsIDs(c, accountIDs)
 		if !ok {
 			return
 		}
@@ -268,7 +264,7 @@ func (h *AccountHandler) GetGroupCacheSummary(c *gin.Context) {
 		windowMinutes = service.NormalizeAccountCacheWindowMinutes(parsed)
 	}
 
-	if !ensureAccountCacheStatsOwnerScope(c) {
+	if !requireAccountCacheStatsIdentity(c) {
 		return
 	}
 	ctx := c.Request.Context()

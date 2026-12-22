@@ -37,8 +37,17 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 	pool := mustCreateUser(t, client, &service.User{Role: service.RoleAdmin})
 	operator := mustCreateUser(t, client, &service.User{Role: service.RoleAdmin})
 	require.NotEqual(t, int64(service.PrimaryAdminUserID), operator.ID)
+	storedOperator, err := users.GetByIDForAuth(ctx, operator.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.RoleAdmin, storedOperator.Role)
+	primaryID := service.PrimaryAdminUserID
+	_, err = tx.ExecContext(ctx, `INSERT INTO users (id, email, password_hash, role, status)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, status = EXCLUDED.status, deleted_at = NULL, subsite_id = NULL`,
+		primaryID, "primary-"+uuid.NewString()+"@example.com", uuid.NewString(), service.RoleAdmin, service.StatusActive)
+	require.NoError(t, err)
 	group := mustCreateGroup(t, client, &service.Group{Name: "owner-" + uuid.NewString()})
-	legacy := mustCreateAccount(t, client, &service.Account{Name: "legacy"})
+	legacy := mustCreateAccount(t, client, &service.Account{Name: "shared-legacy"})
 	mustBindAccountToGroup(t, client, legacy.ID, group.ID, 1)
 
 	cfg := &config.Config{JWT: config.JWTConfig{Secret: uuid.NewString(), ExpireHour: 1}}
@@ -77,8 +86,15 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 		rec := httptest.NewRecorder()
 		router.ServeHTTP(rec, req)
 		require.Equal(t, status, rec.Code, "%s %s", method, path)
-		var envelope struct{ Data result }
+		if status != http.StatusOK {
+			return result{}
+		}
+		var envelope struct {
+			Code int
+			Data result
+		}
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+		require.Zero(t, envelope.Code)
 		return envelope.Data
 	}
 	create := func(id int64, name string) int64 {
@@ -91,7 +107,7 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 		return data.ID
 	}
 	cfg.Security.AccountPoolOwnerUserID = pool.ID
-	source := create(pool.ID, "other")
+	source := create(pool.ID, "shared-other")
 	cfg.Security.AccountPoolOwnerUserID = 0
 	active := create(operator.ID, "active")
 	copied := request(t, operator.ID, http.MethodPost, fmt.Sprintf("/%d/duplicate", source), nil, http.StatusOK).ID
@@ -121,14 +137,14 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 
 	key := mustCreateApiKey(t, client, &service.APIKey{UserID: operator.ID})
 	for _, row := range []struct {
-		accountID   int64
-		input, read int
+		accountID             int64
+		input, read, creation int
 	}{
-		{active, 25, 75}, {copied, 50, 0}, {source, 0, 100},
+		{active, 25, 75, 0}, {copied, 50, 0, 0}, {source, 0, 100, 0}, {legacy.ID, 20, 60, 20},
 	} {
 		inserted, err := logs.Create(ctx, &service.UsageLog{
 			UserID: operator.ID, APIKeyID: key.ID, AccountID: row.accountID, GroupID: &group.ID,
-			Model: "fixture", InputTokens: row.input, CacheReadTokens: row.read, CreatedAt: time.Now(),
+			Model: "fixture", InputTokens: row.input, CacheReadTokens: row.read, CacheCreationTokens: row.creation, CreatedAt: time.Now(),
 		})
 		require.NoError(t, err)
 		require.True(t, inserted)
@@ -136,14 +152,15 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 	own := []int64{active, copied, idle}
 	mixed := []int64{active, copied, idle, source, legacy.ID}
 	for _, tc := range []struct {
-		name            string
-		poolID, userID  int64
-		listed, visible []int64
-		rate            float64
+		name           string
+		poolID, userID int64
+		listed         []int64
+		rate           float64
 	}{
-		{"default", 0, operator.ID, mixed, own, 0.5},
-		{"configured", pool.ID, operator.ID, own, own, 0.5},
-		{"pool owner", pool.ID, pool.ID, mixed, mixed, 0.7},
+		{"default", 0, operator.ID, mixed, 235.0 / 350},
+		{"configured", pool.ID, operator.ID, own, 0.5},
+		{"pool owner", pool.ID, pool.ID, mixed, 235.0 / 350},
+		{"primary", operator.ID, primaryID, mixed, 235.0 / 350},
 	} {
 		cfg.Security.AccountPoolOwnerUserID = tc.poolID
 		list := request(t, tc.userID, http.MethodGet, fmt.Sprintf("?group=%d", group.ID), nil, http.StatusOK)
@@ -156,9 +173,19 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/%dm", tc.name, window), func(t *testing.T) {
 				payload := admin.BatchCacheStatsRequest{AccountIDs: append(ids, subsite.ID), WindowMinutes: window}
 				batch := request(t, tc.userID, http.MethodPost, "/cache-stats/batch", payload, http.StatusOK)
-				require.Len(t, batch.Stats, len(tc.visible))
-				for _, id := range tc.visible {
-					require.Contains(t, batch.Stats, id)
+				var statsIDs []int64
+				for id := range batch.Stats {
+					statsIDs = append(statsIDs, id)
+				}
+				t.Logf("user=%d pool_owner=%d window=%dm list=%v batch_http=200 stats=%v", tc.userID, tc.poolID, window, ids, statsIDs)
+				require.ElementsMatch(t, ids, statsIDs, "every listed main-site account has cache stats")
+				if legacyStats, visible := batch.Stats[legacy.ID]; visible {
+					require.Equal(t, new(0.6), legacyStats.CacheRate)
+					require.Equal(t, new(1.0), legacyStats.RequestHitRate)
+					require.EqualValues(t, 20, legacyStats.InputTokens)
+					require.EqualValues(t, 60, legacyStats.CacheReadTokens)
+					require.EqualValues(t, 20, legacyStats.CacheCreationTokens)
+					require.Equal(t, new(1.0), batch.Stats[source].CacheRate)
 				}
 				require.Equal(t, new(0.75), batch.Stats[active].CacheRate)
 				require.Equal(t, new(0.0), batch.Stats[copied].CacheRate)
@@ -169,21 +196,48 @@ func TestAccountOwnerCreateDuplicateAndCacheStats(t *testing.T) {
 				require.Zero(t, batch.Stats[idle].Requests)
 				path := fmt.Sprintf("/group-cache-summary?group_id=%d&window_minutes=%d", group.ID, window)
 				groupData := request(t, tc.userID, http.MethodGet, path, nil, http.StatusOK)
-				require.Equal(t, len(tc.visible), groupData.Summary.TotalAccounts)
+				require.Equal(t, len(ids), groupData.Summary.TotalAccounts)
 				require.Equal(t, &tc.rate, groupData.Summary.CacheRate)
+				if len(ids) == len(mixed) {
+					require.Equal(t, new(0.75), groupData.Summary.RequestHitRate)
+				}
 				var groupAccountIDs []int64
 				for _, item := range groupData.Accounts {
 					groupAccountIDs = append(groupAccountIDs, item.AccountID)
 					require.Equal(t, batch.Stats[item.AccountID].CacheRate, item.CacheRate)
 					require.Equal(t, batch.Stats[item.AccountID].Requests, item.Requests)
 				}
-				require.ElementsMatch(t, tc.visible, groupAccountIDs)
+				require.ElementsMatch(t, ids, groupAccountIDs)
 				t.Logf("list %v, cache and group %v, group rate %.1f%%", ids, groupAccountIDs, 100*tc.rate)
 			})
 		}
 	}
+	t.Run("default search for legacy and other owners", func(t *testing.T) {
+		cfg.Security.AccountPoolOwnerUserID = 0
+		list := request(t, operator.ID, http.MethodGet, "?search=shared-&sort_by=id&sort_order=asc&page_size=2", nil, http.StatusOK)
+		var ids []int64
+		for _, item := range list.Items {
+			ids = append(ids, item.ID)
+		}
+		require.ElementsMatch(t, []int64{legacy.ID, source}, ids)
+		batch := request(t, operator.ID, http.MethodPost, "/cache-stats/batch", admin.BatchCacheStatsRequest{AccountIDs: ids}, http.StatusOK)
+		t.Logf("user=%d pool_owner=0 list=%v batch_http=200 stats_count=%d", operator.ID, ids, len(batch.Stats))
+		require.Len(t, batch.Stats, len(ids))
+		require.Equal(t, new(0.6), batch.Stats[legacy.ID].CacheRate)
+		require.Equal(t, new(1.0), batch.Stats[source].CacheRate)
+	})
 	cfg.Security.AccountPoolOwnerUserID = pool.ID
 	request(t, operator.ID, http.MethodPost, "/cache-stats/batch", admin.BatchCacheStatsRequest{AccountIDs: mixed}, http.StatusNotFound)
+	t.Run("observer and non-admin are denied", func(t *testing.T) {
+		cfg.Security.AccountPoolOwnerUserID = 0
+		for _, role := range []string{service.RoleObserver, service.RoleUser} {
+			user := mustCreateUser(t, client, &service.User{Role: role})
+			request(t, user.ID, http.MethodGet, "", nil, http.StatusForbidden)
+			request(t, user.ID, http.MethodPost, "/cache-stats/batch", admin.BatchCacheStatsRequest{AccountIDs: mixed}, http.StatusForbidden)
+			request(t, user.ID, http.MethodGet, fmt.Sprintf("/group-cache-summary?group_id=%d", group.ID), nil, http.StatusForbidden)
+			t.Logf("role=%s list=403 batch=403 group=403", role)
+		}
+	})
 }
 
 func TestAccountOwnerFallbackBoundaries(t *testing.T) {

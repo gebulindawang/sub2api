@@ -2,9 +2,14 @@ package admin
 
 import (
 	"context"
+	"net/http"
+	"strconv"
 	"time"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+	"github.com/gin-gonic/gin"
 )
 
 // /admin/usage/stats scans usage_logs for endpoint dimensions, so keep the
@@ -87,4 +92,43 @@ func (h *UsageHandler) getStatsCached(ctx context.Context, filters usagestats.Us
 	}
 	stats, err := snapshotPayloadAs[*usagestats.UsageStats](entry.Payload)
 	return stats, hit, err
+}
+
+func (h *UsageHandler) getStatsFresh(ctx context.Context, filters usagestats.UsageLogFilters) (*usagestats.UsageStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	result := h.statsBypass.DoChan(usageStatsCacheKey(filters), func() (value any, err error) {
+		defer usagestats.RecoverReportLoad(&err)
+		loadCtx, cancel := dashboardReportLoadContext(ctx, true)
+		defer cancel()
+		return h.usageService.GetStatsWithFilters(loadCtx, filters)
+	})
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case reply := <-result:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if reply.Err != nil {
+			return nil, reply.Err
+		}
+		return reply.Val.(*usagestats.UsageStats), nil
+	}
+}
+
+func writeUsageStatsError(c *gin.Context, err error) {
+	code, status := infraerrors.ToHTTP(err)
+	if code < http.StatusInternalServerError {
+		response.ErrorFrom(c, err)
+		return
+	}
+	if code == http.StatusServiceUnavailable {
+		if seconds, err := strconv.Atoi(status.Metadata["retry_after"]); err == nil && seconds > 0 {
+			c.Header("Retry-After", strconv.Itoa(seconds))
+		}
+	}
+	logReportLoadFailure(c.Request.Context(), "usage-stats", parseBoolQueryWithDefault(c.Query("nocache"), false), reportLoadPhaseResponse, 0, 0, 0, 0, 0, err)
+	response.ErrorWithDetails(c, code, status.Message, status.Reason, status.Metadata)
 }

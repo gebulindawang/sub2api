@@ -320,6 +320,131 @@ func TestAdminReportUsageStatsCachePanicDoesNotPublish(t *testing.T) {
 	require.Equal(t, 16, value)
 }
 
+func TestManagedUsageStatsQueueLeavesOrdinaryGateAvailable(t *testing.T) {
+	cache, _ := newUsageStatsTestCache(t)
+	cache.gate = newUsageStatsGate(1, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	queued := make(chan struct{})
+	managed := usagestats.WithUsageStatsLoadScheduler(ctx, func(ctx context.Context, _ string) (context.Context, func(), error) {
+		close(queued)
+		<-ctx.Done()
+		return ctx, nil, ctx.Err()
+	})
+	done := make(chan error, 1)
+	go func() {
+		_, err := loadUsageStatsCached(cache, managed, usageStatsCacheKey{Query: "summary", UserID: 101}, func(context.Context) (int, error) {
+			return 0, errors.New("queued report entered source")
+		})
+		done <- err
+	}()
+	select {
+	case <-queued:
+	case <-ctx.Done():
+		t.Fatal("managed report did not enter the report queue")
+	}
+	value, err := loadUsageStatsCached(cache, ctx, usageStatsCacheKey{Query: "summary", APIKeyID: 105}, func(context.Context) (int, error) {
+		return 9, nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, 9, value)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.Empty(t, cache.gate.slots)
+}
+
+func TestManagedUsageStatsFlightsKeepSeparateLifetimes(t *testing.T) {
+	for _, mode := range []string{"normal", "refresh", "fresh"} {
+		for _, first := range []string{"ordinary", "managed"} {
+			t.Run(mode+"/"+first, func(t *testing.T) {
+				cache, _ := newUsageStatsTestCache(t)
+				cache.gate = newUsageStatsGate(2, 0)
+				cache.skipUntil.Store(time.Now().Add(time.Minute).UnixNano())
+				base, stop := context.WithTimeout(context.Background(), 5*time.Second)
+				defer stop()
+				var maxAge time.Duration
+				switch mode {
+				case "refresh":
+					base = usagestats.WithUsageStatsCacheBypass(base)
+				case "fresh":
+					maxAge = time.Second
+				}
+				ordinary, cancelOrdinary := context.WithCancel(base)
+				defer cancelOrdinary()
+				managed, cancelManaged := context.WithCancel(base)
+				defer cancelManaged()
+				var released atomic.Int32
+				managed = usagestats.WithUsageStatsLoadScheduler(managed, func(ctx context.Context, _ string) (context.Context, func(), error) {
+					return ctx, func() { released.Add(1) }, nil
+				})
+				key := usageStatsCacheKey{Query: "summary", APIKeyID: 17}
+				started := make(chan context.Context, 2)
+				canceled := make(chan struct{})
+				cleanup := make(chan struct{})
+				ordinaryFinish := make(chan struct{})
+				var cleanupOnce, finishOnce sync.Once
+				finishCleanup := func() { cleanupOnce.Do(func() { close(cleanup) }) }
+				finishOrdinary := func() { finishOnce.Do(func() { close(ordinaryFinish) }) }
+				defer finishCleanup()
+				defer finishOrdinary()
+				load := func(ctx context.Context) (int, error) {
+					started <- ctx
+					if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+						<-ctx.Done()
+						close(canceled)
+						<-cleanup
+						return 0, ctx.Err()
+					}
+					<-ordinaryFinish
+					return 9, nil
+				}
+				launch := func(ctx context.Context) (<-chan error, context.Context) {
+					done := make(chan error, 1)
+					go func() {
+						_, err := loadUsageStatsCachedWithFreshMaxAge(cache, ctx, key, usageStatsCacheLoadTimeout, maxAge, load)
+						done <- err
+					}()
+					select {
+					case work := <-started:
+						return done, work
+					case <-base.Done():
+						t.Fatal("managed and ordinary reports joined the same flight")
+						return nil, nil
+					}
+				}
+				var ordinaryDone, managedDone <-chan error
+				var ordinaryWork, managedWork context.Context
+				if first == "ordinary" {
+					ordinaryDone, ordinaryWork = launch(ordinary)
+					managedDone, managedWork = launch(managed)
+				} else {
+					managedDone, managedWork = launch(managed)
+					ordinaryDone, ordinaryWork = launch(ordinary)
+				}
+				require.True(t, usagestats.ShouldUseUsageStatsLoadContext(managedWork))
+				require.False(t, usagestats.ShouldUseUsageStatsLoadContext(ordinaryWork))
+				cancelOrdinary()
+				require.ErrorIs(t, <-ordinaryDone, context.Canceled)
+				require.NoError(t, ordinaryWork.Err())
+				cancelManaged()
+				<-canceled
+				select {
+				case <-managedDone:
+					t.Fatal("report returned before source cleanup")
+				case <-time.After(20 * time.Millisecond):
+				}
+				require.Zero(t, released.Load())
+				finishCleanup()
+				require.ErrorIs(t, <-managedDone, context.Canceled)
+				require.EqualValues(t, 1, released.Load())
+				require.NoError(t, ordinaryWork.Err())
+				finishOrdinary()
+				require.Eventually(t, func() bool { return len(cache.gate.slots) == 0 }, time.Second, time.Millisecond)
+			})
+		}
+	}
+}
+
 func TestUsageStatsCacheCollapsesConcurrentRequests(t *testing.T) {
 	cache, _ := newUsageStatsTestCache(t)
 	key := usageStatsCacheKey{Query: "concurrent", APIKeyID: 7}

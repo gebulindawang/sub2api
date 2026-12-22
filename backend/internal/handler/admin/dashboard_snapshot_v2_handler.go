@@ -143,7 +143,7 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 			if reportDisconnected(c) {
 				return
 			}
-			response.Error(c, 500, loadErr.Error())
+			writeDashboardSnapshotError(c, loadErr)
 			return
 		}
 		if etag := buildETagFromAny(resp); etag != "" {
@@ -214,7 +214,7 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		if reportDisconnected(c) {
 			return
 		}
-		response.Error(c, 500, err.Error())
+		writeDashboardSnapshotError(c, err)
 		return
 	}
 	if observer && includeGroups {
@@ -243,6 +243,15 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 	}
 	c.Header("X-Snapshot-Cache", dashboardCacheStatusHeader(hit, forceRefresh))
 	response.Success(c, cached.Payload)
+}
+
+func writeDashboardSnapshotError(c *gin.Context, err error) {
+	message := "Failed to get dashboard snapshot"
+	var section *dashboardReportSectionError
+	if errors.As(err, &section) {
+		message = section.Error()
+	}
+	response.Error(c, http.StatusInternalServerError, message)
 }
 
 func (h *DashboardHandler) buildSnapshotV2Response(
@@ -309,7 +318,7 @@ func (h *DashboardHandler) buildSnapshotV2ResponseWithRefresh(
 				res, err = h.dashboardService.GetDashboardStats(gctx)
 			}
 			if err != nil {
-				return errors.New("failed to get dashboard statistics")
+				return wrapDashboardReportSectionError("failed to get dashboard statistics", err)
 			}
 			stats = res
 			return nil
@@ -318,23 +327,28 @@ func (h *DashboardHandler) buildSnapshotV2ResponseWithRefresh(
 
 	if includeTrend {
 		startReportTask(g, func() error {
-			res, err := h.dashboardService.GetUsageTrendWithUsageFilters(
-				gctx,
-				startTime,
-				endTime,
-				granularity,
-				usagestats.UsageLogFilters{
-					ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
-					AccountID: filters.AccountID, GroupID: filters.GroupID,
-					Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
-					RequestType: filters.RequestType,
-					Stream:      filters.Stream, NativeCompactionV2: filters.NativeCompactionV2,
-					BillingType:           filters.BillingType,
-					UpstreamModelMismatch: filters.UpstreamModelMismatch,
-				},
-			)
+			var res []usagestats.TrendDataPoint
+			err := runDashboardReportSection(gctx, "dashboard-trend", forceRefresh, func(sqlCtx context.Context) error {
+				var err error
+				res, err = h.dashboardService.GetUsageTrendWithUsageFilters(
+					sqlCtx,
+					startTime,
+					endTime,
+					granularity,
+					usagestats.UsageLogFilters{
+						ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
+						AccountID: filters.AccountID, GroupID: filters.GroupID,
+						Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
+						RequestType: filters.RequestType,
+						Stream:      filters.Stream, NativeCompactionV2: filters.NativeCompactionV2,
+						BillingType:           filters.BillingType,
+						UpstreamModelMismatch: filters.UpstreamModelMismatch,
+					},
+				)
+				return err
+			})
 			if err != nil {
-				return errors.New("failed to get usage trend")
+				return wrapDashboardReportSectionError("failed to get usage trend", err)
 			}
 			trend = res
 			return nil
@@ -343,23 +357,28 @@ func (h *DashboardHandler) buildSnapshotV2ResponseWithRefresh(
 
 	if includeModels {
 		startReportTask(g, func() error {
-			res, err := h.dashboardService.GetModelStatsWithUsageFiltersBySource(
-				gctx,
-				startTime,
-				endTime,
-				usagestats.UsageLogFilters{
-					ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
-					AccountID: filters.AccountID, GroupID: filters.GroupID,
-					Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
-					RequestType: filters.RequestType, Stream: filters.Stream,
-					NativeCompactionV2:    filters.NativeCompactionV2,
-					BillingType:           filters.BillingType,
-					UpstreamModelMismatch: filters.UpstreamModelMismatch,
-				},
-				usagestats.ModelSourceRequested,
-			)
+			var res []usagestats.ModelStat
+			err := runDashboardReportSection(gctx, "dashboard-models", forceRefresh, func(sqlCtx context.Context) error {
+				var err error
+				res, err = h.dashboardService.GetModelStatsWithUsageFiltersBySource(
+					sqlCtx,
+					startTime,
+					endTime,
+					usagestats.UsageLogFilters{
+						ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
+						AccountID: filters.AccountID, GroupID: filters.GroupID,
+						Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
+						RequestType: filters.RequestType, Stream: filters.Stream,
+						NativeCompactionV2:    filters.NativeCompactionV2,
+						BillingType:           filters.BillingType,
+						UpstreamModelMismatch: filters.UpstreamModelMismatch,
+					},
+					usagestats.ModelSourceRequested,
+				)
+				return err
+			})
 			if err != nil {
-				return errors.New("failed to get model statistics")
+				return wrapDashboardReportSectionError("failed to get model statistics", err)
 			}
 			models = res
 			return nil
@@ -368,22 +387,27 @@ func (h *DashboardHandler) buildSnapshotV2ResponseWithRefresh(
 
 	if includeGroups {
 		startReportTask(g, func() error {
-			res, err := h.dashboardService.GetGroupStatsWithUsageFilters(
-				gctx,
-				startTime,
-				endTime,
-				usagestats.UsageLogFilters{
-					ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
-					AccountID: filters.AccountID, GroupID: filters.GroupID,
-					Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
-					RequestType: filters.RequestType, Stream: filters.Stream,
-					NativeCompactionV2:    filters.NativeCompactionV2,
-					BillingType:           filters.BillingType,
-					UpstreamModelMismatch: filters.UpstreamModelMismatch,
-				},
-			)
+			var res []usagestats.GroupStat
+			err := runDashboardReportSection(gctx, "dashboard-groups", forceRefresh, func(sqlCtx context.Context) error {
+				var err error
+				res, err = h.dashboardService.GetGroupStatsWithUsageFilters(
+					sqlCtx,
+					startTime,
+					endTime,
+					usagestats.UsageLogFilters{
+						ExactWindow: true, UserID: filters.UserID, APIKeyID: filters.APIKeyID,
+						AccountID: filters.AccountID, GroupID: filters.GroupID,
+						Model: filters.Model, ModelFilterSource: usagestats.ModelSourceRequested,
+						RequestType: filters.RequestType, Stream: filters.Stream,
+						NativeCompactionV2:    filters.NativeCompactionV2,
+						BillingType:           filters.BillingType,
+						UpstreamModelMismatch: filters.UpstreamModelMismatch,
+					},
+				)
+				return err
+			})
 			if err != nil {
-				return errors.New("failed to get group statistics")
+				return wrapDashboardReportSectionError("failed to get group statistics", err)
 			}
 			groups = res
 			return nil
@@ -392,9 +416,14 @@ func (h *DashboardHandler) buildSnapshotV2ResponseWithRefresh(
 
 	if includeUsersTrend {
 		startReportTask(g, func() error {
-			res, err := h.dashboardService.GetUserUsageTrend(gctx, startTime, endTime, granularity, usersTrendLimit)
+			var res []usagestats.UserUsageTrendPoint
+			err := runDashboardReportSection(gctx, "dashboard-users-trend", forceRefresh, func(sqlCtx context.Context) error {
+				var err error
+				res, err = h.dashboardService.GetUserUsageTrend(sqlCtx, startTime, endTime, granularity, usersTrendLimit)
+				return err
+			})
 			if err != nil {
-				return errors.New("failed to get user usage trend")
+				return wrapDashboardReportSectionError("failed to get user usage trend", err)
 			}
 			usersTrend = res
 			return nil

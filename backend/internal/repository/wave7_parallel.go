@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+
 	"golang.org/x/sync/errgroup"
 )
 
@@ -25,10 +27,13 @@ func canParallelizeWave7StatsGate(cache *usageStatsCache, partCount int) bool {
 }
 
 func runWave7Tasks(ctx context.Context, parallel bool, fns ...func(context.Context) error) error {
-	if !parallel || len(fns) <= 1 {
+	if !parallel || len(fns) <= 1 || usagestats.ShouldUseUsageStatsLoadContext(ctx) {
 		for _, fn := range fns {
 			if fn == nil {
 				continue
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			if err := fn(ctx); err != nil {
 				return err

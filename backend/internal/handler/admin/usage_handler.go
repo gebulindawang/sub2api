@@ -21,6 +21,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
 )
 
 // maxAdminUsageInflightRows caps the in-flight rows merged into the first page
@@ -38,6 +39,7 @@ type UsageHandler struct {
 	adminService              service.AdminService
 	cleanupService            *service.UsageCleanupService
 	exportService             *service.UsageExportService
+	statsBypass               singleflight.Group
 }
 
 // NewUsageHandler creates a new admin usage handler
@@ -506,12 +508,12 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 	var stats *usagestats.UsageStats
 	// nocache: 绕过缓存直接回源,刷新者本人拿最新;不回写缓存(管理台"我刷新我自己拿最新"语义,非全局失效)。
 	if parseBoolQueryWithDefault(c.Query("nocache"), false) {
-		s, err := h.usageService.GetStatsWithFilters(usagestats.WithUsageStatsCacheBypass(c.Request.Context()), filters)
+		s, err := h.getStatsFresh(c.Request.Context(), filters)
 		if err != nil {
 			if reportDisconnected(c) {
 				return
 			}
-			response.ErrorFrom(c, err)
+			writeUsageStatsError(c, err)
 			return
 		}
 		stats = s
@@ -522,7 +524,7 @@ func (h *UsageHandler) Stats(c *gin.Context) {
 			if reportDisconnected(c) {
 				return
 			}
-			response.ErrorFrom(c, err)
+			writeUsageStatsError(c, err)
 			return
 		}
 		stats = s

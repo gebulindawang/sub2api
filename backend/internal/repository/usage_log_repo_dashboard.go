@@ -90,6 +90,9 @@ func (r *usageLogRepository) GetDashboardStats(ctx context.Context) (*DashboardS
 }
 
 func (r *usageLogRepository) getDashboardStatsWithMode(ctx context.Context, parallel bool) (*DashboardStats, error) {
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		parallel = false
+	}
 	now := timezone.Now()
 	todayStart := timezone.Today()
 
@@ -122,6 +125,9 @@ func (r *usageLogRepository) GetDashboardStatsWithRange(ctx context.Context, sta
 }
 
 func (r *usageLogRepository) getDashboardStatsWithRangeMode(ctx context.Context, start, end time.Time, parallel bool) (*DashboardStats, error) {
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		parallel = false
+	}
 	startUTC := start.UTC()
 	endUTC := end.UTC()
 	if !endUTC.After(startUTC) {

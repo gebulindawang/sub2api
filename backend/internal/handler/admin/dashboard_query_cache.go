@@ -82,14 +82,6 @@ func dashboardCacheStatusHeader(hit, forceRefresh bool) string {
 	return cacheStatusValue(hit)
 }
 
-func dashboardReportLoadContext(parent context.Context, forceRefresh bool) (context.Context, context.CancelFunc) {
-	loadCtx, cancel := reportCacheLoadContext(parent)
-	if forceRefresh {
-		loadCtx = usagestats.WithUsageStatsCacheBypass(loadCtx)
-	}
-	return loadCtx, cancel
-}
-
 func mustMarshalDashboardCacheKey(value any) string {
 	raw, err := json.Marshal(value)
 	if err != nil {

@@ -360,24 +360,31 @@ func loadUsageStatsCachedWithFreshMaxAge[T any](
 		return zero, err
 	}
 	if cache == nil {
-		return load(ctx)
+		return loadUsageStatsSource(ctx, key.Query, load)
 	}
 	redisKey := usageStatsRedisKey(key)
 	if redisKey == "" {
-		return load(ctx)
+		return loadUsageStatsSource(ctx, key.Query, load)
 	}
 	bypass := usagestats.ShouldBypassUsageStatsCache(ctx)
+	managedLoadID := usagestats.UsageStatsLoadContextID(ctx)
 	sfKey := redisKey
 	if bypass {
 		sfKey = "refresh:" + redisKey
 	} else if maxAge > 0 {
 		sfKey = redisKey + ":fresh"
 	}
+	if managedLoadID != 0 {
+		sfKey = "managed:" + strconv.FormatUint(managedLoadID, 10) + ":" + sfKey
+	}
 	// Only the waiter uses the request deadline. Disconnecting one caller must
 	// neither cancel the shared database query nor prevent populating Redis.
 	ch := cache.sf.DoChan(sfKey, func() (data any, err error) {
 		defer usagestats.RecoverReportLoad(&err)
 		base := context.WithoutCancel(ctx)
+		if managedLoadID != 0 {
+			base = ctx
+		}
 		var startGen uint64
 		if !bypass {
 			startGen = cache.currentRefreshGen(redisKey)
@@ -397,7 +404,7 @@ func loadUsageStatsCachedWithFreshMaxAge[T any](
 		// Past this point the aggregate really runs on the database, so this is where the cap applies (a hit
 		// or a remembered failure above never takes a slot). Waiting for a slot is not part of the database
 		// budget: the load context starts once the slot is ours.
-		if owner := key.gateOwner(); owner != "" {
+		if owner := key.gateOwner(); managedLoadID == 0 && owner != "" {
 			release, err := cache.gate.acquire(base, owner)
 			if err != nil {
 				// Not remembered: being turned away says nothing about the next attempt.
@@ -405,9 +412,17 @@ func loadUsageStatsCachedWithFreshMaxAge[T any](
 			}
 			defer release()
 		}
-		loadCtx, cancel := context.WithTimeout(base, loadTimeout)
+		workCtx, release, acquireErr := usagestats.AcquireUsageStatsSource(base, key.Query)
+		if acquireErr != nil {
+			return nil, acquireErr
+		}
+		defer release()
+		loadCtx, cancel := context.WithTimeout(workCtx, loadTimeout)
 		defer cancel()
 		value, loadErr := load(loadCtx)
+		if loadErr == nil && managedLoadID != 0 {
+			loadErr = loadCtx.Err()
+		}
 		if loadErr != nil {
 			cache.rememberFailure(redisKey, loadErr, loadCtx.Err(), key.timeoutMemory())
 			return nil, loadErr
@@ -434,29 +449,44 @@ func loadUsageStatsCachedWithFreshMaxAge[T any](
 		}
 		return usageStatsCacheResult[T]{raw: raw}, nil
 	})
-	select {
-	case <-ctx.Done():
-		var zero T
-		return zero, ctx.Err()
-	case result := <-ch:
-		if result.Err != nil {
+	var result singleflight.Result
+	if managedLoadID != 0 {
+		result = <-ch
+	} else {
+		select {
+		case <-ctx.Done():
 			var zero T
-			return zero, result.Err
+			return zero, ctx.Err()
+		case result = <-ch:
 		}
-		payload, ok := result.Val.(usageStatsCacheResult[T])
-		if !ok {
-			var zero T
-			return zero, errors.New("usage stats cache: unexpected payload type")
-		}
-		if payload.raw != nil {
-			var value T
-			if err := json.Unmarshal(payload.raw, &value); err != nil {
-				return value, err
-			}
-			return value, nil
-		}
-		return payload.value, nil
 	}
+	if result.Err != nil {
+		var zero T
+		return zero, result.Err
+	}
+	payload, ok := result.Val.(usageStatsCacheResult[T])
+	if !ok {
+		var zero T
+		return zero, errors.New("usage stats cache: unexpected payload type")
+	}
+	if payload.raw != nil {
+		var value T
+		if err := json.Unmarshal(payload.raw, &value); err != nil {
+			return value, err
+		}
+		return value, nil
+	}
+	return payload.value, nil
+}
+
+func loadUsageStatsSource[T any](ctx context.Context, name string, load func(context.Context) (T, error)) (T, error) {
+	workCtx, release, err := usagestats.AcquireUsageStatsSource(ctx, name)
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	defer release()
+	return load(workCtx)
 }
 
 func (c *usageStatsCache) paused() bool {

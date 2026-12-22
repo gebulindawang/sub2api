@@ -2032,7 +2032,7 @@ func (r *usageLogRepository) getBatchUserUsageStatsRaw(ctx context.Context, norm
 		  AND ` + usageLogSuccessFilterUL + `
 		GROUP BY ul.user_id, ` + usageLogEffectivePlatformExpr + `
 	`
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "batch_users_usage", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2526,7 +2526,7 @@ func (r *usageLogRepository) queryBatchAPIKeyLiveActualCostRaw(ctx context.Conte
 		args = []any{pq.Array(normalizedAPIKeyIDs), today}
 	}
 
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "batch_api_keys_usage", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -2676,7 +2676,7 @@ func (r *usageLogRepository) queryBatchAPIKeyActualCostRangeRaw(ctx context.Cont
 	}
 	query += " GROUP BY api_key_id"
 
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "batch_api_key_actual_cost", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3010,7 +3010,7 @@ func (r *usageLogRepository) queryUsageStatsFull(ctx context.Context, filters Us
 
 	stats := &UsageStats{}
 	var totalAccountCost float64
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "usage_stats_full", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -3165,7 +3165,7 @@ func (r *usageLogRepository) queryUsageStatsEndpoints(ctx context.Context, where
 		%s
 		GROUP BY 1
 	`, accountCostExpr, whereClause)
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "usage_stats_endpoints", query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -127,14 +127,19 @@ func NewDashboardService(usageRepo UsageLogRepository, aggRepo DashboardAggregat
 }
 
 func (s *DashboardService) GetDashboardStats(ctx context.Context) (*usagestats.DashboardStats, error) {
+	var stale *usagestats.DashboardStats
 	if s.cache != nil {
 		cached, fresh, err := s.getCachedDashboardStats(ctx)
 		if err == nil && cached != nil {
 			s.refreshAggregationStaleness(cached)
-			if !fresh {
-				s.refreshDashboardStatsAsync()
+			if fresh {
+				return cached, nil
 			}
-			return cached, nil
+			if !usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+				s.refreshDashboardStatsAsync()
+				return cached, nil
+			}
+			stale = cached
 		}
 		if err != nil && !errors.Is(err, ErrDashboardStatsCacheMiss) {
 			logger.LegacyPrintf("service.dashboard", "[Dashboard] 仪表盘缓存读取失败: %v", err)
@@ -146,20 +151,35 @@ func (s *DashboardService) GetDashboardStats(ctx context.Context) (*usagestats.D
 			return nil, fmt.Errorf("get dashboard stats: %w", err)
 		}
 	}
-	res, err, _ := s.statsSF.Do("dashboard-stats-load", func() (any, error) {
+	flightKey := "dashboard-stats-load"
+	if id := usagestats.UsageStatsLoadContextID(ctx); id != 0 {
+		flightKey = fmt.Sprintf("%s:managed:%d", flightKey, id)
+	}
+	res, err, _ := s.statsSF.Do(flightKey, func() (any, error) {
 		base := context.Background()
 		if ctx != nil {
-			base = context.WithoutCancel(ctx)
+			if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+				base = ctx
+			} else {
+				base = context.WithoutCancel(ctx)
+			}
 		}
 		timeout := s.refreshTimeout
 		if timeout <= 0 {
 			timeout = defaultDashboardStatsRefreshTimeout
 		}
-		loadCtx, cancel := context.WithTimeout(base, timeout)
-		defer cancel()
+		loadCtx := base
+		if !usagestats.ShouldUseUsageStatsLoadContext(base) {
+			var cancel context.CancelFunc
+			loadCtx, cancel = context.WithTimeout(base, timeout)
+			defer cancel()
+		}
 		return s.refreshDashboardStats(loadCtx)
 	})
 	if err != nil {
+		if stale != nil && ctx.Err() == nil {
+			return stale, nil
+		}
 		return nil, fmt.Errorf("get dashboard stats: %w", err)
 	}
 	stats, ok := res.(*usagestats.DashboardStats)
@@ -223,21 +243,33 @@ func (s *DashboardService) RefreshDashboardStats(ctx context.Context) (*usagesta
 	if cached, ok := s.recentManualRefreshStats(); ok {
 		return cached, nil
 	}
-	res, err, _ := s.statsSF.Do("dashboard-stats-refresh", func() (any, error) {
+	flightKey := "dashboard-stats-refresh"
+	if id := usagestats.UsageStatsLoadContextID(ctx); id != 0 {
+		flightKey = fmt.Sprintf("%s:managed:%d", flightKey, id)
+	}
+	res, err, _ := s.statsSF.Do(flightKey, func() (any, error) {
 		if cached, ok := s.recentManualRefreshStats(); ok {
 			return cached, nil
 		}
 		base := context.Background()
 		if ctx != nil {
-			base = context.WithoutCancel(ctx)
+			if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+				base = ctx
+			} else {
+				base = context.WithoutCancel(ctx)
+			}
 		}
 		timeout := s.refreshTimeout
 		if timeout <= 0 {
 			timeout = defaultDashboardStatsRefreshTimeout
 		}
 		startGen := s.cacheGen.Load()
-		loadCtx, cancel := context.WithTimeout(base, timeout)
-		defer cancel()
+		loadCtx := base
+		if !usagestats.ShouldUseUsageStatsLoadContext(base) {
+			var cancel context.CancelFunc
+			loadCtx, cancel = context.WithTimeout(base, timeout)
+			defer cancel()
+		}
 		stats, loadErr := s.refreshDashboardStats(loadCtx)
 		if loadErr != nil {
 			return nil, fmt.Errorf("get dashboard stats: %w", loadErr)
@@ -377,18 +409,24 @@ func (s *DashboardService) GetGroupUsageSummary(ctx context.Context, todayStart 
 }
 
 func (s *DashboardService) getCachedDashboardStats(ctx context.Context) (*usagestats.DashboardStats, bool, error) {
-	data, err := s.cache.GetDashboardStats(ctx)
+	cacheCtx := ctx
+	cancel := func() {}
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		cacheCtx, cancel = s.dashboardCacheOperationContext(ctx)
+	}
+	defer cancel()
+	data, err := s.cache.GetDashboardStats(cacheCtx)
 	if err != nil {
 		return nil, false, err
 	}
 
 	var entry dashboardStatsCacheEntry
 	if err := json.Unmarshal([]byte(data), &entry); err != nil {
-		s.evictDashboardStatsCache(err)
+		s.evictDashboardStatsCache(ctx, err)
 		return nil, false, ErrDashboardStatsCacheMiss
 	}
 	if entry.Stats == nil {
-		s.evictDashboardStatsCache(errors.New("仪表盘缓存缺少统计数据"))
+		s.evictDashboardStatsCache(ctx, errors.New("仪表盘缓存缺少统计数据"))
 		return nil, false, ErrDashboardStatsCacheMiss
 	}
 
@@ -397,14 +435,22 @@ func (s *DashboardService) getCachedDashboardStats(ctx context.Context) (*usages
 }
 
 func (s *DashboardService) refreshDashboardStats(ctx context.Context) (*usagestats.DashboardStats, error) {
-	startGen := s.cacheGen.Load()
-	stats, err := s.fetchDashboardStats(ctx)
+	workCtx, release, err := usagestats.AcquireUsageStatsSource(ctx, "dashboard_stats")
 	if err != nil {
 		return nil, err
 	}
-	s.applyAggregationStatus(ctx, stats)
+	defer release()
+	startGen := s.cacheGen.Load()
+	stats, err := s.fetchDashboardStats(workCtx)
+	if err != nil {
+		return nil, err
+	}
+	s.applyAggregationStatus(workCtx, stats)
+	if err := workCtx.Err(); err != nil {
+		return nil, err
+	}
 	if s.cacheGen.Load() == startGen {
-		cacheCtx, cancel := s.cacheOperationContext()
+		cacheCtx, cancel := s.dashboardCacheOperationContext(ctx)
 		defer cancel()
 		s.saveDashboardStatsCache(cacheCtx, stats)
 	}
@@ -471,11 +517,11 @@ func (s *DashboardService) saveDashboardStatsCache(ctx context.Context, stats *u
 	}
 }
 
-func (s *DashboardService) evictDashboardStatsCache(reason error) {
+func (s *DashboardService) evictDashboardStatsCache(ctx context.Context, reason error) {
 	if s.cache == nil {
 		return
 	}
-	cacheCtx, cancel := s.cacheOperationContext()
+	cacheCtx, cancel := s.dashboardCacheOperationContext(ctx)
 	defer cancel()
 
 	if err := s.cache.DeleteDashboardStats(cacheCtx); err != nil {
@@ -488,6 +534,13 @@ func (s *DashboardService) evictDashboardStatsCache(reason error) {
 
 func (s *DashboardService) cacheOperationContext() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), s.refreshTimeout)
+}
+
+func (s *DashboardService) dashboardCacheOperationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		return context.WithTimeout(ctx, 750*time.Millisecond)
+	}
+	return s.cacheOperationContext()
 }
 
 func (s *DashboardService) applyAggregationStatus(ctx context.Context, stats *usagestats.DashboardStats) {

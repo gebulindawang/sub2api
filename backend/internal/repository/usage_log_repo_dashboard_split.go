@@ -132,6 +132,9 @@ func (r *usageLogRepository) userDashboardUsage(ctx context.Context, userID int6
 }
 
 func (r *usageLogRepository) userDashboardUsageWithMode(ctx context.Context, userID int64, now, today time.Time, parallel bool, todayFreshMaxAge time.Duration) (*UserDashboardStats, error) {
+	if usagestats.ShouldUseUsageStatsLoadContext(ctx) {
+		parallel = false
+	}
 	windowStart := dashboardSubjectWindowStart(now, today)
 	cut, split := r.userDashboardCut(now, today, windowStart)
 	if !split {

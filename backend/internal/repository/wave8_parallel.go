@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
+
 	"golang.org/x/sync/errgroup"
 )
 
@@ -41,8 +43,11 @@ func runWave8Tasks(ctx context.Context, parallel bool, tasks ...func(context.Con
 	if len(tasks) == 0 {
 		return nil
 	}
-	if !parallel || len(tasks) == 1 {
+	if !parallel || len(tasks) == 1 || usagestats.ShouldUseUsageStatsLoadContext(ctx) {
 		for _, task := range tasks {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := task(ctx); err != nil {
 				return err
 			}

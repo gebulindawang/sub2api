@@ -2,7 +2,6 @@ package repository
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -74,6 +73,11 @@ type UserSpendingRankingItem = usagestats.UserSpendingRankingItem
 type UserSpendingRankingResponse = usagestats.UserSpendingRankingResponse
 
 func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) ([]UserUsageTrendPoint, error) {
+	ctx, release, err := usagestats.AcquireUsageStatsSource(ctx, "user_usage_trend")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if r.rollupReadEnabled.Load() {
 		if trend, covered, err := r.GetUserUsageTrendWithRollups(ctx, startTime, endTime, granularity, limit); err == nil && covered {
 			return trend, nil
@@ -83,6 +87,11 @@ func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, e
 }
 
 func (r *usageLogRepository) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (*UserSpendingRankingResponse, error) {
+	ctx, release, err := usagestats.AcquireUsageStatsSource(ctx, "user_spending_ranking")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if r.rollupReadEnabled.Load() {
 		if ranking, covered, err := r.GetUserSpendingRankingWithRollups(ctx, startTime, endTime, limit); err == nil && covered {
 			return ranking, nil
@@ -96,6 +105,11 @@ type APIKeyUsageTrendPoint = usagestats.APIKeyUsageTrendPoint
 
 // GetAPIKeyUsageTrend returns usage trend data grouped by API key and date
 func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) (results []APIKeyUsageTrendPoint, err error) {
+	ctx, release, err := usagestats.AcquireUsageStatsSource(ctx, "api_key_usage_trend")
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if r.rollupReadEnabled.Load() {
 		if trend, covered, rollupErr := r.GetAPIKeyUsageTrendWithRollups(ctx, startTime, endTime, granularity, limit); rollupErr == nil && covered {
 			return trend, nil
@@ -126,7 +140,7 @@ func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime,
 		ORDER BY date ASC, tokens DESC
 	`, dateFormat)
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit, startTime, endTime)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "api_key_usage_trend", query, startTime, endTime, limit, startTime, endTime)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +213,7 @@ func (r *usageLogRepository) getUserUsageTrendRaw(ctx context.Context, startTime
 		ORDER BY date, b.tokens DESC, b.user_id
 	`, buckets, dateFormat)
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "user_usage_trend", query, startTime, endTime, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +270,7 @@ func (r *usageLogRepository) getUserSpendingRankingRaw(ctx context.Context, star
 		ORDER BY ranked.actual_cost DESC, ranked.tokens DESC, ranked.user_id ASC
 	`
 
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "user_spending_ranking", query, startTime, endTime, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +313,7 @@ func usageStatsCacheTimeKeys(apiKeyID int64, start, end time.Time) (string, stri
 }
 
 func (r *usageLogRepository) queryTrendDataPoints(ctx context.Context, query string, args ...any) (results []TrendDataPoint, err error) {
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "usage_trend", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -962,7 +976,7 @@ func (r *usageLogRepository) getModelStatsWithParams(ctx context.Context, startT
 	}
 	query += fmt.Sprintf(" GROUP BY %s ORDER BY total_tokens DESC", modelExpr)
 
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "model_stats", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1068,7 +1082,7 @@ func (r *usageLogRepository) getGroupStatsWithTeamFilters(ctx context.Context, s
 	}
 	query += " GROUP BY ul.group_id, g.name ORDER BY total_tokens DESC"
 
-	rows, err := r.sql.QueryContext(ctx, query, args...)
+	rows, err := queryDashboardReportRows(ctx, r.sql, "group_stats", query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1256,7 +1270,13 @@ func resolveModelDimensionExpressionWithAlias(modelType, alias string) string {
 	}
 }
 
-func scanTrendRows(rows *sql.Rows) ([]TrendDataPoint, error) {
+type usageAggregateRows interface {
+	Next() bool
+	Scan(...any) error
+	Err() error
+}
+
+func scanTrendRows(rows usageAggregateRows) ([]TrendDataPoint, error) {
 	results := make([]TrendDataPoint, 0)
 	for rows.Next() {
 		var row TrendDataPoint
@@ -1281,7 +1301,7 @@ func scanTrendRows(rows *sql.Rows) ([]TrendDataPoint, error) {
 	return results, nil
 }
 
-func scanModelStatsRows(rows *sql.Rows) ([]ModelStat, error) {
+func scanModelStatsRows(rows usageAggregateRows) ([]ModelStat, error) {
 	results := make([]ModelStat, 0)
 	for rows.Next() {
 		var row ModelStat

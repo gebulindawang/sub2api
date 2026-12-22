@@ -138,6 +138,45 @@ func TestModelStatsTokenAggregatePostgres(t *testing.T) {
 	require.Empty(t, empty)
 }
 
+func TestModelStatsPreservesNegativeTokensAndDecimalCostsPostgres(t *testing.T) {
+	ctx, tx, start, end := dashboardRawAggregateFixture(t)
+	_, err := tx.ExecContext(ctx, `INSERT INTO usage_logs (
+		user_id, api_key_id, account_id, group_id, model, requested_model, upstream_model,
+		input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
+		total_cost, actual_cost, account_stats_cost, account_rate_multiplier, created_at
+	) VALUES (7, 17, 27, 37, 'negative', 'negative', 'negative', -7, 11, -3, 5,
+		-1.2345678901, -0.1111111111, -2.3456789012, 1.2345, $1)`, start.Add(4*time.Hour))
+	require.NoError(t, err)
+
+	repo := newUsageLogRepositoryWithSQL(nil, tx)
+	got, err := repo.GetModelStatsWithUsageFiltersBySource(ctx, start, end, UsageLogFilters{ExactWindow: true}, usagestats.ModelSourceRequested)
+	require.NoError(t, err)
+	var negative ModelStat
+	for _, stat := range got {
+		if stat.Model == "negative" {
+			negative = stat
+		}
+	}
+	require.Equal(t, "negative", negative.Model)
+	require.Equal(t, int64(6), negative.TotalTokens)
+
+	var differences int
+	err = tx.QueryRowContext(ctx, `WITH old AS (
+		SELECT COALESCE(NULLIF(TRIM(requested_model), ''), model) AS model,
+			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) AS total_tokens,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) AS account_cost
+		FROM usage_logs WHERE created_at >= $1 AND created_at < $2 GROUP BY 1
+	), candidate AS (
+		SELECT COALESCE(NULLIF(TRIM(requested_model), ''), model) AS model,
+			COALESCE(SUM(input_tokens)::numeric + SUM(output_tokens) + SUM(cache_creation_tokens) + SUM(cache_read_tokens), 0) AS total_tokens,
+			COALESCE(SUM(COALESCE(account_stats_cost, total_cost) * COALESCE(account_rate_multiplier, 1)), 0) AS account_cost
+		FROM usage_logs WHERE created_at >= $1 AND created_at < $2 GROUP BY 1
+	) SELECT COUNT(*) FROM ((SELECT * FROM old EXCEPT ALL SELECT * FROM candidate)
+		UNION ALL (SELECT * FROM candidate EXCEPT ALL SELECT * FROM old)) differences`, start, end).Scan(&differences)
+	require.NoError(t, err)
+	require.Zero(t, differences)
+}
+
 func TestUserUsageTrendUsesPerUserBucketsForSmallLimit(t *testing.T) {
 	db, mock, captured := newCapturingSQLMock(t)
 	repo := newUsageLogRepositoryWithSQL(nil, db)
