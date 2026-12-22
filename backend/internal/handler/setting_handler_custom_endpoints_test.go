@@ -5,6 +5,8 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,10 +77,11 @@ func TestFilterCustomEndpointsByRecharge(t *testing.T) {
 type customEndpointsSettingRepoStub struct {
 	service.SettingRepository
 	values map[string]string
+	err    error
 }
 
 func (r *customEndpointsSettingRepoStub) GetValue(_ context.Context, key string) (string, error) {
-	return r.values[key], nil
+	return r.values[key], r.err
 }
 
 type customEndpointsUserRepoStub struct {
@@ -96,6 +99,39 @@ func (r *customEndpointsUserRepoStub) GetByID(_ context.Context, id int64) (*ser
 
 func (r *customEndpointsUserRepoStub) GetUserAvatar(_ context.Context, _ int64) (*service.UserAvatar, error) {
 	return nil, nil
+}
+
+func TestSettingHandler_GetCustomEndpoints_SettingsLookup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	users := &customEndpointsUserRepoStub{users: map[int64]*service.User{7: {ID: 7, TotalRecharged: 500}}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"missing", service.ErrSettingNotFound, http.StatusOK},
+		{"wrapped missing", fmt.Errorf("load settings: %w", service.ErrSettingNotFound), http.StatusOK},
+		{"storage failure", errors.New("settings unavailable"), http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &customEndpointsSettingRepoStub{err: tc.err}
+			h := NewSettingHandler(service.NewSettingService(repo, &config.Config{}), "test")
+			h.SetUserService(service.NewUserService(users, nil, nil, nil))
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/user/custom-endpoints", nil)
+			c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 7})
+			h.GetCustomEndpoints(c)
+			require.Equal(t, tc.want, w.Code)
+			if tc.want == http.StatusOK {
+				var envelope struct {
+					Data json.RawMessage `json:"data"`
+				}
+				require.NoError(t, json.Unmarshal(w.Body.Bytes(), &envelope))
+				require.JSONEq(t, "[]", string(envelope.Data))
+			}
+		})
+	}
 }
 
 func TestSettingHandler_GetCustomEndpoints_SubsiteIsolation(t *testing.T) {

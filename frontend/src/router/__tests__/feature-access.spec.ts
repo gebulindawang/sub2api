@@ -1,6 +1,7 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routes } from '@/router/records'
 import { isRestrictedInSimpleMode } from '@/router/simpleMode'
+import { installNavigationGuards } from '@/router/guards'
 
 type NavigationGuard = (
   to: Record<string, any>,
@@ -17,6 +18,7 @@ const authStore = vi.hoisted(() => ({
   isAuthenticated: true,
   isAdmin: false,
   isAdminObserver: false,
+  isDelegatedAdmin: false,
   isSimpleMode: false,
   hasPendingAuthSession: false,
 }))
@@ -118,6 +120,7 @@ describe('feature route guard', () => {
     authStore.isAuthenticated = true
     authStore.isAdmin = false
     authStore.isAdminObserver = false
+    authStore.isDelegatedAdmin = false
     authStore.isSimpleMode = false
     appStore.publicSettingsLoaded = false
     appStore.publicSettingsNeedsRevalidate = false
@@ -137,6 +140,29 @@ describe('feature route guard', () => {
     authStore.isAdmin = true
     authStore.isAdminObserver = true
     const { navigation, next } = runGuard({ requiresAdmin: true }, '/admin/usage')
+    await navigation
+    expect(next).toHaveBeenCalledWith()
+  })
+
+  it.each([
+    ['/admin/upstream-monitor', true, undefined],
+    ['/admin/accounts/upstream-ops', true, '/admin/dashboard'],
+    ['/admin/settings', true, '/admin/dashboard'],
+    ['/keys', false, undefined],
+  ])('enforces delegated access for %s independently of navigation visibility', async (path, requiresAdmin, redirect) => {
+    authStore.isAdmin = true
+    authStore.isDelegatedAdmin = true
+    appStore.publicSettingsLoaded = true
+    const { navigation, next } = runGuard({ requiresAdmin }, path)
+    await navigation
+    expect(next.mock.calls).toEqual([redirect ? [redirect] : []])
+  })
+
+  it.each([false, true])('keeps the personal keys route reachable for simple-mode admins (delegated=%s)', async (delegated) => {
+    authStore.isAdmin = true
+    authStore.isDelegatedAdmin = delegated
+    authStore.isSimpleMode = true
+    const { navigation, next } = runGuard({ requiresAdmin: false }, '/keys')
     await navigation
     expect(next).toHaveBeenCalledWith()
   })
@@ -515,6 +541,134 @@ describe('feature route guard', () => {
       expect(next).not.toHaveBeenCalled()
 
       deferred.resolve({ subsite_enabled: true })
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+  })
+
+  describe('#378 channel status alias and admin channel boundaries', () => {
+    const recordFor = (path: string) => routes.find((route) => route.path === path)
+
+    async function createGuardedRouter() {
+      const actualRouter = await vi.importActual<typeof import('vue-router')>('vue-router')
+      const stubbedRoutes = routes.map((route) => {
+        if ('component' in route && route.component) {
+          return { ...route, component: { template: '<div />' } }
+        }
+        return route
+      })
+      const router = actualRouter.createRouter({
+        history: actualRouter.createMemoryHistory(),
+        routes: stubbedRoutes,
+      })
+      installNavigationGuards(router, false)
+      return router
+    }
+
+    it('registers the legacy /channel-status redirect to /monitor before the NotFound catch-all', () => {
+      const legacyIndex = routes.findIndex((route) => route.path === '/channel-status')
+      const notFoundIndex = routes.findIndex((route) => route.name === 'NotFound')
+      expect(legacyIndex).toBeGreaterThan(-1)
+      expect(legacyIndex).toBeLessThan(notFoundIndex)
+
+      const legacy = routes[legacyIndex] as { redirect?: unknown }
+      expect(legacy.redirect).toBeTypeOf('function')
+      const target = (legacy.redirect as (to: { query: Record<string, string>; hash: string }) => unknown)({
+        query: { monitor_view: 'v2' },
+        hash: '#openai',
+      })
+      expect(target).toEqual({ path: '/monitor', query: { monitor_view: 'v2' }, hash: '#openai' })
+    })
+
+    it('routes legacy /channel-status through the guard to /monitor for logged-in users', async () => {
+      authStore.isAuthenticated = true
+      const router = await createGuardedRouter()
+      await router.push('/channel-status?monitor_view=v2#openai')
+
+      expect(router.currentRoute.value.name).toBe('ChannelStatus')
+      expect(router.currentRoute.value.path).toBe('/monitor')
+      expect(router.currentRoute.value.query).toEqual({ monitor_view: 'v2' })
+      expect(router.currentRoute.value.hash).toBe('#openai')
+    })
+
+    it('redirects unauthenticated legacy /channel-status visitors to login with the /monitor target', async () => {
+      authStore.isAuthenticated = false
+      const router = await createGuardedRouter()
+      await router.push('/channel-status?monitor_view=v2')
+
+      expect(router.currentRoute.value.path).toBe('/login')
+      expect(router.currentRoute.value.query.redirect).toBe('/monitor?monitor_view=v2')
+    })
+
+    it('keeps /monitor reachable for logged-in users, simple-mode users, admins, and observers', async () => {
+      const monitorMeta = recordFor('/monitor')?.meta ?? {}
+      expect(monitorMeta.requiresAuth).toBe(true)
+      expect(monitorMeta.requiresAdmin).not.toBe(true)
+
+      const states = [
+        { admin: false, observer: false, delegated: false, simple: false },
+        { admin: false, observer: false, delegated: false, simple: true },
+        { admin: true, observer: false, delegated: true, simple: true },
+        { admin: true, observer: true, delegated: false, simple: false },
+      ]
+      for (const state of states) {
+        authStore.isAdmin = state.admin
+        authStore.isAdminObserver = state.observer
+        authStore.isDelegatedAdmin = state.delegated
+        authStore.isSimpleMode = state.simple
+        const { navigation, next } = runGuard({ ...monitorMeta }, '/monitor')
+        await navigation
+        expect(next).toHaveBeenCalledWith()
+      }
+    })
+
+    it.each(['/admin/channels/pricing', '/admin/channels/monitor'])('allows a delegated admin to open %s in standard and simple mode', async (path) => {
+      const meta = recordFor(path)?.meta ?? {}
+      expect(meta.requiresAdmin).toBe(true)
+      authStore.isAdmin = true
+      authStore.isDelegatedAdmin = true
+      for (const simple of [false, true]) {
+        authStore.isSimpleMode = simple
+        const { navigation, next } = runGuard({ ...meta }, path)
+        await navigation
+        expect(next).toHaveBeenCalledWith()
+      }
+    })
+
+    it.each(['/admin/channels/pricing', '/admin/channels/monitor', '/admin/channel-operations'])('redirects observers away from %s to usage', async (path) => {
+      authStore.isAdmin = true
+      authStore.isAdminObserver = true
+      const meta = recordFor(path)?.meta ?? {}
+      const { navigation, next } = runGuard({ ...meta }, path)
+      await navigation
+      expect(next).toHaveBeenCalledWith('/admin/usage')
+    })
+
+    it.each(['/admin/settings', '/admin/account-ops', '/admin/account-ops/channels'])('keeps %s closed to delegated admins', async (path) => {
+      authStore.isAdmin = true
+      authStore.isDelegatedAdmin = true
+      const meta = recordFor(path)?.meta ?? {}
+      expect(meta.requiresAdmin).toBe(true)
+      for (const simple of [false, true]) {
+        authStore.isSimpleMode = simple
+        const { navigation, next } = runGuard({ ...meta }, path)
+        await navigation
+        expect(next).toHaveBeenCalledWith('/admin/dashboard')
+      }
+    })
+
+    it('keeps /admin/settings reachable for the primary admin', async () => {
+      authStore.isAdmin = true
+      const { navigation, next } = runGuard({ ...(recordFor('/admin/settings')?.meta ?? {}) }, '/admin/settings')
+      await navigation
+      expect(next).toHaveBeenCalledWith()
+    })
+
+    it.each(['/monitor', '/available-channels', '/admin/channels/pricing', '/admin/channels/monitor'])('allows a simple-mode delegated admin to open %s', async (path) => {
+      authStore.isAdmin = true
+      authStore.isDelegatedAdmin = true
+      authStore.isSimpleMode = true
+      const { navigation, next } = runGuard({ ...(recordFor(path)?.meta ?? {}) }, path)
       await navigation
       expect(next).toHaveBeenCalledWith()
     })

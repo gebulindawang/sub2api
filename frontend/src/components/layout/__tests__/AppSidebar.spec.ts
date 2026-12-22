@@ -1027,6 +1027,12 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
       expect(menu.find('[data-to="/admin/settings"]').exists()).toBe(false)
       expect(menu.find('[data-to="/admin/orders/plans"]').exists()).toBe(false)
       expect(menu.find('[data-to="/admin/crypto"]').exists()).toBe(false)
+
+      await router.push('/keys')
+      await flushPromises()
+      expect(menu.get('[data-value="#admin-personal"]').attributes('data-expanded')).toBe('true')
+      expect(menu.find('[data-to="/keys"]').exists()).toBe(true)
+      expect(menu.find('[data-to="/profile"]').exists()).toBe(true)
     } finally {
       wrapper.unmount()
       sidebarAuthState.isDelegatedAdmin = false
@@ -1044,6 +1050,28 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     expect(entries.map((el) => el.attributes('data-to'))).toEqual(['/admin/usage'])
     expect(wrapper.find('[data-type="trigger"]').exists()).toBe(false)
     wrapper.unmount()
+  })
+
+  it.each([
+    { role: 'admin', id: 1, keys: true, settings: true },
+    { role: 'admin', id: 2, keys: true, settings: false },
+    { role: 'observer', id: 2, keys: false, settings: false },
+  ])('shows the simple-mode keys link for $role $id only as permitted', async ({ role, id, keys, settings }) => {
+    sidebarAuthState.user = { id, role }
+    sidebarAuthState.isSimpleMode = true
+    sidebarAuthState.isDelegatedAdmin = role === 'admin' && id !== 1
+    sidebarAuthState.isAdminObserver = role === 'observer'
+    const { wrapper } = mountSidebar('/admin/usage')
+    try {
+      await flushPromises()
+      const menu = wrapper.findAll('[data-testid="nav-menu"]')[0]
+      expect(menu.find('[data-to="/keys"]').exists()).toBe(keys)
+      expect(menu.find('[data-to="/admin/settings"]').exists()).toBe(settings)
+      expect(menu.find('[data-value="#admin-personal"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      sidebarAuthState.isDelegatedAdmin = false
+    }
   })
 
   it('respects feature flags inside Admin collapsible modules (payment, affiliate, riskControl)', async () => {
@@ -1306,5 +1334,170 @@ describe('AppSidebar in-place collapsible admin navigation', () => {
     // Dark mode preserves matte-carbon elevated pill and highlighted icon
     expect(componentSource).toContain("html.dark .console-sidebar [data-slot='link'][aria-current='page']")
     expect(componentSource).toContain('box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.055), inset 0 0 0 1px rgb(255 255 255 / 0.05);')
+  })
+})
+
+describe('AppSidebar channel discoverability (#378)', () => {
+  const setDelegatedAdmin = (simpleMode: boolean) => {
+    sidebarAuthState.user = { id: 2, role: 'admin', email: 'admin2@example.test', username: 'Admin2' }
+    sidebarAuthState.isAdmin = true
+    sidebarAuthState.isAdminObserver = false
+    sidebarAuthState.isDelegatedAdmin = true
+    sidebarAuthState.isSubsiteUser = false
+    sidebarAuthState.isSimpleMode = simpleMode
+  }
+
+  const setChannelSettings = (overrides: Record<string, unknown> = {}) => {
+    sidebarAppState.cachedPublicSettings = {
+      model_plaza_enabled: true,
+      available_channels_enabled: true,
+      channel_monitor_enabled: true,
+      custom_menu_items: [],
+      ...overrides,
+    }
+  }
+
+  beforeEach(() => {
+    sidebarAppState.sidebarCollapsed = false
+    sidebarAppState.subsiteId = 0
+    sidebarAppState.docUrl = ''
+    sidebarAppState.backendModeEnabled = false
+    sidebarAppState.publicSettingsLoaded = true
+    setChannelSettings()
+    setDelegatedAdmin(false)
+    sidebarAdminSettingsState.paymentEnabled = true
+    sidebarAdminSettingsState.opsMonitoringEnabled = true
+    sidebarAdminSettingsState.customMenuItems = []
+    sidebarTeamsState.pendingInvitesCount = 0
+    sidebarTicketState.unreadAdmin = 0
+    sidebarTicketState.unreadUser = 0
+    sidebarTicketState.errorAdmin = false
+    sidebarTicketState.errorUser = false
+  })
+
+  it('keeps all four channel entries visible for a delegated admin in standard mode', async () => {
+    const { wrapper } = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    const menu = wrapper.findAll('[data-testid="nav-menu"]')[0]
+
+    await menu.get('[data-value="#admin-personal"]').trigger('click')
+    await flushPromises()
+    expect(menu.get('[data-to="/monitor"]').attributes('data-label')).toBe('nav.channelStatus')
+    expect(menu.get('[data-to="/available-channels"]').attributes('data-label')).toBe('nav.availableChannels')
+
+    await menu.get('[data-value="/admin/ops-center"]').trigger('click')
+    await flushPromises()
+    expect(menu.get('[data-to="/admin/channels/pricing"]').attributes('data-label')).toBe('nav.channelPricing')
+    expect(menu.get('[data-to="/admin/channels/monitor"]').attributes('data-label')).toBe('nav.channelMonitor')
+    expect(menu.find('[data-to="/admin/settings"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/account-ops"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/account-ops/channels"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('exposes clear simple-mode channel links for a delegated admin without privileged entries', async () => {
+    setDelegatedAdmin(true)
+    const { wrapper } = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    const menu = wrapper.findAll('[data-testid="nav-menu"]')[0]
+
+    expect(menu.get('[data-to="/monitor"]').attributes('data-label')).toBe('nav.channelStatus')
+    expect(menu.get('[data-to="/available-channels"]').attributes('data-label')).toBe('nav.availableChannels')
+    expect(menu.get('[data-to="/admin/channels/pricing"]').attributes('data-label')).toBe('nav.channelPricing')
+    expect(menu.get('[data-to="/admin/channels/monitor"]').attributes('data-label')).toBe('nav.channelMonitor')
+    expect(menu.find('[data-to="/keys"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/settings"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/account-ops"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/account-ops/channels"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/accounts/upstream-ops"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/users"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('applies existing feature gates to simple-mode channel links', async () => {
+    setDelegatedAdmin(true)
+
+    setChannelSettings({ available_channels_enabled: undefined, channel_monitor_enabled: undefined })
+    const defaults = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    let menu = defaults.wrapper.findAll('[data-testid="nav-menu"]')[0]
+    expect(menu.find('[data-to="/available-channels"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/monitor"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/channels/monitor"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/channels/pricing"]').exists()).toBe(true)
+    defaults.wrapper.unmount()
+
+    setChannelSettings({ available_channels_enabled: true, channel_monitor_enabled: false })
+    const monitorOff = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    menu = monitorOff.wrapper.findAll('[data-testid="nav-menu"]')[0]
+    expect(menu.find('[data-to="/available-channels"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/channels/pricing"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/monitor"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/admin/channels/monitor"]').exists()).toBe(false)
+    monitorOff.wrapper.unmount()
+  })
+
+  it('applies the same channel feature gates in standard mode', async () => {
+    setChannelSettings({ available_channels_enabled: false, channel_monitor_enabled: false })
+    const { wrapper } = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    const menu = wrapper.findAll('[data-testid="nav-menu"]')[0]
+
+    await menu.get('[data-value="#admin-personal"]').trigger('click')
+    await flushPromises()
+    expect(menu.find('[data-to="/available-channels"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/monitor"]').exists()).toBe(false)
+
+    await menu.get('[data-value="/admin/ops-center"]').trigger('click')
+    await flushPromises()
+    expect(menu.find('[data-to="/admin/channels/pricing"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/channels/monitor"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps observers limited to usage in both standard and simple modes', async () => {
+    sidebarAuthState.user = { id: 3, role: 'observer' }
+    sidebarAuthState.isAdmin = true
+    sidebarAuthState.isAdminObserver = true
+    sidebarAuthState.isDelegatedAdmin = false
+    for (const simple of [false, true]) {
+      sidebarAuthState.isSimpleMode = simple
+      const { wrapper } = mountSidebar('/admin/usage')
+      await flushPromises()
+      const entries = wrapper.findAll('[data-testid="nav-menu"]')[0].findAll('.nav-entry')
+      expect(entries.map((el) => el.attributes('data-to'))).toEqual(['/admin/usage'])
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps supervisor settings out of delegated simple mode while the primary admin still sees it', async () => {
+    setDelegatedAdmin(true)
+    const delegated = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    expect(delegated.wrapper.findAll('[data-testid="nav-menu"]')[0].find('[data-to="/admin/settings"]').exists()).toBe(false)
+    delegated.wrapper.unmount()
+
+    sidebarAuthState.user = { id: 1, role: 'admin' }
+    sidebarAuthState.isDelegatedAdmin = false
+    const primary = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    const menu = primary.wrapper.findAll('[data-testid="nav-menu"]')[0]
+    expect(menu.find('[data-to="/admin/settings"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/monitor"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/channels/pricing"]').exists()).toBe(true)
+    expect(menu.find('[data-to="/admin/account-ops"]').exists()).toBe(false)
+    primary.wrapper.unmount()
+  })
+
+  it('keeps /available-channels hidden for tenant-isolated admins even when enabled', async () => {
+    setDelegatedAdmin(true)
+    sidebarAuthState.isSubsiteUser = true
+    const { wrapper } = mountSidebar('/admin/dashboard')
+    await flushPromises()
+    const menu = wrapper.findAll('[data-testid="nav-menu"]')[0]
+    expect(menu.find('[data-to="/available-channels"]').exists()).toBe(false)
+    expect(menu.find('[data-to="/monitor"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 })

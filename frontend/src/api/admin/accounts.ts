@@ -674,9 +674,9 @@ export async function getBatchCacheStats(
       validateStatus: (status) => (status >= 200 && status < 300) || status === 304
     }
   )
-  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || options?.etag || null
+  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || null
   if (response.status === 304) {
-    return { data: null, etag: nextEtag, notModified: true }
+    return { data: null, etag: nextEtag ?? options?.etag ?? null, notModified: true }
   }
   return { data: response.data, etag: nextEtag, notModified: false }
 }
@@ -709,9 +709,9 @@ export async function getGroupCacheSummary(
       validateStatus: (status) => (status >= 200 && status < 300) || status === 304
     }
   )
-  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || options?.etag || null
+  const nextEtag = (response.headers?.etag as string | undefined) || (response.headers?.ETag as string | undefined) || null
   if (response.status === 304) {
-    return { data: null, etag: nextEtag, notModified: true }
+    return { data: null, etag: nextEtag ?? options?.etag ?? null, notModified: true }
   }
   return { data: response.data, etag: nextEtag, notModified: false }
 }

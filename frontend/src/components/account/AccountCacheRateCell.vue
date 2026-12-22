@@ -9,11 +9,11 @@
       <USkeleton class="h-2.5 w-20" />
     </div>
 
-    <div v-else-if="error && !stats" class="text-xs text-error" data-testid="cache-rate-error">
+    <div v-else-if="error" class="text-xs text-error" data-testid="cache-rate-error">
       {{ error }}
     </div>
 
-    <div v-else-if="hasActivity && stats" class="space-y-1" data-testid="cache-rate-active">
+    <div v-else-if="stats && stats.requests > 0" class="space-y-1" data-testid="cache-rate-active">
       <div class="flex items-center justify-between gap-1.5">
         <span
           class="inline-flex items-center gap-1 font-mono text-[13px] leading-none font-semibold tabular-nums tracking-tight"
@@ -78,6 +78,7 @@
       </div>
 
       <div
+        v-if="cacheRatio != null"
         class="h-1 w-full overflow-hidden rounded-full bg-gray-200/80 dark:bg-white/[0.08]"
         role="progressbar"
         :aria-valuenow="percentRounded"
@@ -103,10 +104,14 @@
       </div>
     </div>
 
-    <div v-else class="flex items-center gap-1.5 text-xs text-dimmed" data-testid="cache-rate-idle">
+    <div v-else-if="stats?.requests === 0" class="flex items-center gap-1.5 text-xs text-dimmed" data-testid="cache-rate-idle">
       <span class="font-mono">—</span>
       <span class="text-[11px]">{{ t('admin.accounts.cacheRate.noTraffic', { window: windowShortLabel }) }}</span>
     </div>
+
+    <span v-else-if="!loading" class="text-xs text-dimmed" data-testid="cache-rate-unavailable">
+      {{ t('common.notAvailable') }}
+    </span>
   </div>
 </template>
 
@@ -149,7 +154,6 @@ const showSkeleton = useDelayedLoading(toRef(props, 'loading'), {
   hasData
 })
 
-const hasActivity = computed(() => (props.stats?.requests ?? 0) > 0 && props.stats?.cache_rate != null)
 const cacheRatio = computed(() => {
   const raw = props.stats?.cache_rate
   if (raw == null || !Number.isFinite(raw)) return null
@@ -197,14 +201,14 @@ const barWidth = computed(() => {
 })
 
 const rateTone = computed(() => {
-  if (isLowSample.value) {
+  if (isLowSample.value || cacheRatio.value == null) {
     return {
       valueClass: 'text-default',
       plainTextClass: 'text-default',
       barClass: 'bg-slate-400 dark:bg-slate-500'
     }
   }
-  const ratio = cacheRatio.value ?? 0
+  const ratio = cacheRatio.value
   if (ratio >= WARN_CACHE_THRESHOLD) {
     return {
       valueClass: 'text-emerald-600 dark:text-emerald-400',

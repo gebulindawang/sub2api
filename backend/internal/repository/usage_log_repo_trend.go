@@ -157,6 +157,32 @@ func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime,
 // GetUserUsageTrend returns usage trend data grouped by user and date
 func (r *usageLogRepository) getUserUsageTrendRaw(ctx context.Context, startTime, endTime time.Time, granularity string, limit int) (results []UserUsageTrendPoint, err error) {
 	dateFormat := safeDateFormat(granularity)
+	bucketColumns := fmt.Sprintf(`
+		DATE_TRUNC('%s', u.created_at::timestamp) AS bucket,
+		COUNT(*) AS requests,
+		SUM(u.input_tokens::bigint + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens) AS tokens,
+		SUM(u.total_cost) AS cost, SUM(u.actual_cost) AS actual_cost
+	`, usageGranularityKey(granularity))
+	var buckets string
+	if limit > 0 && limit <= 12 {
+		buckets = fmt.Sprintf(`
+			SELECT t.user_id, b.bucket, b.requests, b.tokens, b.cost, b.actual_cost
+			FROM top_users t
+			CROSS JOIN LATERAL (
+				SELECT %s
+				FROM usage_logs u
+				WHERE u.user_id = t.user_id AND u.created_at >= $1 AND u.created_at < $2
+				GROUP BY bucket
+			) b
+		`, bucketColumns)
+	} else {
+		buckets = fmt.Sprintf(`
+			SELECT u.user_id, %s
+			FROM usage_logs u JOIN top_users USING (user_id)
+			WHERE u.created_at >= $1 AND u.created_at < $2
+			GROUP BY bucket, u.user_id
+		`, bucketColumns)
+	}
 
 	query := fmt.Sprintf(`
 		WITH top_users AS (
@@ -166,20 +192,12 @@ func (r *usageLogRepository) getUserUsageTrendRaw(ctx context.Context, startTime
 			GROUP BY user_id
 			ORDER BY SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens) DESC, user_id
 			LIMIT $3
-		), buckets AS (
-			SELECT DATE_TRUNC('%s', u.created_at::timestamp) AS bucket, u.user_id,
-				COUNT(*) AS requests,
-				SUM(u.input_tokens::bigint + u.output_tokens + u.cache_creation_tokens + u.cache_read_tokens) AS tokens,
-				SUM(u.total_cost) AS cost, SUM(u.actual_cost) AS actual_cost
-			FROM usage_logs u JOIN top_users USING (user_id)
-			WHERE u.created_at >= $1 AND u.created_at < $2
-			GROUP BY bucket, u.user_id
-		)
+		), buckets AS (%s)
 		SELECT TO_CHAR(b.bucket, '%s') AS date, b.user_id, COALESCE(us.email, ''), COALESCE(us.username, ''),
 			b.requests, b.tokens, b.cost, b.actual_cost
 		FROM buckets b LEFT JOIN users us ON b.user_id = us.id
 		ORDER BY date, b.tokens DESC, b.user_id
-	`, usageGranularityKey(granularity), dateFormat)
+	`, buckets, dateFormat)
 
 	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime, limit)
 	if err != nil {
@@ -927,7 +945,7 @@ func (r *usageLogRepository) getModelStatsWithParams(ctx context.Context, startT
 			COALESCE(SUM(output_tokens), 0) as output_tokens,
 			COALESCE(SUM(cache_creation_tokens), 0) as cache_creation_tokens,
 			COALESCE(SUM(cache_read_tokens), 0) as cache_read_tokens,
-			COALESCE(SUM(input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens), 0) as total_tokens,
+			COALESCE(SUM(input_tokens)::numeric + SUM(output_tokens) + SUM(cache_creation_tokens) + SUM(cache_read_tokens), 0) as total_tokens,
 			COALESCE(SUM(total_cost), 0) as cost,
 			COALESCE(SUM(actual_cost), 0) as actual_cost,
 			%s

@@ -41,12 +41,10 @@
         <div class="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
           <div v-for="i in 4" :key="i" class="h-16 animate-pulse motion-reduce:animate-none rounded-xl bg-default ring-1 ring-default" />
         </div>
-        <div class="h-72 animate-pulse motion-reduce:animate-none rounded-xl bg-default ring-1 ring-default" />
-        <div class="h-64 animate-pulse motion-reduce:animate-none rounded-xl bg-default ring-1 ring-default" />
       </div>
 
       <UAlert
-        v-else-if="dashboardError && !stats"
+        v-else-if="dashboardError && !loading && !stats"
         role="alert"
         color="error"
         variant="subtle"
@@ -55,14 +53,14 @@
         :title="t('admin.dashboard.failedToLoad')"
       >
         <template #actions>
-          <UButton color="neutral" variant="outline" size="sm" @click="onRefresh">
+          <UButton color="neutral" variant="outline" size="sm" @click="loadDashboardOverview(true)">
             {{ t('common.refresh') }}
           </UButton>
         </template>
       </UAlert>
 
       <template v-else-if="stats">
-        <ReportStatus :failed="dashboardError" :loading="loading" stale @retry="loadDashboardOverview(false, true)" />
+        <ReportStatus data-testid="admin-dashboard-overview-status" :failed="dashboardError" :loading="loading" stale @retry="loadDashboardOverview(true)" />
         <!-- Active selected range indicator so mobile & desktop immediately reflect range switches above the fold -->
         <div
           v-if="rangeSelected"
@@ -167,7 +165,7 @@
                 aria-hidden="true"
               />
               <template v-else-if="rangeSelected">
-                {{ chartsError ? '-' : formatNumber(rangeSummary.requests) }}
+                {{ rangeSummary ? formatNumber(rangeSummary.requests) : '-' }}
               </template>
               <template v-else>
                 {{ formatNumber(stats.today_requests) }}
@@ -208,7 +206,7 @@
                 aria-hidden="true"
               />
               <template v-else-if="rangeSelected">
-                {{ chartsError ? '-' : formatTokens(rangeSummary.total_tokens) }}
+                {{ rangeSummary ? formatTokens(rangeSummary.total_tokens) : '-' }}
               </template>
               <template v-else>
                 {{ formatTokens(stats.today_tokens) }}
@@ -218,12 +216,14 @@
               <UBadge color="primary" variant="subtle" size="xs">{{ selectedRangeShortLabel }}</UBadge>
             </template>
             <template #sub>
-              <div v-if="rangeSelected && (rangeKpiLoading || chartsError)" class="text-dimmed">-</div>
-              <div v-else-if="rangeSelected" class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.actual') }} <span class="font-medium text-highlighted">${{ formatCost(rangeSummary.actual_cost) }}</span></span>
-                <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.accountCost') }} <span class="font-medium text-toned">${{ formatCost(rangeSummary.account_cost) }}</span></span>
-                <span class="inline-flex items-baseline gap-1 text-dimmed">{{ t('admin.dashboard.standard') }} ${{ formatCost(rangeSummary.cost) }}</span>
-              </div>
+              <template v-if="rangeSelected">
+                <div v-if="rangeSummary" class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                  <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.actual') }} <span class="font-medium text-highlighted">${{ formatCost(rangeSummary.actual_cost) }}</span></span>
+                  <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.accountCost') }} <span class="font-medium text-toned">{{ rangeSummary.account_cost === undefined ? '-' : '$' + formatCost(rangeSummary.account_cost) }}</span></span>
+                  <span class="inline-flex items-baseline gap-1 text-dimmed">{{ t('admin.dashboard.standard') }} ${{ formatCost(rangeSummary.cost) }}</span>
+                </div>
+                <div v-else class="text-dimmed">-</div>
+              </template>
               <div v-else class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                 <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.actual') }} <span class="font-medium text-highlighted">${{ formatCost(stats.today_actual_cost) }}</span></span>
                 <span class="inline-flex items-baseline gap-1">{{ t('admin.dashboard.accountCost') }} <span class="font-medium text-toned">${{ formatCost(stats.today_account_cost) }}</span></span>
@@ -319,7 +319,7 @@
                 color="neutral"
                 variant="outline"
                 trailing-icon="i-lucide-external-link"
-                to="/admin/accounts/upstream-ops"
+                to="/admin/upstream-monitor"
                 data-testid="admin-dashboard-upstream-monitor-btn"
               >
                 {{ t('admin.dashboard.upstreamBalance.viewMonitor') }}
@@ -369,7 +369,7 @@
             </RouterLink>
             <RouterLink
               v-if="upstreamOverview.open_alerts > 0"
-              to="/admin/accounts/upstream-ops"
+              to="/admin/upstream-monitor"
               class="inline-flex"
             >
               <UBadge color="error" variant="subtle" size="xs" class="tabular-nums">
@@ -378,7 +378,7 @@
             </RouterLink>
             <RouterLink
               v-if="upstreamOverview.rate_changes_24h > 0"
-              to="/admin/accounts/upstream-ops"
+              to="/admin/upstream-monitor"
               class="inline-flex"
             >
               <UBadge color="warning" variant="subtle" size="xs" class="tabular-nums">
@@ -390,59 +390,94 @@
 
       </template>
 
-      <ReportStatus v-if="hasChartsData" :failed="chartsError" :loading="chartsLoading" stale @retry="loadDashboardCharts(false, true)" />
-      <ReportStatus v-if="hasUserTrendData" :failed="userTrendError" :loading="userTrendLoading" stale @retry="loadUsersTrend(false, true)" />
-      <ReportStatus v-if="hasRankingData" :failed="rankingError" :loading="rankingLoading" stale @retry="loadUserSpendingRanking(false, true)" />
       <!-- Charts: trend first (HomeChart), then the model table, then the per-user trend -->
       <DashboardChartCard
         class="admin-trend-card"
         :title="t('admin.dashboard.tokenUsageTrend')"
-        :value="showChartsLoading || chartsError ? '-' : formatTokens(trendTotalTokens)"
+        :value="trendData ? formatTokens(trendTotalTokens) : '-'"
       >
         <template #subtitle>
           <span class="tabular-nums">{{ formattedSelectedRange }}</span>
         </template>
         <div class="admin-chart-body px-2 pb-2 pt-4 sm:px-4">
-          <p v-if="chartsError && !hasChartsData" role="alert" class="py-12 text-center text-sm text-muted">
-            {{ t('admin.dashboard.failedToLoad') }}
-          </p>
-          <TokenUsageTrend v-else bare :trend-data="trendData" :loading="showChartsLoading" />
+          <ReportStatus
+            v-if="trendFailed || (trendData && trendLoading)"
+            data-testid="admin-dashboard-trend-status"
+            :failed="trendFailed"
+            :loading="trendLoading"
+            :stale="Boolean(trendData)"
+            :message="t('admin.dashboard.failedToLoad')"
+            @retry="loadTokenTrend(true)"
+          />
+          <TokenUsageTrend v-if="trendData || trendLoading" bare :trend-data="trendData ?? []" :loading="trendLoading && !trendData" />
         </div>
       </DashboardChartCard>
 
       <ModelDistributionChart
         class="admin-model-card"
-        :model-stats="modelStats"
+        :model-stats="modelStats ?? []"
         :enable-ranking-view="true"
-        :ranking-items="rankingItems"
-        :ranking-total-actual-cost="rankingTotalActualCost"
-        :ranking-total-requests="rankingTotalRequests"
-        :ranking-total-tokens="rankingTotalTokens"
-        :loading="showChartsLoading"
-        :model-stats-error="chartsError && !hasChartsData"
-        :ranking-loading="showRankingLoading"
-        :ranking-error="rankingError && !hasRankingData"
+        :ranking-items="ranking?.ranking"
+        :ranking-total-actual-cost="ranking?.total_actual_cost"
+        :ranking-total-requests="ranking?.total_requests"
+        :ranking-total-tokens="ranking?.total_tokens"
+        :loading="modelsLoading && !modelStats"
+        :model-stats-error="modelsFailed && !modelStats"
+        :ranking-loading="rankingLoading && !ranking"
+        :ranking-error="rankingFailed && !ranking"
+        :ranking-ready="ranking !== undefined"
         :start-date="startDate"
         :end-date="endDate"
+        @view-change="onDistributionViewChange"
         @ranking-click="goToUserUsage"
-      />
+      >
+        <template #report-status="{ view }">
+          <ReportStatus
+            v-if="view === 'model_distribution' && (modelsFailed || (modelStats && modelsLoading))"
+            data-testid="admin-dashboard-model-status"
+            :failed="modelsFailed"
+            :loading="modelsLoading"
+            :stale="Boolean(modelStats)"
+            :message="t('admin.dashboard.failedToLoad')"
+            @retry="loadModels(true)"
+          />
+          <ReportStatus
+            v-else-if="view === 'spending_ranking' && (rankingFailed || (ranking && rankingLoading))"
+            data-testid="admin-dashboard-ranking-status"
+            :failed="rankingFailed"
+            :loading="rankingLoading"
+            :stale="Boolean(ranking)"
+            :message="t('admin.dashboard.failedToLoad')"
+            @retry="loadUserSpendingRanking(true)"
+          />
+        </template>
+      </ModelDistributionChart>
 
       <!-- User Usage Trend (Top 12) -->
       <DashboardChartCard
+        data-testid="admin-dashboard-user-trend"
         :title="`${t('admin.dashboard.recentUsage')} (Top 12)`"
-        :value="showUserTrendLoading || userTrendError ? '-' : formatTokens(userTrendTotalTokens)"
+        :value="userTrend ? formatTokens(userTrendTotalTokens) : '-'"
       >
         <template #subtitle>
           <span class="tabular-nums">{{ formattedSelectedRange }}</span>
         </template>
-        <div class="h-64 px-2 pb-2 pt-4 sm:px-4">
-          <div v-if="showUserTrendLoading" class="h-full w-full animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default" role="status" :aria-label="t('common.loading')"></div>
-          <p v-else-if="userTrendError && !hasUserTrendData" role="alert" class="flex h-full items-center justify-center text-sm text-muted">
-            {{ t('admin.dashboard.failedToLoad') }}
-          </p>
-          <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
-          <div v-else class="flex h-full items-center justify-center text-sm text-muted">
-            {{ t('admin.dashboard.noDataAvailable') }}
+        <div class="px-2 pb-2 pt-4 sm:px-4">
+          <ReportStatus
+            v-if="userTrendFailed || (userTrend && userTrendLoading)"
+            data-testid="admin-dashboard-user-trend-status"
+            :failed="userTrendFailed"
+            :loading="userTrendLoading"
+            :stale="Boolean(userTrend)"
+            :message="t('admin.dashboard.failedToLoad')"
+            @retry="loadUsersTrend(true)"
+          />
+          <div v-if="userTrend || userTrendLoading" class="h-60">
+            <div v-if="userTrendLoading && !userTrend" class="h-full w-full animate-pulse motion-reduce:animate-none rounded-lg bg-elevated/60 ring ring-default" role="status" :aria-label="t('common.loading')"></div>
+            <Line v-else-if="userTrendChartData" :data="userTrendChartData" :options="lineOptions" />
+            <div v-else class="flex h-full items-center justify-center text-sm text-muted">
+              {{ t('admin.dashboard.noDataAvailable') }}
+            </div>
           </div>
         </div>
       </DashboardChartCard>
@@ -451,7 +486,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, shallowRef, computed, watch, onMounted, onUnmounted, onScopeDispose } from 'vue'
 import ReportStatus from '@/components/common/ReportStatus.vue'
 import { isReportCanceled, lastDayRange } from '@/utils/adminReport'
 import { useI18n } from 'vue-i18n'
@@ -459,11 +494,10 @@ import { RouterLink, useRouter } from 'vue-router'
 
 const { t } = useI18n()
 import { adminAPI } from '@/api/admin'
+import type { DashboardSnapshotV2Response } from '@/api/admin/dashboard'
 import { getOverview as getUpstreamMonitorOverview, type UpstreamMonitorOverview } from '@/api/admin/upstreamMonitor'
 import type {
   DashboardStats,
-  TrendDataPoint,
-  ModelStat,
   UserUsageTrendPoint,
   UserSpendingRankingItem
 } from '@/types'
@@ -480,6 +514,7 @@ import { chartTooltipStyle, useChartTheme } from '@/components/charts/chartTheme
 import { useAuthStore } from '@/stores/auth'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
 import { useTicketNotificationStore } from '@/stores/ticketNotifications'
+import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
 import { getViewCache, getViewCacheGeneration, isViewCacheGenerationCurrent, setViewCache } from '@/utils/viewCache'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
 
@@ -514,16 +549,6 @@ const { canUseBatchImage, refreshBatchImageAccess } = useBatchImageAccess()
 interface AdminDashboardCache {
   stats: DashboardStats
   upstreamOverview?: UpstreamMonitorOverview | null
-  trend?: TrendDataPoint[]
-  models?: ModelStat[]
-  userTrend?: UserUsageTrendPoint[]
-  ranking?: {
-    items: UserSpendingRankingItem[]
-    total_actual_cost: number
-    total_requests: number
-    total_tokens: number
-  }
-  rangeKey?: string
 }
 
 const DASHBOARD_CACHE_KEY = 'admin:dashboard:init'
@@ -536,12 +561,10 @@ const startDate = ref(defaultRange.start)
 const endDate = ref(defaultRange.end)
 const rangeSelected = ref(false)
 const selectedPreset = ref<string | null>('last24Hours')
-const defaultRangeKey = `${defaultRange.start}|${defaultRange.end}|hour`
+const rangeKey = () => `${startDate.value}|${endDate.value}`
+const trendRangeKey = () => `${rangeKey()}|${granularity.value}`
 
 const cachedDashboard = getViewCache<AdminDashboardCache>(DASHBOARD_CACHE_KEY)
-const cachedRangeMatches = Boolean(
-  cachedDashboard && (!cachedDashboard.rangeKey || cachedDashboard.rangeKey === defaultRangeKey)
-)
 
 const stats = ref<DashboardStats | null>(cachedDashboard?.stats ?? null)
 const upstreamOverview = ref<UpstreamMonitorOverview | null>(
@@ -559,22 +582,18 @@ const showUpstreamBalanceCard = computed(() => {
     ov.rate_changes_24h > 0
   )
 })
-const manualRefreshing = ref(false)
+const upstreamRefreshing = ref(false)
 const loading = ref(false)
 const dashboardError = ref(false)
-const chartsLoading = ref(false)
-const chartsError = ref(false)
-const userTrendLoading = ref(false)
-const userTrendError = ref(false)
-const rankingLoading = ref(false)
-const rankingError = ref(false)
+const rankingVisible = ref(false)
+const rankingNeedsRefresh = ref(false)
 
+const chartsLoading = computed(() => trendLoading.value || modelsLoading.value)
 const isDashboardRefreshing = computed(
-  () => manualRefreshing.value || loading.value || chartsLoading.value || userTrendLoading.value || rankingLoading.value
+  () => upstreamRefreshing.value || loading.value || chartsLoading.value || userTrendLoading.value ||
+    (rankingVisible.value && rankingLoading.value)
 )
-// Only show pulse placeholders when switching to a new range without data yet;
-// manual refresh keeps the current range numbers visible until fresh values land.
-const rangeKpiLoading = computed(() => chartsLoading.value && !hasChartsData.value)
+const rangeKpiLoading = computed(() => chartsLoading.value && !rangeSummary.value)
 
 const PRESET_LABEL_KEYS: Record<string, string> = {
   today: 'dates.today',
@@ -610,71 +629,135 @@ const selectedRangeShortLabel = computed(() => {
   return `${formatCompactDate(startDate.value)}-${formatCompactDate(endDate.value)}`
 })
 
-// Chart data
-const trendData = ref<TrendDataPoint[]>(cachedRangeMatches ? (cachedDashboard?.trend ?? []) : [])
-const modelStats = ref<ModelStat[]>(cachedRangeMatches ? (cachedDashboard?.models ?? []) : [])
-const userTrend = ref<UserUsageTrendPoint[]>(cachedRangeMatches ? (cachedDashboard?.userTrend ?? []) : [])
-const rankingItems = ref<UserSpendingRankingItem[]>(cachedRangeMatches ? (cachedDashboard?.ranking?.items ?? []) : [])
-const rankingTotalActualCost = ref(cachedRangeMatches ? (cachedDashboard?.ranking?.total_actual_cost ?? 0) : 0)
-const rankingTotalRequests = ref(cachedRangeMatches ? (cachedDashboard?.ranking?.total_requests ?? 0) : 0)
-const rankingTotalTokens = ref(cachedRangeMatches ? (cachedDashboard?.ranking?.total_tokens ?? 0) : 0)
-const hasChartsData = ref(Boolean(cachedRangeMatches && cachedDashboard?.trend !== undefined && cachedDashboard?.models !== undefined))
-const hasUserTrendData = ref(Boolean(cachedRangeMatches && cachedDashboard?.userTrend !== undefined))
-const hasRankingData = ref(Boolean(cachedRangeMatches && cachedDashboard?.ranking !== undefined))
-
 const showInitialSkeleton = useDelayedLoading(loading, {
   delayMs: 180,
   hasData: () => Boolean(stats.value)
 })
-const showChartsLoading = computed(() => chartsLoading.value && !hasChartsData.value)
-const showUserTrendLoading = computed(() => userTrendLoading.value && !hasUserTrendData.value)
-const showRankingLoading = computed(() => rankingLoading.value && !hasRankingData.value)
-const reports = new Map<string, AbortController>()
-function startReport(key: string) {
-  reports.get(key)?.abort()
-  const request = new AbortController()
-  reports.set(key, request)
-  return request.signal
-}
-
-let overviewLoadSeq = 0
+let overviewRequest: AbortController | undefined
 let upstreamOverviewSeq = 0
-let chartLoadSeq = 0
-let usersTrendLoadSeq = 0
-let rankingLoadSeq = 0
 const rankingLimit = 12
 
-const persistDashboardCache = (
-  cacheGen: number,
-  patch: Partial<AdminDashboardCache>,
-  sectionRangeKey?: string
-) => {
-  if (!isViewCacheGenerationCurrent(cacheGen)) return
-  const existing = getViewCache<AdminDashboardCache>(DASHBOARD_CACHE_KEY)
-  const nextStats = patch.stats ?? stats.value ?? existing?.stats
-  if (!nextStats) return
+function persistDashboardOverview(cacheGen: number) {
+  if (!stats.value) return
+  setViewCache<AdminDashboardCache>(DASHBOARD_CACHE_KEY, {
+    stats: stats.value,
+    upstreamOverview: authStore.isAdminObserver ? null : upstreamOverview.value
+  }, { generation: cacheGen })
+}
 
-  const existingMatchesDefault = Boolean(
-    existing && (!existing.rangeKey || existing.rangeKey === defaultRangeKey)
-  )
-  const next: AdminDashboardCache = existingMatchesDefault
-    ? { ...existing!, stats: nextStats }
-    : { stats: nextStats }
+function useDashboardReport<T>(
+  name: string,
+  scopeKey: () => string,
+  fetchReport: (signal: AbortSignal, refresh: boolean) => Promise<T>
+) {
+  const cacheKey = `admin:dashboard:report:${name}`
+  const result = shallowRef(getViewCache<{ range: string; data: T }>(cacheKey))
+  const pending = shallowRef<{ range: string; controller: AbortController }>()
+  const failedRange = ref<string>()
+  const data = computed(() => result.value?.range === scopeKey() ? result.value.data : undefined)
+  const loading = computed(() => pending.value?.range === scopeKey())
+  const failed = computed(() => failedRange.value === scopeKey())
 
-  if (!authStore.isAdminObserver && patch.upstreamOverview !== undefined) {
-    next.upstreamOverview = patch.upstreamOverview
+  function cancel() {
+    pending.value?.controller.abort()
+    pending.value = undefined
   }
 
-  if (sectionRangeKey !== undefined) {
-    if (sectionRangeKey !== defaultRangeKey) return
-    next.rangeKey = defaultRangeKey
-    if (patch.trend !== undefined) next.trend = patch.trend
-    if (patch.models !== undefined) next.models = patch.models
-    if (patch.userTrend !== undefined) next.userTrend = patch.userTrend
-    if (patch.ranking !== undefined) next.ranking = patch.ranking
+  async function load(refresh = false) {
+    cancel()
+    const controller = new AbortController()
+    const { signal } = controller
+    const range = scopeKey()
+    const cacheGen = getViewCacheGeneration()
+    const current = () => !signal.aborted && range === scopeKey() && isViewCacheGenerationCurrent(cacheGen)
+    pending.value = { range, controller }
+    try {
+      const data = await fetchReport(signal, refresh)
+      if (!current()) return
+      result.value = { range, data }
+      failedRange.value = undefined
+      setViewCache(cacheKey, result.value, { generation: cacheGen })
+    } catch (error) {
+      if (!current() || isReportCanceled(error)) return
+      failedRange.value = range
+      console.error(`Error loading dashboard ${name}:`, error)
+    } finally {
+      if (pending.value?.controller === controller) pending.value = undefined
+    }
   }
 
-  setViewCache(DASHBOARD_CACHE_KEY, next, { generation: cacheGen })
+  onScopeDispose(cancel)
+  return { data, loading, failed, load, cancel }
+}
+
+function reportDates(refresh: boolean) {
+  return { start_date: startDate.value, end_date: endDate.value, ...(refresh ? { refresh: true } : {}) }
+}
+
+async function snapshotSeries<Key extends 'trend' | 'models'>(field: Key, signal: AbortSignal, refresh: boolean) {
+  // Snapshot queries preserve the exact window and can omit an empty series.
+  const response: DashboardSnapshotV2Response = await adminAPI.dashboard.getSnapshotV2({
+    ...reportDates(refresh),
+    granularity: granularity.value,
+    signal,
+    include_stats: false,
+    include_trend: field === 'trend',
+    include_model_stats: field === 'models',
+    include_group_stats: false,
+    include_users_trend: false
+  })
+  const series = response[field]
+  if (series === undefined && typeof response.generated_at === 'string') return []
+  if (!Array.isArray(series)) throw new Error('Invalid dashboard snapshot series')
+  return series
+}
+
+const { data: trendData, loading: trendLoading, failed: trendFailed, load: loadTokenTrend } =
+  useDashboardReport('trend', trendRangeKey, (signal, refresh) => snapshotSeries('trend', signal, refresh))
+const { data: modelStats, loading: modelsLoading, failed: modelsFailed, load: loadModels } =
+  useDashboardReport('models', rangeKey, (signal, refresh) => snapshotSeries('models', signal, refresh))
+const { data: userTrend, loading: userTrendLoading, failed: userTrendFailed, load: loadUsersTrend } =
+  useDashboardReport('users-trend', trendRangeKey, async (signal, refresh) => {
+    const { trend } = await adminAPI.dashboard.getUserUsageTrend({
+      ...reportDates(refresh), granularity: granularity.value, limit: rankingLimit, signal
+    })
+    if (!Array.isArray(trend)) throw new Error('Invalid dashboard user trend')
+    return trend
+  })
+const { data: ranking, loading: rankingLoading, failed: rankingFailed, load: loadUserSpendingRanking, cancel: cancelRanking } =
+  useDashboardReport('users-ranking', rangeKey, async (signal, refresh) => {
+    const response = await adminAPI.dashboard.getUserSpendingRanking({
+      ...reportDates(refresh), limit: rankingLimit, signal
+    })
+    if (!Array.isArray(response.ranking) || !Number.isFinite(response.total_actual_cost) ||
+      !Number.isFinite(response.total_requests) || !Number.isFinite(response.total_tokens)) {
+      throw new Error('Invalid dashboard spending ranking')
+    }
+    return response
+  })
+
+function onDistributionViewChange(view: 'model_distribution' | 'spending_ranking') {
+  rankingVisible.value = view === 'spending_ranking'
+  if (!rankingVisible.value || rankingLoading.value) return
+  const refresh = rankingNeedsRefresh.value
+  if (!refresh && (ranking.value || rankingFailed.value)) return
+  rankingNeedsRefresh.value = false
+  void loadUserSpendingRanking(refresh)
+}
+
+watch(rangeKey, cancelRanking, { flush: 'sync' })
+
+function reloadRankingForScope(forceRefresh = false) {
+  if (!rankingVisible.value) {
+    if (forceRefresh) {
+      cancelRanking()
+      rankingNeedsRefresh.value = true
+    }
+    return
+  }
+  if (rankingLoading.value) return
+  rankingNeedsRefresh.value = false
+  void loadUserSpendingRanking(forceRefresh)
 }
 
 // Granularity options for the toolbar select
@@ -770,7 +853,10 @@ const quickLinks = computed<DashboardQuickLink[]>(() => {
     },
   )
 
-  if (!authStore.isSimpleMode && adminSettingsStore.paymentEnabled) {
+  const paymentEnabled = authStore.isDelegatedAdmin
+    ? isFeatureFlagEnabled(FeatureFlags.payment)
+    : adminSettingsStore.paymentEnabled
+  if (!authStore.isSimpleMode && paymentEnabled) {
     links.push({
       label: t('dashboard.adminWorkbench.ordersTitle'),
       description: t('dashboard.adminWorkbench.ordersDesc'),
@@ -780,23 +866,24 @@ const quickLinks = computed<DashboardQuickLink[]>(() => {
   }
 
   const unreadTickets = ticketNotificationStore.unreadFor('admin') ?? 0
-  links.push(
-    {
-      label: t('dashboard.adminWorkbench.ticketsTitle'),
-      description: t('dashboard.adminWorkbench.ticketsDesc'),
-      to: '/admin/tickets',
-      icon: 'i-lucide-life-buoy',
-      ...(unreadTickets > 0
-        ? { badge: unreadTickets > 99 ? '99+' : unreadTickets, badgeColor: 'warning' as const }
-        : {}),
-    },
-    {
+  links.push({
+    label: t('dashboard.adminWorkbench.ticketsTitle'),
+    description: t('dashboard.adminWorkbench.ticketsDesc'),
+    to: '/admin/tickets',
+    icon: 'i-lucide-life-buoy',
+    ...(unreadTickets > 0
+      ? { badge: unreadTickets > 99 ? '99+' : unreadTickets, badgeColor: 'warning' as const }
+      : {}),
+  })
+
+  if (authStore.isAdmin && !authStore.isDelegatedAdmin) {
+    links.push({
       label: t('dashboard.adminWorkbench.settingsTitle'),
       description: t('admin.dashboard.configureSystem'),
       to: '/admin/settings',
       icon: 'i-lucide-sliders-horizontal',
-    },
-  )
+    })
+  }
 
   if (canUseBatchImage.value) {
     links.push({
@@ -812,22 +899,22 @@ const quickLinks = computed<DashboardQuickLink[]>(() => {
 
 // Chart header numbers: tokens over the chosen range
 const trendTotalTokens = computed(() =>
-  trendData.value.reduce((sum, point) => sum + toFiniteNumber(point.total_tokens), 0)
+  trendData.value?.reduce((sum, point) => sum + toFiniteNumber(point.total_tokens), 0)
 )
 const userTrendTotalTokens = computed(() =>
-  userTrend.value.reduce((sum, point) => sum + toFiniteNumber(point.tokens), 0)
+  userTrend.value?.reduce((sum, point) => sum + toFiniteNumber(point.tokens), 0)
 )
 
-// Selected range KPI totals derived from rollup-backed trend & model stats (zero extra SQL queries)
+// Either series can supply the range totals. Only model stats include account cost.
 const rangeSummary = computed(() => {
-  const useTrend = trendData.value.length > 0
-  const source = useTrend ? trendData.value : modelStats.value
+  const source = trendData.value?.length ? trendData.value : modelStats.value ?? trendData.value
+  if (!source) return undefined
   return {
     requests: source.reduce((sum, item) => sum + toFiniteNumber(item.requests), 0),
     total_tokens: source.reduce((sum, item) => sum + toFiniteNumber(item.total_tokens), 0),
     cost: source.reduce((sum, item) => sum + toFiniteNumber(item.cost), 0),
     actual_cost: source.reduce((sum, item) => sum + toFiniteNumber(item.actual_cost), 0),
-    account_cost: modelStats.value.reduce((sum, item) => sum + toFiniteNumber(item.account_cost), 0)
+    account_cost: modelStats.value?.reduce((sum, item) => sum + toFiniteNumber(item.account_cost), 0)
   }
 })
 
@@ -1028,22 +1115,6 @@ const goToAccountsStatus = (status: string) => {
   })
 }
 
-const invalidateChartSections = () => {
-  trendData.value = []
-  modelStats.value = []
-  userTrend.value = []
-  rankingItems.value = []
-  rankingTotalActualCost.value = 0
-  rankingTotalRequests.value = 0
-  rankingTotalTokens.value = 0
-  hasChartsData.value = false
-  hasUserTrendData.value = false
-  hasRankingData.value = false
-  chartsError.value = false
-  userTrendError.value = false
-  rankingError.value = false
-}
-
 // Date range change handler
 const onDateRangeChange = (range: {
   startDate: string
@@ -1067,16 +1138,13 @@ const onDateRangeChange = (range: {
     granularity.value = 'day'
   }
 
-  invalidateChartSections()
-  void loadChartData(false)
+  loadChartData()
+  reloadRankingForScope()
 }
 
 const onGranularityChange = () => {
-  hasChartsData.value = false
-  hasUserTrendData.value = false
-  chartsError.value = false
-  userTrendError.value = false
-  void loadChartData(false)
+  void loadTokenTrend()
+  void loadUsersTrend()
 }
 
 const resetToDefaultRange = () => {
@@ -1089,19 +1157,19 @@ const resetToDefaultRange = () => {
   granularity.value = 'hour'
   selectedPreset.value = 'last24Hours'
   rangeSelected.value = false
-  invalidateChartSections()
-  void loadChartData(false)
+  loadChartData()
+  reloadRankingForScope()
 }
 
 // Load data
-const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
-  const currentSeq = ++overviewLoadSeq
-  const signal = startReport('overviewLoadSeq')
+const loadDashboardOverview = async (forceRefresh = false) => {
+  overviewRequest?.abort()
+  const controller = new AbortController()
+  overviewRequest = controller
+  const { signal } = controller
   const cacheGen = getViewCacheGeneration()
-  if (!silent || !stats.value) {
-    loading.value = true
-  }
-  dashboardError.value = false
+  const current = () => !signal.aborted && isViewCacheGenerationCurrent(cacheGen)
+  loading.value = true
   try {
     const response = await adminAPI.dashboard.getSnapshotV2({
       signal,
@@ -1112,205 +1180,63 @@ const loadDashboardOverview = async (silent = false, forceRefresh = false) => {
       include_users_trend: false,
       ...(forceRefresh ? { refresh: true } : {})
     })
-    if (currentSeq !== overviewLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return false
+    if (!current()) return
     if (!response.stats) throw new Error('Missing dashboard overview')
     stats.value = response.stats
-    persistDashboardCache(cacheGen, { stats: response.stats })
-    return true
+    dashboardError.value = false
+    persistDashboardOverview(cacheGen)
   } catch (error) {
-    if (isReportCanceled(error)) return false
-    if (currentSeq === overviewLoadSeq && isViewCacheGenerationCurrent(cacheGen)) {
-      dashboardError.value = true
-      console.error('Error loading dashboard overview:', error)
-    }
-    return false
+    if (!current() || isReportCanceled(error)) return
+    dashboardError.value = true
+    console.error('Error loading dashboard overview:', error)
   } finally {
-    if (currentSeq === overviewLoadSeq) loading.value = false
-  }
-}
-
-const loadDashboardCharts = async (silent = false, forceRefresh = false) => {
-  const currentSeq = ++chartLoadSeq
-  const signal = startReport('chartLoadSeq')
-  const cacheGen = getViewCacheGeneration()
-  const reqStartDate = startDate.value
-  const reqEndDate = endDate.value
-  const reqGranularity = granularity.value
-  const requestRangeKey = `${reqStartDate}|${reqEndDate}|${reqGranularity}`
-  if (!silent || !hasChartsData.value) {
-    chartsLoading.value = true
-  }
-  chartsError.value = false
-  try {
-    const response = await adminAPI.dashboard.getSnapshotV2({
-      signal,
-      start_date: reqStartDate,
-      end_date: reqEndDate,
-      granularity: reqGranularity,
-      include_stats: false,
-      include_trend: true,
-      include_model_stats: true,
-      include_group_stats: false,
-      include_users_trend: false,
-      ...(forceRefresh ? { refresh: true } : {})
-    })
-    if (currentSeq !== chartLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    trendData.value = response.trend || []
-    modelStats.value = response.models || []
-    hasChartsData.value = true
-    persistDashboardCache(
-      cacheGen,
-      { trend: trendData.value, models: modelStats.value },
-      requestRangeKey
-    )
-  } catch (error) {
-    if (isReportCanceled(error)) return false
-    if (currentSeq !== chartLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    chartsError.value = true
-    console.error('Error loading dashboard charts:', error)
-  } finally {
-    if (currentSeq === chartLoadSeq) chartsLoading.value = false
-  }
-}
-
-const loadUsersTrend = async (silent = false, forceRefresh = false) => {
-  const currentSeq = ++usersTrendLoadSeq
-  const signal = startReport('usersTrendLoadSeq')
-  const cacheGen = getViewCacheGeneration()
-  const reqStartDate = startDate.value
-  const reqEndDate = endDate.value
-  const reqGranularity = granularity.value
-  const requestRangeKey = `${reqStartDate}|${reqEndDate}|${reqGranularity}`
-  if (!silent || !hasUserTrendData.value) {
-    userTrendLoading.value = true
-  }
-  userTrendError.value = false
-  try {
-    const response = await adminAPI.dashboard.getUserUsageTrend({
-      signal,
-      start_date: reqStartDate,
-      end_date: reqEndDate,
-      granularity: reqGranularity,
-      limit: 12,
-      ...(forceRefresh ? { refresh: true } : {})
-    })
-    if (currentSeq !== usersTrendLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    userTrend.value = response.trend || []
-    hasUserTrendData.value = true
-    persistDashboardCache(cacheGen, { userTrend: userTrend.value }, requestRangeKey)
-  } catch (error) {
-    if (isReportCanceled(error)) return false
-    if (currentSeq !== usersTrendLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    console.error('Error loading users trend:', error)
-    userTrendError.value = true
-  } finally {
-    if (currentSeq === usersTrendLoadSeq) {
-      userTrendLoading.value = false
+    if (overviewRequest === controller) {
+      overviewRequest = undefined
+      loading.value = false
     }
   }
 }
 
-const loadUserSpendingRanking = async (silent = false, forceRefresh = false) => {
-  const currentSeq = ++rankingLoadSeq
-  const signal = startReport('rankingLoadSeq')
-  const cacheGen = getViewCacheGeneration()
-  const reqStartDate = startDate.value
-  const reqEndDate = endDate.value
-  const requestRangeKey = `${reqStartDate}|${reqEndDate}|${granularity.value}`
-  if (!silent || !hasRankingData.value) {
-    rankingLoading.value = true
-  }
-  rankingError.value = false
-  try {
-    const response = await adminAPI.dashboard.getUserSpendingRanking({
-      signal,
-      start_date: reqStartDate,
-      end_date: reqEndDate,
-      limit: rankingLimit,
-      ...(forceRefresh ? { refresh: true } : {})
-    })
-    if (currentSeq !== rankingLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    rankingItems.value = response.ranking || []
-    rankingTotalActualCost.value = response.total_actual_cost || 0
-    rankingTotalRequests.value = response.total_requests || 0
-    rankingTotalTokens.value = response.total_tokens || 0
-    hasRankingData.value = true
-    persistDashboardCache(
-      cacheGen,
-      {
-        ranking: {
-          items: rankingItems.value,
-          total_actual_cost: rankingTotalActualCost.value,
-          total_requests: rankingTotalRequests.value,
-          total_tokens: rankingTotalTokens.value
-        }
-      },
-      requestRangeKey
-    )
-  } catch (error) {
-    if (isReportCanceled(error)) return false
-    if (currentSeq !== rankingLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
-    console.error('Error loading user spending ranking:', error)
-    rankingError.value = true
-  } finally {
-    if (currentSeq === rankingLoadSeq) {
-      rankingLoading.value = false
-    }
-  }
+const loadChartData = (forceRefresh = false) => {
+  void loadTokenTrend(forceRefresh)
+  void loadModels(forceRefresh)
+  void loadUsersTrend(forceRefresh)
 }
 
-const loadDashboardStats = async (silent = false, forceRefresh = false) => {
-  await Promise.all([loadDashboardOverview(silent, forceRefresh), loadChartData(silent, forceRefresh)])
-}
-
-const loadChartData = async (silent = false, forceRefresh = false) => {
-  await Promise.all([
-    loadDashboardCharts(silent, forceRefresh),
-    loadUsersTrend(silent, forceRefresh),
-    loadUserSpendingRanking(silent, forceRefresh)
-  ])
-}
-
-const loadUpstreamOverview = async () => {
+const loadUpstreamOverview = async (manual = false) => {
   if (authStore.isAdminObserver) return
   if (typeof getUpstreamMonitorOverview !== 'function') return
   const currentSeq = ++upstreamOverviewSeq
   const cacheGen = getViewCacheGeneration()
+  upstreamRefreshing.value = manual
   try {
     const res = await getUpstreamMonitorOverview()
     if (currentSeq !== upstreamOverviewSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     upstreamOverview.value = res
-    persistDashboardCache(cacheGen, { upstreamOverview: res })
+    persistDashboardOverview(cacheGen)
   } catch {
     // Non-blocking supplementary card: never fail the primary dashboard on monitor errors.
+  } finally {
+    if (currentSeq === upstreamOverviewSeq) upstreamRefreshing.value = false
   }
 }
 
-const onRefresh = async () => {
-  manualRefreshing.value = true
-  try {
-    await Promise.all([
-      loadDashboardOverview(false, true),
-      loadChartData(false, true),
-      loadUpstreamOverview()
-    ])
-  } finally {
-    manualRefreshing.value = false
-  }
+const onRefresh = () => {
+  void loadDashboardOverview(true)
+  loadChartData(true)
+  reloadRankingForScope(true)
+  void loadUpstreamOverview(true)
 }
 
 onUnmounted(() => {
-  for (const request of reports.values()) request.abort()
-  overviewLoadSeq++
-  chartLoadSeq++
-  usersTrendLoadSeq++
-  rankingLoadSeq++
+  overviewRequest?.abort()
   upstreamOverviewSeq++
 })
 
 onMounted(() => {
   void refreshBatchImageAccess()
-  void loadDashboardStats(Boolean(stats.value))
+  void loadDashboardOverview()
+  loadChartData()
   void loadUpstreamOverview()
 })
 </script>

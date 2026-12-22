@@ -775,6 +775,10 @@ function buildSimpleAdminNavItems(): NavItem[] {
         active: area.items.some(item => isOperationsPageActive(item.path, route.path)),
       })),
     },
+    { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
+    { path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', featureFlag: flagAvailableChannels },
+    { path: '/admin/channels/pricing', label: t('nav.channelPricing'), icon: 'i-lucide-layers' },
+    { path: '/admin/channels/monitor', label: t('nav.channelMonitor'), icon: 'i-lucide-activity', featureFlag: flagChannelMonitor },
     { path: '/admin/groups', label: t('nav.groups'), icon: 'i-lucide-folder' },
     { path: '/admin/accounts', label: t('nav.accounts'), icon: 'i-lucide-globe' },
     { path: '/admin/announcements', label: t('nav.announcements'), icon: 'i-lucide-megaphone' },
@@ -877,6 +881,10 @@ const adminNavItems = computed((): NavItem[] => {
   return flattenNavSections(mainSections)
 })
 
+// User-facing pages that do not require an admin role, so delegated admins keep
+// them even when simple mode flattens the "My Account" group away.
+const DELEGATED_ADMIN_SHARED_SHORTCUTS = new Set(['/keys', '/monitor', '/available-channels'])
+
 /** Admins: in-place collapsible admin menu (usage-only for observers). Users: flat 1-click menu. */
 function filterDelegatedAdminNav(items: NavItem[]): NavItem[] {
   const visible: NavItem[] = []
@@ -886,11 +894,13 @@ function filterDelegatedAdminNav(items: NavItem[]): NavItem[] {
       section = item
       continue
     }
-    const children = item.children ? filterDelegatedAdminNav(item.children) : []
-    if (item.expandOnly ? children.length === 0 : !isDelegatedAdminPage(item.path)) continue
+    const children = item.path === '#admin-personal'
+      ? item.children
+      : item.children && filterDelegatedAdminNav(item.children)
+    if (item.expandOnly ? !children?.length : !DELEGATED_ADMIN_SHARED_SHORTCUTS.has(item.path) && !isDelegatedAdminPage(item.path)) continue
     if (section) visible.push(section)
     section = undefined
-    visible.push(item.children ? { ...item, children } : item)
+    visible.push(children ? { ...item, children } : item)
   }
   return visible
 }

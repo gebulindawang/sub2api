@@ -110,6 +110,8 @@
                 </h4>
                 <AccountCacheRateCell
                   :stats="cacheStats"
+                  :loading="cacheStatsLoading"
+                  :error="cacheStatsError"
                   :window-minutes="cacheWindowMinutes"
                   :group-label="cacheGroupLabel"
                   compact
@@ -390,6 +392,8 @@ const props = withDefaults(defineProps<{
   groups?: (AdminGroup | Pick<AdminGroup, 'id' | 'name' | 'platform' | 'subscription_type' | 'rate_multiplier'>)[]
   todayStats?: WindowStats | null
   cacheStats?: AccountCacheStats | null
+  cacheStatsLoading?: boolean
+  cacheStatsError?: string | null
   cacheWindowMinutes?: AccountCacheWindowMinutes
   cacheGroupLabel?: string | null
   showTimer?: boolean
@@ -407,6 +411,8 @@ const props = withDefaults(defineProps<{
   groups: () => [],
   todayStats: null,
   cacheStats: null,
+  cacheStatsLoading: false,
+  cacheStatsError: null,
   cacheWindowMinutes: 5,
   cacheGroupLabel: null,
   showTimer: false,

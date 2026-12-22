@@ -28,6 +28,7 @@ const {
     isSimpleMode: false,
     isAdmin: true,
     isAdminObserver: false,
+    isDelegatedAdmin: false,
   },
   appState: {
     subsiteEnabled: true,
@@ -64,6 +65,10 @@ vi.mock('@/stores/app', () => ({
       return appState.subsiteEnabled
     },
   }),
+}))
+
+vi.mock('@/api/admin/schedulableTimers', () => ({
+  schedulableTimersAPI: { batchSummary: vi.fn().mockResolvedValue({ summaries: {} }) }
 }))
 
 vi.mock('@/stores/auth', () => ({
@@ -160,13 +165,16 @@ describe('AccountsView mobile ID search & subsite self-operated account hint', (
     vi.useFakeTimers()
     authState.isAdmin = true
     authState.isAdminObserver = false
+    authState.isDelegatedAdmin = false
     appState.subsiteEnabled = true
 
     listAccounts.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20, pages: 0 })
     listSelfOperatedAccounts.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 5, pages: 0 })
     getAllProxies.mockResolvedValue([])
     getAllGroups.mockResolvedValue([])
-    getBatchTodayStats.mockResolvedValue({ stats: {} })
+    getBatchTodayStats.mockImplementation(async (ids: number[]) => ({
+      stats: Object.fromEntries(ids.map(id => [id, { requests: 0, tokens: 0, cost: 0 }]))
+    }))
     getUpstreamBillingProbeSettings.mockResolvedValue({ enabled: false, interval_minutes: 60 })
   })
 
@@ -262,6 +270,24 @@ describe('AccountsView mobile ID search & subsite self-operated account hint', (
     await flushPromises()
     expect(listSelfOperatedAccounts).not.toHaveBeenCalled()
     observerWrapper.unmount()
+  })
+
+  it('only searches the visible account pool for a delegated administrator', async () => {
+    authState.isDelegatedAdmin = true
+    const wrapper = mountView()
+    try {
+      await flushPromises()
+      const filters = wrapper.getComponent(AccountTableFiltersStub)
+      filters.vm.$emit('update:searchQuery', '#42001')
+      filters.vm.$emit('search', '#42001')
+      await flushPromises()
+      expect(listAccounts).toHaveBeenLastCalledWith(expect.any(Number), expect.any(Number),
+        expect.objectContaining({ search: '#42001' }), expect.any(Object))
+      expect(listSelfOperatedAccounts).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="accounts-subsite-self-operated-hint"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('keeps an account matched by ID in the list after local edit/patch even when its name does not contain the ID', async () => {

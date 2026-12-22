@@ -11,9 +11,10 @@
         @sort="(key, order) => $emit('sort', key, order)"
       >
         <template #cell-user="{ row }">
-          <div class="text-sm">
+          <span v-if="observer" class="text-sm font-medium text-highlighted">user#{{ row.user_id }}</span>
+          <div v-else class="text-sm">
             <button
-              v-if="displayUser(row)?.email && !observer"
+              v-if="displayUser(row)?.email"
               class="font-medium text-primary-600 underline decoration-dashed underline-offset-2 transition-colors [@media(hover:hover)]:hover:text-primary-700 dark:text-primary-400 dark:[@media(hover:hover)]:hover:text-primary-300"
               @click="$emit('userClick', row.user_id, displayUser(row)?.email)"
               :title="t('admin.usage.clickToViewBalance')"

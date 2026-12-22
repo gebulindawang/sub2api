@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent } from 'vue'
+import AccountActionMenu from '@/components/admin/account/AccountActionMenu.vue'
+import AccountDetailSlideover from '@/components/admin/account/AccountDetailSlideover.vue'
 
 import AccountsView from '../AccountsView.vue'
 
@@ -17,7 +19,8 @@ const {
   saveTimer,
   cancelTimer,
   setSchedulable,
-  confirmAction
+  confirmAction,
+  authState
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
@@ -31,7 +34,8 @@ const {
   saveTimer: vi.fn(),
   cancelTimer: vi.fn(),
   setSchedulable: vi.fn(),
-  confirmAction: vi.fn()
+  confirmAction: vi.fn(),
+  authState: { isSimpleMode: false, isAdmin: true, isAdminObserver: false, isDelegatedAdmin: false }
 }))
 
 vi.mock('@/composables/useConfirmation', () => ({
@@ -72,7 +76,7 @@ vi.mock('@/stores/app', () => ({
 }))
 
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ token: 'test-token', isSimpleMode: false, isAdmin: true, isAdminObserver: false })
+  useAuthStore: () => authState
 }))
 
 vi.mock('vue-i18n', async () => {
@@ -109,9 +113,13 @@ describe('AccountsView schedulable timer batch summary', () => {
   beforeEach(() => {
     localStorage.clear()
     vi.clearAllMocks()
+    authState.isDelegatedAdmin = false
+    authState.isAdminObserver = false
     listAccounts.mockResolvedValue({ items: rows, total: rows.length, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockResolvedValue({ notModified: true, etag: null, data: null })
-    getBatchTodayStats.mockResolvedValue({ stats: {} })
+    getBatchTodayStats.mockResolvedValue({
+      stats: Object.fromEntries(rows.map(row => [row.id, { requests: 0, tokens: 0, cost: 0 }]))
+    })
     getUpstreamBillingProbeSettings.mockResolvedValue({ enabled: false })
     getAllProxies.mockResolvedValue([])
     getAllGroups.mockResolvedValue([])
@@ -171,6 +179,10 @@ describe('AccountsView schedulable timer batch summary', () => {
             template: '<div><button data-test="manual-refresh" @click="$emit(\'refresh\')" /><slot name="after" /></div>'
           },
           AccountTableFilters: { template: '<div><slot name="actions" /></div>' },
+          DropdownMenu: {
+            props: ['items'],
+            template: '<div><slot /><span v-for="item in items?.flat()" :key="item.label">{{ item.label }}</span></div>'
+          },
           AccountBulkActionsBar: true,
           Pagination: true,
           ConfirmDialog: true,
@@ -214,6 +226,9 @@ describe('AccountsView schedulable timer batch summary', () => {
 
     const entries = wrapper.findAll('[data-test="timer-entry"]')
     expect(entries).toHaveLength(20)
+    expect(wrapper.getComponent(AccountDetailSlideover).props('showTimer')).toBe(true)
+    expect(wrapper.getComponent(AccountActionMenu).props('capabilities')?.allowCustomUsage).toBe(true)
+    expect(wrapper.text()).toContain('admin.accounts.upstreamOpsImport')
     expect(entries[0].attributes('data-scheduled')).toBe('true')
     expect(entries[1].attributes('data-scheduled')).toBe('false')
 
@@ -223,6 +238,34 @@ describe('AccountsView schedulable timer batch summary', () => {
     expect(listTimers).toHaveBeenCalledWith(1)
 
     wrapper.unmount()
+  })
+
+  it('keeps delegated manual scheduling and allowable tools while hiding primary-only actions', async () => {
+    authState.isDelegatedAdmin = true
+    confirmAction.mockResolvedValue(true)
+    const wrapper = mountAccountsView()
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-test="timer-entry"]').exists()).toBe(false)
+      expect(wrapper.getComponent(AccountDetailSlideover).props('showTimer')).toBe(false)
+      expect(wrapper.getComponent(AccountActionMenu).props('capabilities')?.allowCustomUsage).toBe(false)
+      expect(wrapper.text()).toContain('admin.accounts.syncFromCrs')
+      expect(wrapper.text()).toContain('admin.errorPassthrough.title')
+      expect(wrapper.text()).toContain('admin.tlsFingerprintProfiles.title')
+      for (const label of ['dataImport', 'dataExport', 'upstreamOpsImport', 'balanceAlert.title']) {
+        expect(wrapper.text()).not.toContain('admin.accounts.' + label)
+      }
+
+      await wrapper.get('[data-test="manual-refresh"]').trigger('click')
+      await wrapper.get('[data-row-id="2"] button[role="switch"]').trigger('click')
+      await flushPromises()
+      expect(setSchedulable).toHaveBeenCalledWith(2, false)
+      expect(batchSummary).not.toHaveBeenCalled()
+      expect(listTimers).not.toHaveBeenCalled()
+      expect(getUpstreamBillingProbeSettings).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('preserves a newer local dialog summary update when an older in-flight batch resolves', async () => {

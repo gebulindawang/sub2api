@@ -168,6 +168,26 @@ describe('admin UsageTable tooltip', () => {
     expect(wrapper.props('data')[1].actual_cost).toBe(0.4)
   })
 
+  it('shows a single non-clickable observer alias and keeps the administrator user link and ID', async () => {
+    const row = { ...baseImageRow, user_id: 2, user: { email: 'user#2' } }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row] as never, columns: [], loading: false, observer: true },
+      global: { stubs: { DataTable: { props: ['data'], template: '<div><slot name="cell-user" :row="data[0]" /></div>' } } }
+    })
+    expect(wrapper.text()).toBe('user#2')
+    expect(wrapper.find('button').exists()).toBe(false)
+    const adminRow = { ...row, user: { email: 'admin-user@example.test' } }
+    await wrapper.setProps({ data: [adminRow] as never })
+    expect(wrapper.text()).toBe('user#2')
+    await wrapper.setProps({ observer: false })
+    expect(wrapper.text()).toContain('#2')
+    const user = wrapper.get('button')
+    expect(user.text()).toBe(adminRow.user.email)
+    await user.trigger('click')
+    expect(wrapper.emitted('userClick')).toEqual([[2, adminRow.user.email]])
+    wrapper.unmount()
+  })
+
   it('shows the subsite owner cost only when the caller passes a label', () => {
     const rows = [
       { ...baseImageRow, request_id: 'owner-cost-row', owner_cost: 0.12345678 },

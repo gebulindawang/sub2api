@@ -791,7 +791,9 @@ func (r *subsiteRepository) CreateAffiliateWithdrawalRequestAtomic(
 				return nil, getErr
 			}
 			var balRaw string
-			_ = tx.QueryRowContext(ctx, `SELECT balance::text FROM users WHERE id = $1 FOR SHARE`, input.OwnerUserID).Scan(&balRaw)
+			if balErr := tx.QueryRowContext(ctx, `SELECT balance::text FROM users WHERE id = $1 FOR SHARE`, input.OwnerUserID).Scan(&balRaw); balErr != nil {
+				return nil, balErr
+			}
 			ownerBal := subsiteTrunc8(subsiteParseDecimal(balRaw))
 			liveDebt := closedDebt
 			if ownerBal.IsNegative() {
@@ -1199,8 +1201,7 @@ func (r *subsiteRepository) refundAffiliateWithdrawalTx(
 		deficit := userBal.Neg()
 		balanceOffset = subsiteTrunc8(decimal.Min(deficit, remaining))
 		if balanceOffset.IsPositive() {
-			offsetF, _ := balanceOffset.Float64()
-			affected, err := service.AddUserBalanceSQL(ctx, tx, params.ownerUserID, offsetF, false)
+			affected, err := service.AddUserBalanceDecimalSQL(ctx, tx, params.ownerUserID, balanceOffset, false)
 			if err != nil {
 				return nil, fmt.Errorf("offset negative user balance on affiliate withdrawal refund: %w", err)
 			}

@@ -62,8 +62,15 @@ vi.mock('@/stores/app', () => ({
   })
 }))
 
+vi.mock('@/api/admin/schedulableTimers', () => ({
+  schedulableTimersAPI: { batchSummary: vi.fn().mockResolvedValue({ summaries: {} }) }
+}))
+
 vi.mock('@/stores/auth', () => ({
   useAuthStore: () => ({
+    isAdmin: true,
+    isAdminObserver: false,
+    isDelegatedAdmin: false,
     token: 'test-token'
   })
 }))
@@ -298,7 +305,7 @@ describe('admin AccountsView bulk edit scope', () => {
     })
   })
 
-  it('passes the loaded global probe state to every upstream billing cell', async () => {
+  it('passes the primary admin global probe state to every upstream billing cell', async () => {
     listAccounts.mockResolvedValue({
       items: [
         {

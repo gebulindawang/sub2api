@@ -18,8 +18,8 @@
           <span class="truncate text-sm font-semibold text-highlighted" :title="displayGroupTitle">
             {{ displayGroupTitle }}
           </span>
-          <span class="shrink-0 rounded-md bg-default/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted ring-1 ring-inset ring-default">
-            {{ t('admin.accounts.cacheRate.upstreamCount', { count: summary?.total_accounts ?? 0 }) }}
+          <span v-if="summary" class="shrink-0 rounded-md bg-default/80 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted ring-1 ring-inset ring-default">
+            {{ t('admin.accounts.cacheRate.upstreamCount', { count: summary.total_accounts }) }}
           </span>
         </div>
 
@@ -48,7 +48,7 @@
               cacheRead: formatCompactNumber(summary.cache_read_tokens)
             }) }}
           </span>
-          <span v-else-if="summary && !loading" class="text-xs text-dimmed">
+          <span v-else-if="summary?.requests === 0 && !loading" class="text-xs text-dimmed">
             {{ t('admin.accounts.cacheRate.noTraffic', { window: windowShortLabel }) }}
           </span>
         </div>
@@ -163,7 +163,7 @@
     </div>
 
     <!-- Upstream comparison tiles -->
-    <template v-else-if="!collapsed">
+    <template v-else-if="data && !collapsed">
       <div
         v-if="sortedAccounts.length === 0"
         class="mt-3 rounded-xl border border-dashed border-default px-3 py-3 text-center text-xs text-muted"

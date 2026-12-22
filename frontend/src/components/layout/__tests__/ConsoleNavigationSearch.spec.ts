@@ -84,6 +84,8 @@ describe('console navigation search', () => {
     expect(wrapper.text()).toContain('admin.users.title')
     expect(wrapper.text()).toContain('tickets.adminTitle')
     expect(wrapper.text()).not.toContain('admin.settings.title')
+    await search('/keys')
+    expect(wrapper.text()).toContain('nav.apiKeys')
   })
 
   it('matches the sidebar by hiding users and retaining groups in simple admin mode', async () => {
@@ -389,11 +391,25 @@ describe('console navigation search', () => {
     expect(wrapper.text()).toContain('nav.connectMagpie')
   })
 
-  it('hides /billing in simple mode and hides personal navigation for simple-mode admin observers', async () => {
-    const { wrapper } = await render('admin', true, 2)
+  it.each([1, 2])('keeps simple-mode keys searchable for admin %i', async (id) => {
+    const { wrapper, push } = await render('admin', true, id)
+    expect(wrapper.text()).toContain('admin.usage.title')
+    expect(wrapper.text()).not.toContain('nav.billing')
+    expect(wrapper.text().includes('admin.settings.title')).toBe(id === 1)
+    await search('/keys')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    expect(wrapper.text()).toContain('nav.apiKeys')
+    await wrapper.get('input').trigger('keydown.enter')
+    expect(push).toHaveBeenCalledWith('/keys')
+  })
+
+  it('hides personal navigation and keys from simple-mode observers', async () => {
+    const { wrapper } = await render('observer', true, 2)
     expect(wrapper.text()).toContain('admin.usage.title')
     expect(wrapper.text()).not.toContain('nav.billing')
     expect(wrapper.text()).not.toContain('nav.apiKeys')
+    await search('/keys')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
   })
 
   it('indexes /admin/orders/invoices and /admin/ops-center for primary admins while honoring paymentEnabled', async () => {
@@ -587,5 +603,153 @@ describe('console navigation search', () => {
       pageSearch.remove()
       otherInput.remove()
     }
+  })
+
+  it('#378: finds all channel destinations for a standard-mode regular admin', async () => {
+    const { wrapper, push } = await render('admin', false, 2)
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await flushPromises()
+
+    for (const [term, label] of [
+      ['渠道状态', 'nav.channelStatus'],
+      ['/available-channels', 'nav.availableChannels'],
+      ['/admin/channels/pricing', 'nav.channelPricing'],
+      ['/admin/channels/monitor', 'nav.channelMonitor'],
+    ] as const) {
+      await search(term)
+      expect(wrapper.findAll('.console-search-result'), term).toHaveLength(1)
+      expect(wrapper.text()).toContain(label)
+    }
+
+    await search('/admin/settings')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+
+    await search('/admin/channels/pricing')
+    await wrapper.get('input').trigger('keydown.enter')
+    await flushPromises()
+    expect(push).toHaveBeenCalledWith('/admin/channels/pricing')
+  })
+
+  it('#378: finds channel destinations in simple mode for a regular admin and honors feature gates', async () => {
+    const { wrapper } = await render('admin', true, 2)
+    const app = useAppStore()
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    await flushPromises()
+
+    for (const [term, label] of [
+      ['渠道状态', 'nav.channelStatus'],
+      ['/available-channels', 'nav.availableChannels'],
+      ['/admin/channels/pricing', 'nav.channelPricing'],
+      ['/admin/channels/monitor', 'nav.channelMonitor'],
+    ] as const) {
+      await search(term)
+      expect(wrapper.findAll('.console-search-result'), term).toHaveLength(1)
+      expect(wrapper.text()).toContain(label)
+    }
+
+    await search('/admin/settings')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/admin/account-ops')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: false,
+      available_channels_enabled: true,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    await flushPromises()
+    await search('渠道状态')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/admin/channels/monitor')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/available-channels')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await search('/admin/channels/pricing')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+
+    app.cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: false,
+    } as NonNullable<typeof app.cachedPublicSettings>
+    await flushPromises()
+    await search('/available-channels')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('渠道状态')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await search('/admin/channels/monitor')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+    await search('/admin/channels/pricing')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(1)
+  })
+
+  it('#378: keeps simple-mode observers limited to usage without channel results', async () => {
+    const { wrapper } = await render('observer', true, 3)
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await flushPromises()
+
+    for (const term of ['渠道状态', '/available-channels', '/admin/channels/pricing', '/admin/channels/monitor']) {
+      await search(term)
+      expect(wrapper.findAll('.console-search-result'), term).toHaveLength(0)
+    }
+    await search('admin.usage.title')
+    expect(wrapper.text()).toContain('admin.usage.title')
+  })
+
+  it('#378: keeps supervisor settings and account notifications out of delegated admin search', async () => {
+    const primary = await render('admin', true, 1)
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await flushPromises()
+    await search('/admin/settings')
+    expect(primary.wrapper.text()).toContain('admin.settings.title')
+    primary.wrapper.unmount()
+
+    const delegated = await render('admin', true, 2)
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await flushPromises()
+    await search('/admin/settings')
+    expect(delegated.wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('/admin/account-ops')
+    expect(delegated.wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('linuxdo')
+    expect(delegated.wrapper.text()).not.toContain('admin.settings.linuxdo.title')
+  })
+
+  it('#378: keeps /available-channels hidden from tenant-isolated simple-mode admins', async () => {
+    const { wrapper } = await render('admin', true, 2)
+    const auth = useAuthStore()
+    auth.user = { id: 2, role: 'admin', tenant_isolated: true } as NonNullable<typeof auth.user>
+    useAppStore().cachedPublicSettings = {
+      payment_enabled: false,
+      channel_monitor_enabled: true,
+      available_channels_enabled: true,
+    } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
+    await flushPromises()
+    if (!wrapper.find('[data-test="palette"]').exists()) await pressCtrlK()
+
+    await search('/available-channels')
+    expect(wrapper.findAll('.console-search-result')).toHaveLength(0)
+    await search('渠道状态')
+    expect(wrapper.text()).toContain('nav.channelStatus')
   })
 })

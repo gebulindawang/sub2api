@@ -24,7 +24,11 @@ func (s *SettingService) GetConfiguredCustomEndpoints(ctx context.Context) (stri
 	if tenant, ok := SubsiteTenantFromContext(ctx); ok && tenant != nil && tenant.IsActive() {
 		return "[]", nil
 	}
-	return s.settingRepo.GetValue(ctx, SettingKeyCustomEndpoints)
+	raw, err := s.settingRepo.GetValue(ctx, SettingKeyCustomEndpoints)
+	if errors.Is(err, ErrSettingNotFound) {
+		return "[]", nil
+	}
+	return raw, err
 }
 
 // IsRegistrationEnabled 检查是否开放注册

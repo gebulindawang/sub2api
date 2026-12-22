@@ -696,6 +696,14 @@ export const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/channel-status',
+    redirect: (to) => ({
+      path: '/monitor',
+      query: to.query,
+      hash: to.hash,
+    }),
+  },
+  {
     path: '/monitor',
     name: 'ChannelStatus',
     component: () => import('@/views/user/ChannelStatusView.vue'),

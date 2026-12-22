@@ -988,7 +988,7 @@ const accountSQLColumns = `
 	rate_limited_at, rate_limit_reset_at, overload_until,
 	temp_unschedulable_until, temp_unschedulable_reason,
 	session_window_start, session_window_end, session_window_status,
-	quota_dimension, subsite_id, parent_account_id`
+	quota_dimension, subsite_id, parent_account_id, created_by`
 
 func validateAccountInput(a *service.Account) error {
 	if a == nil {
@@ -1043,6 +1043,7 @@ func scanAccountRow(rows *sql.Rows) (*service.Account, error) {
 		sessionWindowStatus     sql.NullString
 		subsiteID               sql.NullInt64
 		parentAccountID         sql.NullInt64
+		createdBy               sql.NullInt64
 	)
 	if err := rows.Scan(
 		&a.ID, &a.CreatedAt, &a.UpdatedAt,
@@ -1055,7 +1056,7 @@ func scanAccountRow(rows *sql.Rows) (*service.Account, error) {
 		&rateLimitedAt, &rateLimitResetAt, &overloadUntil,
 		&tempUnschedulableUntil, &tempUnschedulableReason,
 		&sessionWindowStart, &sessionWindowEnd, &sessionWindowStatus,
-		&a.QuotaDimension, &subsiteID, &parentAccountID,
+		&a.QuotaDimension, &subsiteID, &parentAccountID, &createdBy,
 	); err != nil {
 		return nil, err
 	}
@@ -1092,6 +1093,7 @@ func scanAccountRow(rows *sql.Rows) (*service.Account, error) {
 	a.SessionWindowStatus = sessionWindowStatus.String
 	a.SubsiteID = sqlNullInt64Ptr(subsiteID)
 	a.ParentAccountID = sqlNullInt64Ptr(parentAccountID)
+	a.CreatedBy = sqlNullInt64Ptr(createdBy)
 
 	return &a, nil
 }

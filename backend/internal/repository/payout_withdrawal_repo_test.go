@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"regexp"
 	"testing"
 	"time"
@@ -294,8 +295,8 @@ func TestPayoutRepo_GateC_CancelAndRejectAffiliate_AutoOffsetsDebtAndRoutesToSub
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow("-15.00000000"))
 		// Offset 15 into users.balance (addTotalRecharged = false!)
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`)).
-			WithArgs(15.0, sqlmock.AnyArg(), int64(42)).
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`)).
+			WithArgs("15.00000000", sqlmock.AnyArg(), int64(42)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`UPDATE subsite_withdrawal_requests\s+SET status = 'cancelled'`).
 			WithArgs(int64(701)).
@@ -358,8 +359,8 @@ func TestPayoutRepo_GateC_CancelAndRejectAffiliate_AutoOffsetsDebtAndRoutesToSub
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow("-5.00000000"))
 		// Step 1: Offset 5 into users.balance -> remaining 20
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`)).
-			WithArgs(5.0, sqlmock.AnyArg(), int64(42)).
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`)).
+			WithArgs("5.00000000", sqlmock.AnyArg(), int64(42)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`UPDATE subsite_withdrawal_requests\s+SET status = 'cancelled'`).
 			WithArgs(int64(701)).
@@ -424,8 +425,8 @@ func TestPayoutRepo_GateC_CancelAndRejectAffiliate_AutoOffsetsDebtAndRoutesToSub
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text FROM users WHERE id = $1 FOR UPDATE`)).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow("-3.00000000"))
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`)).
-			WithArgs(3.0, sqlmock.AnyArg(), int64(42)).
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`)).
+			WithArgs("3.00000000", sqlmock.AnyArg(), int64(42)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`UPDATE subsite_withdrawal_requests\s+SET status = 'cancelled'`).
 			WithArgs(int64(701)).
@@ -492,8 +493,8 @@ func TestPayoutRepo_GateC_CancelAndRejectAffiliate_AutoOffsetsDebtAndRoutesToSub
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text FROM users WHERE id = $1 FOR UPDATE`)).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow("-40.00000000"))
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`)).
-			WithArgs(25.0, sqlmock.AnyArg(), int64(42)).
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`)).
+			WithArgs("25.00000000", sqlmock.AnyArg(), int64(42)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`UPDATE subsite_withdrawal_requests\s+SET status = 'cancelled'`).
 			WithArgs(int64(701)).
@@ -684,8 +685,8 @@ func TestPayoutRepo_P0P1P2_AuditHardeningRegressions(t *testing.T) {
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text FROM users WHERE id = $1 FOR UPDATE`)).
 			WithArgs(int64(7)).
 			WillReturnRows(sqlmock.NewRows([]string{"balance"}).AddRow("-6.00000000"))
-		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + $1, updated_at = $2 WHERE id = $3`)).
-			WithArgs(6.0, sqlmock.AnyArg(), int64(7)).
+		mock.ExpectExec(regexp.QuoteMeta(`UPDATE users SET balance = balance + CAST($1 AS numeric), updated_at = $2 WHERE id = $3`)).
+			WithArgs("6.00000000", sqlmock.AnyArg(), int64(7)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectExec(`UPDATE subsite_withdrawal_requests\s+SET status = 'cancelled'`).
 			WithArgs(int64(99)).
@@ -799,5 +800,49 @@ func TestPayoutRepo_MarkPaidAffiliate_MovesPendingToTotalWithdrawn(t *testing.T)
 	item, err := repo.MarkWithdrawalRequestPaidAtomic(ctx, 701, 1, "tx-aff-001", "paid ok")
 	require.NoError(t, err)
 	require.Equal(t, "paid", item.Status)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPayoutRepo_GateA_CreateAffiliateWithdrawal_IdempotentReplaySurfacesBalanceQueryError(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	repo := &subsiteRepository{db: db}
+
+	balErr := errors.New("balance query timeout")
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT id, status FROM subsites WHERE owner_user_id = $1 ORDER BY id ASC FOR SHARE`)).
+		WithArgs(int64(42)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "status"}))
+	mock.ExpectQuery(`FROM user_affiliates\s+WHERE user_id = \$1\s+FOR UPDATE`).
+		WithArgs(int64(42)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"aff_quota", "aff_frozen_quota", "aff_history_quota",
+			"aff_pending_withdrawal", "aff_total_withdrawn", "updated_at",
+		}).AddRow("80.00000000", "0.00000000", "100.00000000", "0.00000000", "20.00000000", now))
+	mock.ExpectQuery(`FROM subsite_withdrawal_requests\s+WHERE owner_user_id = \$1\s+AND source_type = 'affiliate'\s+AND idempotency_key = \$2\s+FOR UPDATE`).
+		WithArgs(int64(42), "idem-aff-replay").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "amount", "payout_method"}).AddRow(int64(701), "25.00000000", service.PayoutMethodUSDT))
+	mock.ExpectQuery(`FROM subsite_withdrawal_requests w`).
+		WithArgs(int64(701)).
+		WillReturnRows(mockAffiliateWithdrawalRow(now, "pending"))
+	mock.ExpectQuery(regexp.QuoteMeta(`SELECT balance::text FROM users WHERE id = $1 FOR SHARE`)).
+		WithArgs(int64(42)).
+		WillReturnError(balErr)
+	mock.ExpectRollback()
+
+	res, err := repo.CreateAffiliateWithdrawalRequestAtomic(ctx, service.CreateAffiliateWithdrawalAtomicInput{
+		OwnerUserID:    42,
+		RequestNo:      "AW202612180001",
+		IdempotencyKey: "idem-aff-replay",
+		Amount:         decimal.NewFromInt(25),
+		MinAmount:      decimal.NewFromInt(10),
+		PayoutMethod:   service.PayoutMethodUSDT,
+	})
+	require.Nil(t, res)
+	require.ErrorIs(t, err, balErr)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

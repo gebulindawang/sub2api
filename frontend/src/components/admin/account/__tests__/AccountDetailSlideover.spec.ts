@@ -59,6 +59,20 @@ describe('AccountDetailSlideover', () => {
     expect(document.body.querySelector('[data-test="billing-cell"]')).not.toBeNull()
   })
 
+  it('keeps pending, failed and unavailable cache stats distinct from an idle window', async () => {
+    const detail = await mountDetail({ cacheStatsLoading: true })
+    tab('admin.accounts.accountDetail.usage')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+    await flushPromises()
+    const cell = () => document.body.querySelector('.cache-rate-cell')!
+    expect(cell().textContent?.trim()).toBe('')
+    await detail.setProps({ cacheStatsLoading: false, cacheStatsError: 'common.reportFailed' })
+    expect(cell().textContent).toContain('common.reportFailed')
+    await detail.setProps({ cacheStatsError: null })
+    expect(cell().textContent).toContain('common.notAvailable')
+    await detail.setProps({ cacheStats: { requests: 0, cache_rate: null } })
+    expect(cell().textContent).toContain('admin.accounts.cacheRate.noTraffic')
+  })
+
   it('offers edit and stats and closes through the slideover', async () => {
     const w = await mountDetail()
     const button = (label: string) => Array.from(document.body.querySelectorAll<HTMLElement>('button')).find(el => el.textContent?.trim() === label)

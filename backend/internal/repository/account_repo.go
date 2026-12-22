@@ -165,15 +165,7 @@ func (r *accountRepository) Create(ctx context.Context, account *service.Account
 	if scoped := r.accountTransactionScope(ctx); scoped != r {
 		return scoped.Create(ctx, account)
 	}
-	if account != nil && account.CreatedBy == nil {
-		if adminID, ok := service.AccountOwnerScopeFromContext(ctx); ok {
-			account.CreatedBy = &adminID
-		}
-	}
 	if err := createAccountRecord(ctx, r.client, account); err != nil {
-		return err
-	}
-	if err := r.stampAccountOwner(ctx, account); err != nil {
 		return err
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, buildSchedulerGroupPayload(account.GroupIDs)); err != nil {
@@ -243,10 +235,23 @@ func createAccountRecord(ctx context.Context, client sqlExecutor, account *servi
 		{"parent_account_id", sqlNullInt64Arg(account.ParentAccountID)},
 		{"subsite_id", sqlNullInt64Arg(account.SubsiteID)},
 	}
+	// 默认池主下普通管理员只有 ActorScope。记录上传人时保留原有的读取范围。
+	createdBy := account.CreatedBy
+	if createdBy == nil {
+		if adminID, ok := service.AccountOwnerScopeFromContext(ctx); ok {
+			createdBy = &adminID
+		} else if actor, ok := service.ActorScopeFromContext(ctx); ok && actor.IsAccountOwner() && !account.IsSelfOperated() {
+			createdBy = &actor.ActorUserID
+		}
+	}
+	if createdBy != nil && *createdBy > 0 {
+		pairs = append(pairs, sqlColVal{"created_by", *createdBy})
+	}
 	query, args := buildInsertSQL("accounts", pairs, "id, created_at, updated_at")
 	if err := scanSingleRow(ctx, client, query, args, &account.ID, &account.CreatedAt, &account.UpdatedAt); err != nil {
 		return translatePersistenceError(err, service.ErrAccountNotFound, nil)
 	}
+	account.CreatedBy = createdBy
 	return nil
 }
 
@@ -258,11 +263,6 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	}
 	if account == nil {
 		return service.ErrAccountNilInput
-	}
-	if account.CreatedBy == nil {
-		if adminID, ok := service.AccountOwnerScopeFromContext(ctx); ok {
-			account.CreatedBy = &adminID
-		}
 	}
 	tx, err := r.client.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
@@ -353,9 +353,6 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 			return err
 		}
 	}
-	if err := r.stampAccountOwner(ctx, account); err != nil {
-		return err
-	}
 	invalidateModelAvailabilityCachesAfterCommit(ctx)
 	return nil
 }
@@ -403,14 +400,6 @@ func applyAccountHasUpstreamBalanceFilterSQL(ctx context.Context, wb *sqlCondBui
 	wb.eq("type", service.AccountTypeAPIKey)
 	expr := upstreamBalanceSortExpression(`"accounts"."extra"`)
 	wb.add("(" + expr + ") IS NOT NULL")
-}
-
-func (r *accountRepository) stampAccountOwner(ctx context.Context, account *service.Account) error {
-	if r == nil || r.sql == nil || account == nil || account.CreatedBy == nil || *account.CreatedBy <= 0 || account.ID <= 0 {
-		return nil
-	}
-	_, err := r.sql.ExecContext(ctx, "UPDATE accounts SET created_by = $1 WHERE id = $2 AND created_by IS NULL", *account.CreatedBy, account.ID)
-	return err
 }
 
 func (r *accountRepository) ensureAccountOwnerVisible(ctx context.Context, id int64) error {

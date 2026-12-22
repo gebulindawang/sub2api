@@ -2,11 +2,13 @@ package repository
 
 import (
 	"context"
+	"strings"
+	"testing"
+
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestAccountOwnerScopeListAndBatchPredicates(t *testing.T) {
@@ -32,10 +34,13 @@ func TestAccountOwnerScopeListAndBatchPredicates(t *testing.T) {
 					_, err = repo.ListAllWithFilters(ctx, "", "", "", "", 0, "")
 				}
 				require.NoError(t, err)
+				projection, where, found := strings.Cut(query, "WHERE")
+				require.True(t, found)
+				require.Contains(t, projection, "created_by")
 				if fullPool {
-					require.NotContains(t, query, "created_by")
+					require.NotContains(t, where, "created_by")
 				} else {
-					require.Contains(t, query, `"created_by" =`)
+					require.Contains(t, where, `"created_by" =`)
 				}
 				require.NoError(t, mock.ExpectationsWereMet())
 			})

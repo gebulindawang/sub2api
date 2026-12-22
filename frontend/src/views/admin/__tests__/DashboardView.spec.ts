@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 
+import { dashboardAPI } from '@/api/admin/dashboard'
+import { apiClient } from '@/api/client'
 import type { DashboardStats } from '@/types'
+import { clearViewCache, getViewCache } from '@/utils/viewCache'
 import { useAuthStore } from '@/stores/auth'
 import { useAdminSettingsStore } from '@/stores/adminSettings'
+import { useAppStore } from '@/stores/app'
 import { useTicketNotificationStore } from '@/stores/ticketNotifications'
 import DashboardView from '../DashboardView.vue'
 
@@ -36,10 +41,15 @@ vi.mock('@/api/admin', () => ({
   }
 }))
 
-vi.mock('@/stores/app', () => ({
-  useAppStore: () => ({
-    showError: vi.fn()
-  })
+vi.mock('@/stores/app', async () => {
+  const { reactive } = await import('vue')
+  const app = reactive({ cachedPublicSettings: { payment_enabled: false }, showError: vi.fn() })
+  return { useAppStore: () => app }
+})
+
+vi.mock('vue-chartjs', () => ({
+  Line: { name: 'Line', props: ['data', 'options'], template: '<div />' },
+  Doughnut: { name: 'Doughnut', props: ['data', 'options'], template: '<div />' }
 }))
 
 // UButton / UPageCard links render through Nuxt UI's router-aware ULink (useRoute, RouterLink).
@@ -108,9 +118,56 @@ const createDashboardStats = (): DashboardStats => ({
   tpm: 0
 })
 
+const usageTotals = {
+  requests: 37,
+  input_tokens: 7000, output_tokens: 2000, cache_creation_tokens: 0, cache_read_tokens: 0,
+  total_tokens: 9000, cost: 4.5, actual_cost: 3.8
+}
+const trendPoint = { date: '2026-12-21 22:00', ...usageTotals }
+const modelPoint = { model: 'test-model', account_cost: 3.2, ...usageTotals }
+const userTrendPoint = {
+  date: trendPoint.date, user_id: 2, email: '', username: 'fixture-user',
+  requests: 37, tokens: 7000, cost: 4.5, actual_cost: 3.8
+}
+const rankingResponse = {
+  ranking: [{ user_id: 2, email: '', username: 'fixture-user', requests: 37, tokens: 7000, actual_cost: 3.8 }],
+  total_actual_cost: 3.8, total_requests: 37, total_tokens: 7000, start_date: '2026-12-20', end_date: '2026-12-21'
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const mountReports = (realDistribution = false) => mount(DashboardView, {
+  global: {
+    stubs: {
+      AppLayout: { template: '<div><slot /></div>' },
+      DateRangePicker: true,
+      TokenUsageTrend: true,
+      ModelDistributionChart: !realDistribution,
+      DistributionPanel: true,
+      Line: true
+    }
+  }
+})
+
+async function selectDistributionView(wrapper: ReturnType<typeof mountReports>, label: string) {
+  const tab = wrapper.getComponent({ name: 'ModelDistributionChart' }).findAll('[role="tab"]')
+    .find((item) => item.text() === label)
+  expect(tab).toBeDefined()
+  await tab!.trigger('mousedown', { button: 0, ctrlKey: false })
+}
+
 describe('admin DashboardView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    useAppStore().cachedPublicSettings = { payment_enabled: false } as NonNullable<ReturnType<typeof useAppStore>['cachedPublicSettings']>
 
     getSnapshotV2.mockReset()
     getUserUsageTrend.mockReset()
@@ -155,6 +212,489 @@ describe('admin DashboardView', () => {
     })
   })
 
+  it('loads the ranking on first open, deduplicates quick tab switches and caches successful empty results', async () => {
+    const pending = deferred<typeof rankingResponse>()
+    getUserSpendingRanking.mockReturnValueOnce(pending.promise)
+    const wrapper = mountReports(true)
+    try {
+      await flushPromises()
+      expect(getSnapshotV2).toHaveBeenCalledTimes(3)
+      expect(getUserUsageTrend).toHaveBeenCalledTimes(1)
+      expect(getUserSpendingRanking).not.toHaveBeenCalled()
+
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+      const range = getSnapshotV2.mock.calls[1][0]
+      expect(getUserSpendingRanking).toHaveBeenLastCalledWith({
+        start_date: range.start_date, end_date: range.end_date, limit: 12, signal: expect.any(AbortSignal)
+      })
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('rankingLoading')).toBe(true)
+      expect(wrapper.get('.admin-model-card').text()).not.toContain('admin.dashboard.noDataAvailable')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+      expect(getUserSpendingRanking.mock.lastCall![0].signal.aborted).toBe(false)
+      pending.resolve({ ...rankingResponse, ranking: [], total_actual_cost: 0, total_requests: 0, total_tokens: 0 })
+      await flushPromises()
+      expect(wrapper.get('.admin-model-card').text()).toContain('admin.dashboard.noDataAvailable')
+      expect(wrapper.find('.admin-model-card [role="alert"]').exists()).toBe(false)
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+      expect(getSnapshotV2).toHaveBeenCalledTimes(3)
+      expect(getUserUsageTrend).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('cancels old ranking windows while hidden and fetches the current window once when reopened or refreshed', async () => {
+    const old = deferred<typeof rankingResponse>()
+    const next = deferred<typeof rankingResponse>()
+    const later = deferred<typeof rankingResponse>()
+    getUserSpendingRanking.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise).mockReturnValueOnce(later.promise)
+    const wrapper = mountReports(true)
+    try {
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      const oldSignal = getUserSpendingRanking.mock.lastCall![0].signal
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      const toolbar = wrapper.getComponent({ name: 'DashboardToolbar' })
+      const newWindow = { startDate: '2026-12-01T00:00:00', endDate: '2026-12-07T23:59:59', preset: null }
+      toolbar.vm.$emit('dateRangeChange', newWindow)
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(oldSignal.aborted).toBe(true)
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(2)
+      expect(getUserSpendingRanking).toHaveBeenLastCalledWith({
+        start_date: newWindow.startDate, end_date: newWindow.endDate, limit: 12, refresh: true, signal: expect.any(AbortSignal)
+      })
+      expect(wrapper.get('.admin-model-card').text()).not.toContain('admin.dashboard.noDataAvailable')
+      next.resolve(rankingResponse)
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('rankingItems')).toEqual(rankingResponse.ranking)
+      old.resolve({ ...rankingResponse, ranking: [{ ...rankingResponse.ranking[0], username: 'obsolete fixture' }] })
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('rankingItems')).toEqual(rankingResponse.ranking)
+
+      const laterWindow = { startDate: '2026-12-08T00:00:00', endDate: '2026-12-14T23:59:59', preset: null }
+      toolbar.vm.$emit('dateRangeChange', laterWindow)
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(3)
+      expect(getUserSpendingRanking).toHaveBeenLastCalledWith({
+        start_date: laterWindow.startDate, end_date: laterWindow.endDate, limit: 12, signal: expect.any(AbortSignal)
+      })
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('rankingItems')).toEqual([])
+      const pendingSignal = getUserSpendingRanking.mock.lastCall![0].signal
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(3)
+      expect(pendingSignal.aborted).toBe(false)
+      later.resolve(rankingResponse)
+      await flushPromises()
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(4)
+      expect(getUserSpendingRanking).toHaveBeenLastCalledWith(expect.objectContaining({
+        start_date: laterWindow.startDate, end_date: laterWindow.endDate, refresh: true
+      }))
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('invalidates an in-flight ranking on a hidden same-window refresh and fetches it only on reopening', async () => {
+    const old = deferred<typeof rankingResponse>()
+    const fresh = deferred<typeof rankingResponse>()
+    getUserSpendingRanking.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    const wrapper = mountReports(true)
+    const fixedWindow = { startDate: '2026-12-20T00:00:00', endDate: '2026-12-20T23:59:59', preset: 'yesterday' }
+    try {
+      const toolbar = wrapper.getComponent({ name: 'DashboardToolbar' })
+      toolbar.vm.$emit('dateRangeChange', fixedWindow)
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      const oldSignal = getUserSpendingRanking.mock.lastCall![0].signal
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      expect(oldSignal.aborted).toBe(false)
+
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+      expect(oldSignal.aborted).toBe(true)
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(2)
+      expect(getUserSpendingRanking).toHaveBeenLastCalledWith({
+        start_date: fixedWindow.startDate, end_date: fixedWindow.endDate, limit: 12, refresh: true, signal: expect.any(AbortSignal)
+      })
+      fresh.resolve(rankingResponse)
+      await flushPromises()
+      old.resolve({ ...rankingResponse, ranking: [] })
+      await flushPromises()
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('rankingItems')).toEqual(rankingResponse.ranking)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps cached ranking on same-window failure and only retries again by explicit action', async () => {
+    getUserSpendingRanking.mockResolvedValueOnce(rankingResponse)
+      .mockRejectedValueOnce(new AxiosError('timeout', AxiosError.ECONNABORTED))
+      .mockResolvedValueOnce({ ...rankingResponse, ranking: [] })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountReports(true)
+    try {
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      await flushPromises()
+      const chart = wrapper.getComponent({ name: 'ModelDistributionChart' })
+      expect(chart.props('rankingItems')).toEqual(rankingResponse.ranking)
+      const toolbar = wrapper.getComponent({ name: 'DashboardToolbar' })
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      const status = '[data-testid="admin-dashboard-ranking-status"]'
+      expect(wrapper.get(status).text()).toContain('common.reportStale')
+      expect(chart.props('rankingItems')).toEqual(rankingResponse.ranking)
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(2)
+      expect(wrapper.get(status).text()).toContain('common.reportStale')
+      await wrapper.get(status).get('button').trigger('click')
+      await flushPromises()
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(3)
+      expect(wrapper.find(status).exists()).toBe(false)
+      expect(wrapper.get('.admin-model-card').text()).toContain('admin.dashboard.noDataAvailable')
+    } finally {
+      wrapper.unmount()
+      log.mockRestore()
+    }
+  })
+
+  it('does not show empty ranking or an error when the first ranking request is canceled', async () => {
+    getUserSpendingRanking.mockRejectedValueOnce(new AxiosError('canceled', AxiosError.ERR_CANCELED))
+    const wrapper = mountReports(true)
+    try {
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      await flushPromises()
+      const card = wrapper.get('.admin-model-card')
+      expect(card.text()).not.toContain('admin.dashboard.noDataAvailable')
+      expect(card.find('[role="alert"]').exists()).toBe(false)
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps a successful token trend available when the captured model, user trend and ranking requests return 500', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-21T14:21:40Z'))
+    const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(-480)
+    const resolveOptions = Intl.DateTimeFormat.prototype.resolvedOptions
+    const timezone = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockImplementation(function (this: Intl.DateTimeFormat) {
+      return { ...resolveOptions.call(this), timeZone: 'Asia/Shanghai' }
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const adapter = apiClient.defaults.adapter
+    const requests: InternalAxiosRequestConfig[] = []
+    const failures: string[] = []
+    const bounds = { start_date: '2026-12-20T22:21:40', end_date: '2026-12-21T22:21:40' }
+    const snapshot = {
+      generated_at: '2026-12-21T14:21:40Z', start_date: '2026-12-20', end_date: '2026-12-21', granularity: 'hour'
+    }
+    apiClient.defaults.adapter = async (config) => {
+      requests.push(config)
+      const params = config.params
+      const json = (data: unknown): AxiosResponse => ({
+        config, headers: {}, status: 200, statusText: 'OK', data: { code: 0, data }
+      })
+      const fail = (message: string): never => {
+        failures.push(message)
+        throw new AxiosError(message, AxiosError.ERR_BAD_RESPONSE, config, undefined, {
+          config, headers: {}, status: 500, statusText: 'Internal Server Error', data: { code: 500, message }
+        })
+      }
+      switch (config.url) {
+        case '/admin/dashboard/snapshot-v2':
+          if (params.include_stats) return json({ ...snapshot, stats: { ...createDashboardStats(), today_requests: 51 } })
+          if (params.include_model_stats) {
+            if (!params.refresh) return fail('failed to get model statistics')
+            return json({ ...snapshot, models: [modelPoint] })
+          }
+          return json({ ...snapshot, trend: [trendPoint] })
+        case '/admin/dashboard/users-trend':
+          if (!params.refresh) return fail('Failed to get user usage trend')
+          return json({ ...snapshot, trend: [userTrendPoint] })
+        case '/admin/dashboard/users-ranking':
+          if (!params.refresh) return fail('Failed to get user spending ranking')
+          return json(rankingResponse)
+        default: throw new Error('Unexpected dashboard request: ' + config.url)
+      }
+    }
+    getSnapshotV2.mockImplementation(dashboardAPI.getSnapshotV2)
+    getUserUsageTrend.mockImplementation(dashboardAPI.getUserUsageTrend)
+    getUserSpendingRanking.mockImplementation(dashboardAPI.getUserSpendingRanking)
+    const wrapper = mountReports(true)
+
+    try {
+      await flushPromises()
+      expect(failures).toEqual([
+        'failed to get model statistics', 'Failed to get user usage trend'
+      ])
+      expect(wrapper.findAllComponents({ name: 'DashboardStat' })).toHaveLength(8)
+      expect(wrapper.get('[data-testid="admin-stat-requests"]').text()).toContain('51')
+      expect(wrapper.get('.admin-trend-card').text()).toContain('9.00K')
+      expect(wrapper.getComponent({ name: 'TokenUsageTrend' }).props('trendData')).toEqual([trendPoint])
+      const distribution = wrapper.getComponent({ name: 'ModelDistributionChart' })
+      expect(distribution.props('modelStatsError')).toBe(true)
+      expect(distribution.props('rankingError')).toBe(false)
+
+      const include = (stats: boolean, trend: boolean, models: boolean) => ({
+        include_stats: stats, include_trend: trend, include_model_stats: models,
+        include_group_stats: false, include_users_trend: false
+      })
+      const request = (url: string, params: Record<string, unknown>) => ({
+        method: 'get', url, params: { timezone: 'Asia/Shanghai', ...params }, timeout: 180000, signal: expect.any(AbortSignal)
+      })
+      expect(requests.map(({ method, url, params, timeout, signal }) => ({ method, url, params, timeout, signal })))
+        .toEqual([
+          request('/admin/dashboard/snapshot-v2', include(true, false, false)),
+          request('/admin/dashboard/snapshot-v2', { ...bounds, granularity: 'hour', ...include(false, true, false) }),
+          request('/admin/dashboard/snapshot-v2', { ...bounds, granularity: 'hour', ...include(false, false, true) }),
+          request('/admin/dashboard/users-trend', { ...bounds, granularity: 'hour', limit: 12 })
+        ])
+
+      const modelStatus = '[data-testid="admin-dashboard-model-status"]'
+      const rankingStatus = '[data-testid="admin-dashboard-ranking-status"]'
+      const userTrendStatus = '[data-testid="admin-dashboard-user-trend-status"]'
+      expect(wrapper.get(modelStatus).attributes('role')).toBe('alert')
+      expect(wrapper.get(userTrendStatus).attributes('role')).toBe('alert')
+      expect(wrapper.find(rankingStatus).exists()).toBe(false)
+      expect(wrapper.find('[data-testid="admin-dashboard-overview-status"]').exists()).toBe(false)
+
+      await wrapper.get(modelStatus).get('button').trigger('click')
+      await flushPromises()
+      expect(distribution.props('modelStats')).toEqual([modelPoint])
+      expect(wrapper.find(modelStatus).exists()).toBe(false)
+      expect(wrapper.get(userTrendStatus).attributes('role')).toBe('alert')
+
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      await flushPromises()
+      expect(failures.at(-1)).toBe('Failed to get user spending ranking')
+      expect(distribution.props('rankingError')).toBe(true)
+      expect(wrapper.get(rankingStatus).attributes('role')).toBe('alert')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewModelDistribution')
+      await selectDistributionView(wrapper, 'admin.dashboard.viewSpendingRanking')
+      expect(wrapper.get(rankingStatus).attributes('role')).toBe('alert')
+      expect(requests.filter(({ url }) => url === '/admin/dashboard/users-ranking')).toHaveLength(1)
+      await wrapper.get(rankingStatus).get('button').trigger('click')
+      await wrapper.get(userTrendStatus).get('button').trigger('click')
+      await flushPromises()
+      expect(wrapper.find(rankingStatus).exists()).toBe(false)
+      expect(wrapper.find(userTrendStatus).exists()).toBe(false)
+      expect(distribution.props('rankingItems')).toEqual(rankingResponse.ranking)
+      expect(wrapper.get('[data-testid="admin-dashboard-user-trend"]').text()).toContain('7.00K')
+      expect(requests.slice(4).map(({ url, params, method, timeout, signal }) => ({ url, params, method, timeout, signal }))).toEqual([
+        request('/admin/dashboard/snapshot-v2', { ...bounds, granularity: 'hour', ...include(false, false, true), refresh: true }),
+        request('/admin/dashboard/users-ranking', { ...bounds, limit: 12 }),
+        request('/admin/dashboard/users-ranking', { ...bounds, limit: 12, refresh: true }),
+        request('/admin/dashboard/users-trend', { ...bounds, granularity: 'hour', limit: 12, refresh: true })
+      ])
+    } finally {
+      wrapper.unmount()
+      apiClient.defaults.adapter = adapter
+      log.mockRestore()
+      offset.mockRestore()
+      timezone.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the last successful value and chart visible when a same-range refresh times out', async () => {
+    getSnapshotV2.mockImplementation((params) => {
+      if (params.refresh && (params.include_trend || params.include_stats)) {
+        return Promise.reject(new AxiosError('timeout of 180000ms exceeded', AxiosError.ECONNABORTED))
+      }
+      if (params.include_stats) return Promise.resolve({ stats: { ...createDashboardStats(), today_requests: 51 } })
+      return Promise.resolve({ trend: [trendPoint], models: [] })
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountReports()
+    try {
+      await flushPromises()
+      expect(wrapper.get('.admin-trend-card').text()).toContain('9.00K')
+      wrapper.getComponent({ name: 'DashboardToolbar' }).vm.$emit('refresh')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="admin-stat-requests"]').text()).toContain('51')
+      expect(wrapper.get('.admin-trend-card').text()).toContain('9.00K')
+      expect(wrapper.getComponent({ name: 'TokenUsageTrend' }).props('trendData')).toEqual([trendPoint])
+      expect(wrapper.get('.admin-trend-card [role="alert"]').text()).toContain('common.reportStale')
+      expect(wrapper.get('[data-testid="admin-dashboard-overview-status"]').text()).toContain('common.reportStale')
+      expect(wrapper.getComponent({ name: 'ModelDistributionChart' }).props('modelStatsError')).toBe(false)
+    } finally {
+      wrapper.unmount()
+      log.mockRestore()
+    }
+  })
+
+  it('shows selected-range totals from the successful trend with a placeholder for unavailable account cost', async () => {
+    getSnapshotV2.mockImplementation((params) => {
+      if (params.include_stats) return Promise.resolve({ stats: { ...createDashboardStats(), today_requests: 51 } })
+      if (params.include_model_stats) return Promise.reject(new Error('failed to get model statistics'))
+      return Promise.resolve({ trend: [trendPoint] })
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountReports()
+    try {
+      await flushPromises()
+      wrapper.getComponent({ name: 'DashboardToolbar' }).vm.$emit('dateRangeChange', {
+        startDate: '2026-12-21T00:00:00', endDate: '2026-12-21T23:59:59', preset: null
+      })
+      await flushPromises()
+      expect(wrapper.get('[data-testid="admin-stat-requests"] .dashboard-stat-value').text()).toBe('37')
+      const tokens = wrapper.get('[data-testid="admin-stat-tokens"]')
+      expect(tokens.get('.dashboard-stat-value').text()).toBe('9.00K')
+      expect(tokens.text()).toContain('$3.80')
+      expect(tokens.text()).toContain('admin.dashboard.accountCost -')
+      expect(tokens.text()).not.toContain('$0.0000')
+    } finally {
+      wrapper.unmount()
+      log.mockRestore()
+    }
+  })
+
+  it('ignores a late response and a late failure from refresh after changing chart granularity', async () => {
+    const oldTrend = deferred<{ trend: typeof trendPoint[] }>()
+    const oldUsersTrend = deferred<{ trend: typeof userTrendPoint[] }>()
+    getSnapshotV2.mockImplementation((params) => {
+      if (params.include_stats) return Promise.resolve({ stats: { ...createDashboardStats(), today_requests: 51 } })
+      if (params.include_model_stats) return Promise.resolve({ models: [modelPoint] })
+      if (params.refresh) return oldTrend.promise
+      return Promise.resolve({ trend: [{ ...trendPoint, total_tokens: params.granularity === 'day' ? 19000 : 9000 }] })
+    })
+    getUserUsageTrend.mockImplementation((params) => params.refresh
+      ? oldUsersTrend.promise
+      : Promise.resolve({ trend: [userTrendPoint] }))
+    getUserSpendingRanking.mockResolvedValue(rankingResponse)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountReports()
+    try {
+      await flushPromises()
+      wrapper.getComponent({ name: 'ModelDistributionChart' }).vm.$emit('view-change', 'spending_ranking')
+      await flushPromises()
+      const toolbar = wrapper.getComponent({ name: 'DashboardToolbar' })
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(toolbar.props('refreshing')).toBe(true)
+      const superseded = getSnapshotV2.mock.calls.find(([params]) => params.refresh && params.include_trend)![0].signal
+      const supersededUsers = getUserUsageTrend.mock.lastCall![0].signal
+
+      toolbar.vm.$emit('update:granularity', 'day')
+      toolbar.vm.$emit('granularityChange', 'day')
+      await flushPromises()
+      expect(superseded.aborted).toBe(true)
+      expect(supersededUsers.aborted).toBe(true)
+      expect(toolbar.props('refreshing')).toBe(false)
+      expect(getSnapshotV2.mock.calls.filter(([params]) => params.include_model_stats)).toHaveLength(2)
+      expect(getUserSpendingRanking).toHaveBeenCalledTimes(2)
+
+      oldTrend.resolve({ trend: [trendPoint] })
+      oldUsersTrend.reject(new Error('late 500'))
+      await flushPromises()
+      expect(wrapper.get('.admin-trend-card').text()).toContain('19.00K')
+      expect(wrapper.get('[data-testid="admin-dashboard-user-trend"]').text()).toContain('7.00K')
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      expect(log).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      log.mockRestore()
+    }
+  })
+
+  it('restores chart successes independently of overview and does not reuse them after a refresh moves the range', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-21T14:21:40Z'))
+    let revalidating = false
+    getSnapshotV2.mockImplementation((params) => {
+      if (params.include_stats && revalidating) return Promise.resolve({ stats: { ...createDashboardStats(), today_requests: 53 } })
+      if (params.include_stats || revalidating) return Promise.reject(new Error('report failed'))
+      return Promise.resolve({ trend: [trendPoint], models: [modelPoint] })
+    })
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const first = mountReports()
+    let restored: ReturnType<typeof mountReports> | undefined
+    try {
+      await flushPromises()
+      expect(first.findAllComponents({ name: 'DashboardStat' })).toHaveLength(0)
+      expect(first.get('.admin-trend-card').text()).toContain('9.00K')
+      first.unmount()
+
+      revalidating = true
+      restored = mountReports()
+      await flushPromises()
+      expect(restored.get('.admin-trend-card').text()).toContain('9.00K')
+      expect(restored.get('.admin-trend-card [role="alert"]').text()).toContain('common.reportStale')
+      const distribution = restored.getComponent({ name: 'ModelDistributionChart' })
+      expect(distribution.props('modelStats')).toEqual([modelPoint])
+      expect(distribution.props('modelStatsError')).toBe(false)
+
+      const toolbar = restored.getComponent({ name: 'DashboardToolbar' })
+      toolbar.vm.$emit('update:startDate', '2026-12-21T00:00:00')
+      toolbar.vm.$emit('update:endDate', '2026-12-22T00:00:00')
+      toolbar.vm.$emit('refresh')
+      await flushPromises()
+      expect(restored.get('[data-testid="admin-stat-requests"]').text()).toContain('53')
+      expect(restored.get('.admin-trend-card').text()).not.toContain('9.00K')
+      expect(restored.get('.admin-trend-card [role="alert"]').text()).not.toContain('common.reportStale')
+      expect(restored.findComponent({ name: 'TokenUsageTrend' }).exists()).toBe(false)
+      expect(distribution.props('modelStats')).toEqual([])
+      expect(distribution.props('modelStatsError')).toBe(true)
+      expect(getSnapshotV2).toHaveBeenCalledWith(expect.objectContaining({
+        start_date: '2026-12-21T00:00:00', end_date: '2026-12-22T00:00:00', refresh: true, include_trend: true
+      }))
+    } finally {
+      if (restored) restored.unmount()
+      else first.unmount()
+      log.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not report cancellations and discards requests invalidated by the view cache or unmount', async () => {
+    const trend = deferred<{ trend: typeof trendPoint[] }>()
+    const ranking = deferred<typeof rankingResponse>()
+    getSnapshotV2.mockImplementation((params) => {
+      if (params.include_stats) return Promise.resolve({ stats: createDashboardStats() })
+      if (params.include_trend) return trend.promise
+      return Promise.resolve({ models: [modelPoint] })
+    })
+    getUserUsageTrend.mockRejectedValueOnce(new AxiosError('canceled', AxiosError.ERR_CANCELED))
+    getUserSpendingRanking.mockImplementationOnce(() => ranking.promise)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const wrapper = mountReports()
+    try {
+      await flushPromises()
+      wrapper.getComponent({ name: 'ModelDistributionChart' }).vm.$emit('view-change', 'spending_ranking')
+      await flushPromises()
+      const recent = wrapper.get('[data-testid="admin-dashboard-user-trend"]')
+      expect(recent.text()).not.toContain('admin.dashboard.noDataAvailable')
+      expect(recent.find('[role="alert"]').exists()).toBe(false)
+
+      clearViewCache()
+      trend.resolve({ trend: [trendPoint] })
+      await flushPromises()
+      expect(wrapper.get('.admin-trend-card').text()).not.toContain('9.00K')
+      expect(wrapper.findComponent({ name: 'TokenUsageTrend' }).exists()).toBe(false)
+      expect(log).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      log.mockRestore()
+    }
+    expect(getUserSpendingRanking.mock.calls[0][0].signal.aborted).toBe(true)
+    ranking.resolve(rankingResponse)
+    await flushPromises()
+    expect(getViewCache('admin:dashboard:report:users-ranking')).toBeUndefined()
+  })
+
   it('uses last 24 hours as default dashboard range', async () => {
     mount(DashboardView, {
       global: {
@@ -178,7 +718,7 @@ describe('admin DashboardView', () => {
     expect(new Date(range.end_date).getTime() - new Date(range.start_date).getTime()).toBe(86400000)
     expect(Math.abs(Date.now() - new Date(range.end_date).getTime())).toBeLessThan(5000)
 
-    expect(getSnapshotV2).toHaveBeenCalledTimes(2)
+    expect(getSnapshotV2).toHaveBeenCalledTimes(3)
     expect(getSnapshotV2).toHaveBeenNthCalledWith(1, expect.objectContaining({
       include_stats: true,
       include_trend: false,
@@ -186,6 +726,16 @@ describe('admin DashboardView', () => {
     }))
     expect(getSnapshotV2).toHaveBeenNthCalledWith(2, expect.objectContaining({
       include_stats: false,
+      include_trend: true,
+      include_model_stats: false,
+      start_date: range.start_date,
+      end_date: range.end_date,
+      granularity: 'hour'
+    }))
+    expect(getSnapshotV2).toHaveBeenNthCalledWith(3, expect.objectContaining({
+      include_stats: false,
+      include_trend: false,
+      include_model_stats: true,
       start_date: range.start_date,
       end_date: range.end_date,
       granularity: 'hour'
@@ -218,7 +768,7 @@ describe('admin DashboardView', () => {
       await flushPromises()
       expect(wrapper.findAllComponents({ name: 'DashboardStat' })).toHaveLength(8)
       expect(wrapper.findComponent({ name: 'TokenUsageTrend' }).exists()).toBe(false)
-      expect(wrapper.get('[role="alert"]').text()).toBe('admin.dashboard.failedToLoad')
+      expect(wrapper.get('[data-testid="admin-dashboard-trend-status"]').text()).toContain('admin.dashboard.failedToLoad')
       const chart = wrapper.getComponent({ name: 'ModelDistributionChart' })
       expect(chart.props('modelStatsError')).toBe(true)
       expect(chart.props('rankingError')).toBe(false)
@@ -229,6 +779,8 @@ describe('admin DashboardView', () => {
   })
 
   it('keeps every stat number in the eight tiles and the group pricing link', async () => {
+    const authStore = useAuthStore()
+    authStore.user = { id: 1, role: 'admin' } as NonNullable<typeof authStore.user>
     getSnapshotV2.mockResolvedValue({
       stats: {
         ...createDashboardStats(),
@@ -274,6 +826,32 @@ describe('admin DashboardView', () => {
     expect(links).toContain('/admin/tickets')
     expect(links).toContain('/admin/settings')
     wrapper.unmount()
+  })
+
+  it('uses public payment availability for delegated quick links and keeps settings primary-only', async () => {
+    const authStore = useAuthStore()
+    const appStore = useAppStore()
+    const adminSettingsStore = useAdminSettingsStore()
+    authStore.user = { id: 2, role: 'admin' } as NonNullable<typeof authStore.user>
+    adminSettingsStore.setPaymentEnabledLocal(false)
+    appStore.cachedPublicSettings!.payment_enabled = true
+    const wrapper = mountReports()
+    const links = () => wrapper.getComponent({ name: 'DashboardQuickLinks' })
+      .findAllComponents({ name: 'RouterLink' }).map(link => link.props('to'))
+
+    try {
+      await flushPromises()
+      expect(links()).toContain('/admin/orders')
+      expect(links()).toContain('/admin/accounts')
+      expect(links()).not.toContain('/admin/settings')
+
+      adminSettingsStore.setPaymentEnabledLocal(true)
+      appStore.cachedPublicSettings!.payment_enabled = false
+      await flushPromises()
+      expect(links()).not.toContain('/admin/orders')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('surfaces account pool ratelimit/overload badges and gates quick actions by role, simple mode, payment and unread tickets', async () => {
@@ -442,6 +1020,8 @@ describe('admin DashboardView', () => {
       expect(wrapper.get('[data-testid="admin-stat-tokens"]').text()).toContain('$4.50')
 
       // Manual refresh passes refresh: true to all dashboard endpoints
+      wrapper.getComponent({ name: 'ModelDistributionChart' }).vm.$emit('view-change', 'spending_ranking')
+      await flushPromises()
       getSnapshotV2.mockClear()
       getUserUsageTrend.mockClear()
       getUserSpendingRanking.mockClear()
@@ -496,6 +1076,9 @@ describe('admin DashboardView', () => {
     try {
       await flushPromises()
       const toolbar = wrapper.getComponent({ name: 'DashboardToolbar' })
+      expect(toolbar.props('refreshing')).toBe(false)
+      wrapper.getComponent({ name: 'ModelDistributionChart' }).vm.$emit('view-change', 'spending_ranking')
+      await flushPromises()
       expect(toolbar.props('refreshing')).toBe(true)
 
       resolveRanking({
@@ -555,6 +1138,10 @@ describe('admin DashboardView', () => {
     expect(card.text()).toContain('¥880.00')
     expect(adminWrapper.find('[data-testid="admin-dashboard-upstream-anomalies-btn"]').exists()).toBe(true)
     expect(adminWrapper.find('[data-testid="admin-dashboard-upstream-accounts-btn"]').exists()).toBe(true)
+    const monitorLinks = adminWrapper.findAllComponents({ name: 'RouterLink' })
+      .filter(link => card.element.contains(link.element)).map(link => link.props('to'))
+    expect(monitorLinks.filter(to => to === '/admin/upstream-monitor')).toHaveLength(3)
+    expect(monitorLinks).not.toContain('/admin/accounts/upstream-ops')
     adminWrapper.unmount()
 
     getUpstreamMonitorOverview.mockClear()

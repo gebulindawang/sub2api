@@ -37,6 +37,23 @@ describe('AccountCacheRateCell', () => {
     expect(wrapper.find('[data-testid="cache-rate-active"]').exists()).toBe(false)
   })
 
+  it('shows requests without a fabricated rate when the input denominator is zero', () => {
+    const wrapper = mount(AccountCacheRateCell, {
+      props: {
+        stats: {
+          requests: 6, cache_hit_requests: 0, input_tokens: 0, cache_read_tokens: 0,
+          cache_creation_tokens: 0, cache_rate: null, request_hit_rate: 0
+        }
+      }
+    })
+    const value = wrapper.get('[data-testid="cache-rate-value"]')
+    expect(value.text()).toBe('—')
+    expect(value.classes().join(' ')).not.toContain('text-rose')
+    expect(wrapper.text()).toContain('admin.accounts.cacheRate.requestsShort:{"count":"6"}')
+    expect(wrapper.find('[role="progressbar"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="cache-rate-idle"]').exists()).toBe(false)
+  })
+
   it('renders healthy emerald tier for >= 60% cache rate', () => {
     const wrapper = mount(AccountCacheRateCell, {
       props: {

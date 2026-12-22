@@ -2,7 +2,10 @@ package dto
 
 import (
 	"fmt"
+	"slices"
 	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 )
 
 // ObserverUsageLog is an explicit output contract. It cannot inherit future
@@ -88,8 +91,24 @@ func UsageLogForObserver(l AdminUsageLog) ObserverUsageLog {
 		APIKey:  AccountSummary{ID: l.APIKeyID, Name: fmt.Sprintf("key#%d", l.APIKeyID)},
 		Account: AccountSummary{ID: l.AccountID, Name: fmt.Sprintf("upstream#%d", l.AccountID)},
 	}
-	if l.GroupID != nil {
-		out.Group = &AccountSummary{ID: *l.GroupID, Name: fmt.Sprintf("group#%d", *l.GroupID)}
+	if l.GroupID != nil && *l.GroupID > 0 {
+		out.Group = &AccountSummary{ID: *l.GroupID, Name: observerGroupName(*l.GroupID)}
+	}
+	return out
+}
+
+func observerGroupName(id int64) string {
+	return fmt.Sprintf("group#%d", id)
+}
+
+// GroupStatsForObserver keeps the shared report intact and leaves the ungrouped bucket unnamed.
+func GroupStatsForObserver(groups []usagestats.GroupStat) []usagestats.GroupStat {
+	out := slices.Clone(groups)
+	for i := range out {
+		out[i].GroupName = ""
+		if out[i].GroupID > 0 {
+			out[i].GroupName = observerGroupName(out[i].GroupID)
+		}
 	}
 	return out
 }

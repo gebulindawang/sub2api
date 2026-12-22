@@ -83,6 +83,19 @@ describe('GroupDistributionChart', () => {
     expect(label).toBe('group-a: 1.20K (66.7%)')
   })
 
+  it('renders observer aliases in the chart, rows and titles when the snapshot replaces admin names', async () => {
+    const wrapper = mount(GroupDistributionChart, { props: { groupStats } })
+    const aliases = groupStats.map(group => ({ ...group, group_name: 'group#' + group.group_id }))
+    await wrapper.setProps({ groupStats: aliases, enableBreakdown: false })
+    expect(JSON.parse(wrapper.get('.chart-data').text()).labels).toEqual(['group#1', 'group#2'])
+    for (const [index, row] of wrapper.findAll('tbody tr').entries()) {
+      expect(row.text()).toContain(aliases[index].group_name)
+      expect(row.get('[title]').attributes('title')).toBe(aliases[index].group_name)
+      expect(wrapper.html()).not.toContain(groupStats[index].group_name)
+    }
+    wrapper.unmount()
+  })
+
   it('uses actual_cost and reorders rows in actual cost mode', () => {
     const wrapper = mount(GroupDistributionChart, {
       props: {

@@ -525,7 +525,8 @@ func TestAccountRepo_SchedulerSnapshotAndOpsStatsSkipWideGroups(t *testing.T) {
 			session_window_status TEXT NULL,
 			quota_dimension TEXT NOT NULL DEFAULT 'none',
 			subsite_id INTEGER NULL,
-			parent_account_id INTEGER NULL
+			parent_account_id INTEGER NULL,
+			created_by INTEGER NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS account_groups (
 			account_id INTEGER NOT NULL,

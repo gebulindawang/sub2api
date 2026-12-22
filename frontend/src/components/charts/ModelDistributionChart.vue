@@ -29,15 +29,18 @@
         />
         <UTabs
           v-if="enableRankingView"
-          v-model="activeView"
+          :model-value="activeView"
           :items="viewItems"
           :content="false"
           color="neutral"
           size="xs"
           :ui="segmentedTabsUi"
+          @update:model-value="onViewChange"
         />
       </div>
     </template>
+
+    <slot name="report-status" :view="activeView" />
 
     <div v-if="activeView === 'model_distribution' && loading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
@@ -109,16 +112,20 @@
         />
       </template>
     </DistributionPanel>
-    <div v-else-if="activeView === 'model_distribution'" class="flex h-48 items-center justify-center text-sm text-muted" :role="modelStatsError ? 'alert' : undefined">
-      {{ t(modelStatsError ? 'admin.dashboard.failedToLoad' : 'admin.dashboard.noDataAvailable') }}
-    </div>
+    <template v-else-if="activeView === 'model_distribution'">
+      <div v-if="!modelStatsError || !$slots['report-status']" class="flex h-48 items-center justify-center text-sm text-muted" :role="modelStatsError ? 'alert' : undefined">
+        {{ t(modelStatsError ? 'admin.dashboard.failedToLoad' : 'admin.dashboard.noDataAvailable') }}
+      </div>
+    </template>
 
     <div v-else-if="rankingLoading" class="flex h-48 items-center justify-center">
       <LoadingSpinner />
     </div>
-    <div v-else-if="rankingError" class="flex h-48 items-center justify-center text-sm text-muted">
-      {{ t('admin.dashboard.failedToLoad') }}
-    </div>
+    <template v-else-if="rankingError">
+      <div v-if="!$slots['report-status']" role="alert" class="flex h-48 items-center justify-center text-sm text-muted">
+        {{ t('admin.dashboard.failedToLoad') }}
+      </div>
+    </template>
     <DistributionPanel
       v-else-if="rankingDisplayItems.length > 0 && rankingChartData"
       :chart-data="rankingChartData"
@@ -140,7 +147,7 @@
         </span>
       </template>
     </DistributionPanel>
-    <div v-else class="flex h-48 items-center justify-center text-sm text-muted">
+    <div v-else-if="rankingReady" class="flex h-48 items-center justify-center text-sm text-muted">
       {{ t('admin.dashboard.noDataAvailable') }}
     </div>
   </UCard>
@@ -165,6 +172,7 @@ const { t } = useI18n()
 
 type DistributionMetric = 'tokens' | 'actual_cost'
 type ModelSource = 'requested' | 'upstream' | 'mapping'
+type DistributionView = 'model_distribution' | 'spending_ranking'
 type RankingDisplayItem = UserSpendingRankingItem & { isOther?: boolean }
 const props = withDefaults(defineProps<{
   modelStats: ModelStat[]
@@ -186,6 +194,7 @@ const props = withDefaults(defineProps<{
   showAccountCost?: boolean
   rankingLoading?: boolean
   rankingError?: boolean
+  rankingReady?: boolean
   startDate?: string
   endDate?: string
   filters?: Record<string, any>
@@ -205,7 +214,8 @@ const props = withDefaults(defineProps<{
   enableBreakdown: true,
   showAccountCost: true,
   rankingLoading: false,
-  rankingError: false
+  rankingError: false,
+  rankingReady: true
 })
 
 const { expandedKey, breakdownItems, breakdownLoading, breakdownFailed, toggle, retryBreakdown } =
@@ -228,12 +238,19 @@ const toggleBreakdown = (type: string, id: string) => {
 const emit = defineEmits<{
   'update:metric': [value: DistributionMetric]
   'update:source': [value: ModelSource]
+  'view-change': [view: DistributionView]
   'ranking-click': [item: UserSpendingRankingItem]
 }>()
 
 const enableRankingView = computed(() => props.enableRankingView)
 const showAccountCost = computed(() => props.showAccountCost)
-const activeView = ref<'model_distribution' | 'spending_ranking'>('model_distribution')
+const activeView = ref<DistributionView>('model_distribution')
+
+function onViewChange(view: string | number) {
+  if ((view !== 'model_distribution' && view !== 'spending_ranking') || view === activeView.value) return
+  activeView.value = view
+  emit('view-change', view)
+}
 
 const theme = useChartTheme()
 const onMetricChange = (value: string | number) => emit('update:metric', value as DistributionMetric)

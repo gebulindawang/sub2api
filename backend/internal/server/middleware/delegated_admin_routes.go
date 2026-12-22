@@ -29,10 +29,10 @@ var delegatedOperationsRoutes = func() map[string]map[string]struct{} {
 		POST: {"/models/metadata/sync"},
 	})
 	add("/upstream-monitor", routeMethods{
-		GET:    {"/accounts", "/accounts/:id/history", "/alert-rules", "/alerts", "/announcements", "/channels", "/channels/:id", "/channels/:id/balance", "/channels/:id/subscriptions", "/channels/:id/subscriptions/usage", "/overview", "/rate-changes", "/trend"},
-		POST:   {"/alerts/:id/ack", "/sample"},
-		PUT:    {"/alert-rules"},
-		DELETE: {"/alert-rules/:id"},
+		GET:    {"/accounts", "/accounts/:id/history", "/alert-rules", "/alerts", "/announcements", "/channels", "/channels/:id", "/channels/:id/api-key-groups", "/channels/:id/api-keys", "/channels/:id/balance", "/channels/:id/recharge", "/channels/:id/subscriptions", "/channels/:id/subscriptions/usage", "/export", "/overview", "/rate-changes", "/trend"},
+		POST:   {"/alerts/:id/ack", "/channels", "/channels/:id/announcements/sync", "/channels/:id/api-keys", "/channels/:id/api-keys/:key_id/reveal", "/channels/:id/login", "/channels/:id/recharge", "/channels/:id/redeem", "/channels/:id/subscriptions", "/sample"},
+		PUT:    {"/alert-rules", "/channels/:id", "/channels/:id/api-keys/:key_id"},
+		DELETE: {"/alert-rules/:id", "/channels/:id", "/channels/:id/api-keys/:key_id"},
 	})
 	add("/audit-logs", routeMethods{
 		GET: {"/group-rate-changes"},
@@ -71,8 +71,8 @@ var delegatedOperationsRoutes = func() map[string]map[string]struct{} {
 		DELETE: {"/:id", "/:id/composite-routes/:route_id", "/:id/rate-multipliers", "/:id/rpm-overrides"},
 	})
 	add("/accounts", routeMethods{
-		GET:    {"", "/:id", "/:id/claude/reset-credits", "/:id/grok-media-eligibility", "/:id/model-whitelist-auto-sync", "/:id/models", "/:id/ollama-cloud-usage", "/:id/schedulable-timers", "/:id/stats", "/:id/temp-unschedulable", "/:id/today-stats", "/:id/usage", "/antigravity/default-model-mapping", "/upstream-billing-rates"},
-		POST:   {"", "/:id/apply-oauth-credentials", "/:id/claude/reset-credits/redeem", "/:id/clear-error", "/:id/clear-rate-limit", "/:id/duplicate", "/:id/model-whitelist-auto-sync/run", "/:id/models/sync-upstream", "/:id/ollama-cloud-usage/refresh", "/:id/recover-state", "/:id/refresh", "/:id/refresh-tier", "/:id/reset-quota", "/:id/revert-proxy-fallback", "/:id/schedulable", "/:id/schedulable-timers", "/:id/schedulable-timers/preview", "/:id/set-privacy", "/:id/test", "/:id/upstream-billing-probe", "/batch", "/batch-clear-error", "/batch-delete", "/batch-refresh", "/batch-refresh-tier", "/bulk-update", "/check-mixed-channel", "/cookie-auth", "/exchange-code", "/exchange-setup-token-code", "/generate-auth-url", "/generate-setup-token-url", "/model-whitelist-auto-sync/run", "/models/sync-upstream-preview", "/setup-token-cookie-auth", "/sync/crs", "/sync/crs/preview", "/today-stats/batch", "/upstream-billing-probe/batch", "/usage/batch"},
+		GET:    {"", "/:id", "/:id/claude/reset-credits", "/:id/grok-media-eligibility", "/:id/model-whitelist-auto-sync", "/:id/models", "/:id/ollama-cloud-usage", "/:id/schedulable-timers", "/:id/stats", "/:id/temp-unschedulable", "/:id/today-stats", "/:id/usage", "/antigravity/default-model-mapping", "/group-cache-summary", "/upstream-billing-rates"},
+		POST:   {"", "/:id/apply-oauth-credentials", "/:id/claude/reset-credits/redeem", "/:id/clear-error", "/:id/clear-rate-limit", "/:id/duplicate", "/:id/model-whitelist-auto-sync/run", "/:id/models/sync-upstream", "/:id/ollama-cloud-usage/refresh", "/:id/recover-state", "/:id/refresh", "/:id/refresh-tier", "/:id/reset-quota", "/:id/revert-proxy-fallback", "/:id/schedulable", "/:id/schedulable-timers", "/:id/schedulable-timers/preview", "/:id/set-privacy", "/:id/test", "/:id/upstream-billing-probe", "/batch", "/batch-clear-error", "/batch-delete", "/batch-refresh", "/batch-refresh-tier", "/bulk-update", "/cache-stats/batch", "/check-mixed-channel", "/cookie-auth", "/exchange-code", "/exchange-setup-token-code", "/generate-auth-url", "/generate-setup-token-url", "/model-whitelist-auto-sync/run", "/models/sync-upstream-preview", "/setup-token-cookie-auth", "/sync/crs", "/sync/crs/preview", "/today-stats/batch", "/upstream-billing-probe/batch", "/usage/batch"},
 		PUT:    {"/:id", "/:id/grok-media-eligibility", "/:id/ollama-cloud-usage/auto-refresh", "/:id/upstream-billing-probe"},
 		DELETE: {"/:id", "/:id/schedulable-timers/:action", "/:id/temp-unschedulable"},
 	})
@@ -149,22 +149,14 @@ var delegatedOperationsRoutes = func() map[string]map[string]struct{} {
 		DELETE: {"/:id"},
 	})
 	add("/channels", routeMethods{
-		GET:    {"", "/:id", "/:id/operations", "/model-pricing", "/operations/snapshot", "/pricing/sync-models"},
-		POST:   {"", "/:id/duplicate", "/:id/operations"},
+		GET:    {"", "/:id", "/:id/operations", "/model-pricing", "/operations/snapshot", "/pricing/integrity", "/pricing/sync-models"},
+		POST:   {"", "/:id/duplicate", "/:id/operations", "/billing-preview", "/domestic-pricing-batch", "/pricing/sync-upstream-time-pricing"},
 		PUT:    {"/:id"},
 		DELETE: {"/:id"},
 	})
-	add("/channel-monitors", routeMethods{
-		GET:    {"", "/:id", "/:id/history"},
-		POST:   {"", "/:id/duplicate", "/:id/run"},
-		PUT:    {"/:id"},
-		DELETE: {"/:id"},
-	})
-	add("/channel-monitor-templates", routeMethods{
-		GET:    {"", "/:id", "/:id/monitors"},
-		POST:   {"", "/:id/apply"},
-		PUT:    {"/:id"},
-		DELETE: {"/:id"},
+	// 渠道定价页首屏只读取 Web Search 模拟配置；设置页其他接口继续仅主管可用。
+	add("/settings", routeMethods{
+		GET: {"/web-search-emulation"},
 	})
 	add("/affiliates", routeMethods{
 		GET: {"/invites", "/rebates", "/transfers"},
@@ -192,3 +184,21 @@ var delegatedOperationsRoutes = func() map[string]map[string]struct{} {
 	})
 	return routes
 }()
+
+// DelegatedAdminRoute is one exact (method, full path) delegated-admin allowlist entry.
+type DelegatedAdminRoute struct {
+	Method string
+	Path   string
+}
+
+// DelegatedAdminRouteEntries returns every exact allowlist entry so route-tree
+// coverage tests can verify each one is backed by a registered admin route.
+func DelegatedAdminRouteEntries() []DelegatedAdminRoute {
+	entries := make([]DelegatedAdminRoute, 0)
+	for method, paths := range delegatedOperationsRoutes {
+		for path := range paths {
+			entries = append(entries, DelegatedAdminRoute{Method: method, Path: path})
+		}
+	}
+	return entries
+}

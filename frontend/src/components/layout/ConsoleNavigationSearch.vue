@@ -331,13 +331,24 @@ const destinations = computed((): Destination[] => {
         group: 'admin' as const,
       })),
   ]
-  if (auth.isDelegatedAdmin) {
-    const allowed = admin.filter(item => isDelegatedAdminPage(item.path))
-    return auth.isSimpleMode ? allowed : [...allowed, ...personal]
-  }
+  const visibleAdmin = auth.isDelegatedAdmin ? admin.filter(item => isDelegatedAdminPage(item.path)) : admin
+  const simpleChannelDestinations: Destination[] = auth.isSimpleMode
+    ? [
+        ...(availableChannelsEnabledForUser
+          ? [{ path: '/available-channels', label: t('nav.availableChannels'), icon: 'i-lucide-layers', group: 'admin' as const, keywords: ['channels', 'available channels', '可用渠道'] }]
+          : []),
+        { path: '/admin/channels/pricing', label: t('nav.channelPricing'), icon: 'i-lucide-layers', group: 'admin' as const, keywords: ['channels', 'channel pricing', '渠道定价', '渠道管理'] },
+        ...(isFeatureFlagEnabled(FeatureFlags.channelMonitor)
+          ? [
+              { path: '/monitor', label: t('nav.channelStatus'), icon: 'i-lucide-activity', group: 'admin' as const, keywords: ['monitor', 'channel status', '渠道状态', '监控'] },
+              { path: '/admin/channels/monitor', label: t('nav.channelMonitor'), icon: 'i-lucide-activity', group: 'admin' as const, keywords: ['monitor', 'channel monitor', '监控配置', '渠道监控'] },
+            ]
+          : []),
+      ].filter(item => !auth.isDelegatedAdmin || !item.path.startsWith('/admin/') || isDelegatedAdminPage(item.path))
+    : []
   return auth.isSimpleMode
-    ? [...admin, { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round', group: 'admin' }]
-    : [...admin, ...personal]
+    ? [...visibleAdmin, ...simpleChannelDestinations, { path: '/keys', label: t('nav.apiKeys'), icon: 'i-lucide-key-round', group: 'admin' }]
+    : [...visibleAdmin, ...personal]
 })
 
 // Settings sub-sections (brand logins, captcha, payment, ...). Only the full

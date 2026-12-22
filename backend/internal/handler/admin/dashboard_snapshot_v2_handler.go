@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/usagestats"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -93,7 +94,8 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 	includeUsersTrend := parseBoolQueryWithDefault(c.Query("include_users_trend"), false)
 	// Observer responses must not retrieve identity-bearing user series or
 	// reuse the owner-only cache entry/ETag containing those series.
-	if middleware.IsAdminObserver(c) {
+	observer := middleware.IsAdminObserver(c)
+	if observer {
 		includeUsersTrend = false
 	}
 	usersTrendLimit := 12
@@ -214,6 +216,19 @@ func (h *DashboardHandler) GetSnapshotV2(c *gin.Context) {
 		}
 		response.Error(c, 500, err.Error())
 		return
+	}
+	if observer && includeGroups {
+		// Both the in-memory pointer and Redis JSON represent the full report.
+		// Derive the observer's body and validator before checking If-None-Match.
+		snapshot, err := snapshotPayloadAs[*dashboardSnapshotV2Response](cached.Payload)
+		if err != nil || snapshot == nil {
+			response.Error(c, http.StatusInternalServerError, "Failed to read dashboard snapshot")
+			return
+		}
+		view := *snapshot
+		view.Groups = dto.GroupStatsForObserver(snapshot.Groups)
+		cached.Payload = &view
+		cached.ETag = buildETagFromAny(&view)
 	}
 	if cached.ETag != "" {
 		c.Header("ETag", cached.ETag)

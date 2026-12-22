@@ -459,6 +459,9 @@ func matchPersonalAPIKeyForbiddenPath(target string) bool {
 
 	// 1. 任何方法（含 GET）都禁止访问的高敏安全、凭证、工单与风控前缀。
 	forbiddenPrefixes := []string{
+		// These GET endpoints allocate deposit addresses and update the address pool.
+		"/api/v1/crypto/deposit-addresses",
+		"/api/v1/crypto/deposit-info",
 		"/api/v1/user/personal-api-key",
 		"/api/v1/user/password",
 		"/api/v1/user/account-bindings",

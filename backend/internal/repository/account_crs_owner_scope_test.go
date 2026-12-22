@@ -2,11 +2,13 @@ package repository
 
 import (
 	"context"
+	"strings"
+	"testing"
+
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/stretchr/testify/require"
-	"testing"
 )
 
 func TestCRSAndDuplicateLookupsApplyAccountOwnerScope(t *testing.T) {
@@ -39,10 +41,12 @@ func TestCRSAndDuplicateLookupsApplyAccountOwnerScope(t *testing.T) {
 					require.NoError(t, err)
 					require.Empty(t, accounts)
 				}
+				_, where, found := strings.Cut(query, "WHERE")
+				require.True(t, found)
 				if poolOwner {
-					require.NotContains(t, query, "created_by")
+					require.NotContains(t, where, "created_by")
 				} else {
-					require.Contains(t, query, "created_by")
+					require.Contains(t, where, "created_by")
 				}
 				require.NoError(t, mock.ExpectationsWereMet())
 			})

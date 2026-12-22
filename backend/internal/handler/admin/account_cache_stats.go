@@ -97,6 +97,64 @@ type GroupCacheSummaryAggregate struct {
 	RequestHitRate      *float64 `json:"request_hit_rate"`
 }
 
+func ensureAccountCacheStatsOwnerScope(c *gin.Context) bool {
+	if _, _, scoped := service.AccountOwnerScopeDetail(c.Request.Context()); scoped {
+		return true
+	}
+	subject, ok := middleware.GetAuthSubjectFromContext(c)
+	if !ok || subject.UserID <= 0 {
+		response.Unauthorized(c, "Authorization required")
+		return false
+	}
+	ctx := service.WithAccountOwnerScope(c.Request.Context(), subject.UserID, service.PrimaryAdminUserID)
+	c.Request = c.Request.WithContext(ctx)
+	return true
+}
+
+func (h *AccountHandler) getMainSiteCacheStatsGroup(ctx context.Context, groupID int64) (*service.Group, error) {
+	group, err := h.adminService.GetGroup(ctx, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if group == nil {
+		return nil, service.ErrGroupNotFound
+	}
+	if group.IsSelfOperated() {
+		return nil, service.ErrSubsiteSelfOperatedIsolation
+	}
+	return group, nil
+}
+
+func (h *AccountHandler) filterAccountCacheStatsIDs(c *gin.Context, ids []int64, requireAllIDs bool) ([]int64, bool) {
+	accounts, err := h.adminService.GetAccountsByIDs(c.Request.Context(), ids)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return nil, false
+	}
+	byID := make(map[int64]*service.Account, len(accounts))
+	for _, account := range accounts {
+		if account != nil {
+			byID[account.ID] = account
+		}
+	}
+	adminID, fullPool, _ := service.AccountOwnerScopeDetail(c.Request.Context())
+	visible := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		account := byID[id]
+		if account == nil || !service.AccountVisibleToOwner(account.CreatedBy, adminID, fullPool) {
+			if requireAllIDs {
+				response.ErrorFrom(c, service.ErrAccountNotFound)
+				return nil, false
+			}
+			continue
+		}
+		if !account.IsSelfOperated() {
+			visible = append(visible, id)
+		}
+	}
+	return visible, true
+}
+
 // GetBatchCacheStats returns rolling-window prompt-cache hit statistics for a batch of accounts.
 // POST /api/v1/admin/accounts/cache-stats/batch
 func (h *AccountHandler) GetBatchCacheStats(c *gin.Context) {
@@ -119,6 +177,23 @@ func (h *AccountHandler) GetBatchCacheStats(c *gin.Context) {
 		response.BadRequest(c, "Too many account_ids (maximum 200 per request)")
 		return
 	}
+	_, _, existingScope := service.AccountOwnerScopeDetail(c.Request.Context())
+	if !ensureAccountCacheStatsOwnerScope(c) {
+		return
+	}
+	if groupID > 0 {
+		if _, err := h.getMainSiteCacheStatsGroup(c.Request.Context(), groupID); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if len(accountIDs) > 0 {
+		var ok bool
+		accountIDs, ok = h.filterAccountCacheStatsIDs(c, accountIDs, existingScope)
+		if !ok {
+			return
+		}
+	}
 	if len(accountIDs) == 0 {
 		response.Success(c, gin.H{
 			"window_minutes": windowMinutes,
@@ -126,10 +201,6 @@ func (h *AccountHandler) GetBatchCacheStats(c *gin.Context) {
 			"stats":          map[string]any{},
 			"computed_at":    time.Now().UTC().Format(time.RFC3339),
 		})
-		return
-	}
-
-	if !h.requireAccountBatchOwnerAccess(c, accountIDs) {
 		return
 	}
 
@@ -197,8 +268,11 @@ func (h *AccountHandler) GetGroupCacheSummary(c *gin.Context) {
 		windowMinutes = service.NormalizeAccountCacheWindowMinutes(parsed)
 	}
 
+	if !ensureAccountCacheStatsOwnerScope(c) {
+		return
+	}
 	ctx := c.Request.Context()
-	group, err := h.adminService.GetGroup(ctx, groupID)
+	group, err := h.getMainSiteCacheStatsGroup(ctx, groupID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -214,6 +288,9 @@ func (h *AccountHandler) GetGroupCacheSummary(c *gin.Context) {
 	visibleAccounts := make([]service.Account, 0, len(accounts))
 	accountIDs := make([]int64, 0, len(accounts))
 	for _, acc := range accounts {
+		if acc.IsSelfOperated() {
+			continue
+		}
 		if scoped && !service.AccountVisibleToOwner(acc.CreatedBy, adminID, allOwners) {
 			continue
 		}

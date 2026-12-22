@@ -18,17 +18,21 @@ import (
 
 type cacheStatsUsageRepoStub struct {
 	service.UsageLogRepository
-	calls int
-	data  map[int64]*usagestats.AccountCacheStats
+	calls          int
+	data           map[int64]*usagestats.AccountCacheStats
+	lastAccountIDs []int64
+	lastGroupID    int64
 }
 
 func (s *cacheStatsUsageRepoStub) GetAccountRecentCacheStatsBatch(
 	_ context.Context,
 	accountIDs []int64,
-	_ int64,
+	groupID int64,
 	_ time.Time,
 ) (map[int64]*usagestats.AccountCacheStats, error) {
 	s.calls++
+	s.lastAccountIDs = append([]int64(nil), accountIDs...)
+	s.lastGroupID = groupID
 	out := make(map[int64]*usagestats.AccountCacheStats, len(accountIDs))
 	for _, id := range accountIDs {
 		if st, ok := s.data[id]; ok && st != nil {
@@ -46,6 +50,24 @@ type cacheStatsAdminServiceStub struct {
 	service.AdminService
 	group    *service.Group
 	accounts []service.Account
+}
+
+func (s *cacheStatsAdminServiceStub) GetAccountsByIDs(ctx context.Context, ids []int64) ([]*service.Account, error) {
+	adminID, fullPool, scoped := service.AccountOwnerScopeDetail(ctx)
+	out := make([]*service.Account, 0, len(ids))
+	for i := range s.accounts {
+		account := &s.accounts[i]
+		if scoped && !service.AccountVisibleToOwner(account.CreatedBy, adminID, fullPool) {
+			continue
+		}
+		for _, id := range ids {
+			if account.ID == id {
+				out = append(out, account)
+				break
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *cacheStatsAdminServiceStub) GetGroup(_ context.Context, id int64) (*service.Group, error) {
@@ -109,10 +131,20 @@ func TestGetBatchCacheStats_SkipsAuditCachesAndSupportsETag304(t *testing.T) {
 		},
 	}
 	usageSvc := service.NewAccountUsageService(nil, repoStub, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	h := &AccountHandler{accountUsageService: usageSvc}
+	h := &AccountHandler{
+		accountUsageService: usageSvc,
+		adminService: &cacheStatsAdminServiceStub{
+			group:    &service.Group{ID: 109},
+			accounts: []service.Account{{ID: 34763}, {ID: 34764}},
+		},
+	}
 
 	var auditSkipped bool
 	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Request = c.Request.WithContext(service.WithAccountOwnerScope(c.Request.Context(), 1, 1))
+		c.Next()
+	})
 	router.POST("/cache-stats/batch", func(c *gin.Context) {
 		h.GetBatchCacheStats(c)
 		auditSkipped = middleware.IsAuditSkipped(c)
