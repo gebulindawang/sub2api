@@ -268,6 +268,7 @@ func TestAdminReportCompositeRollupUsesAccountPlatform(t *testing.T) {
 	mock.ExpectQuery("FROM usage_dashboard_hourly_dimensions d").
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "group_id", "platform", "total", "today"}).
 			AddRow(7, 3, "composite", 3.25, 0))
+	mock.ExpectRollback()
 	mock.ExpectQuery("(?s)FROM usage_logs ul.*LEFT JOIN accounts.*ul.actual_cost > 0").
 		WillReturnRows(sqlmock.NewRows([]string{"user_id", "platform", "total", "today"}).
 			AddRow(7, "openai", 3.25, 0))
@@ -346,6 +347,7 @@ func TestUserPlatformUsageFast_UsesUserGroupRollup(t *testing.T) {
 	repo.SetDashboardRollupReadEnabled(true)
 	repo.clock = func() time.Time { return now }
 
+	mock.ExpectBegin()
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"coverage_start"}).AddRow(start))
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
@@ -358,6 +360,7 @@ func TestUserPlatformUsageFast_UsesUserGroupRollup(t *testing.T) {
 			AddRow([]driver.Value{"anthropic", int64(5), int64(1000), 0.5, int64(5), int64(1000), 0.5}...))
 	}
 
+	mock.ExpectRollback()
 	got, err := repo.userPlatformUsageFast(context.Background(), 42, today, start, time.Time{})
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -399,6 +402,7 @@ func TestGetModelStatsWithRollups_OmitsAccountCostWhenRequested(t *testing.T) {
 		"total_requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
 		"total_cost", "actual_cost", "account_cost", "duration_count", "total_duration_ms",
 	}
+	mock.ExpectBegin()
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"coverage_start"}).AddRow(start))
 	mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
@@ -410,6 +414,7 @@ func TestGetModelStatsWithRollups_OmitsAccountCostWhenRequested(t *testing.T) {
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows(rawCols))
 	}
 
+	mock.ExpectRollback()
 	got, covered, err := repo.GetModelStatsWithRollups(context.Background(), start, now, usagestats.UsageLogFilters{
 		UserID:          7,
 		OmitAccountCost: true,

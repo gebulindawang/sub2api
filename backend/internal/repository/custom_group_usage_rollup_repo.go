@@ -18,56 +18,61 @@ type groupUsageRollupSnapshot struct {
 	closedBefore string    // date，历史日桶的右开边界
 	retainedDate string    // retained_from 在服务端时区内的日期，历史日桶的左闭边界
 	tailStart    time.Time // 尾段（还没进日桶的那部分 usage_logs）的起点
+	publication  groupUsageRollupPublication
 }
+
+type groupUsageRollupPublication struct {
+	count        int
+	closedBefore sql.NullString
+	retainedFrom sql.NullTime
+	timezone     sql.NullString
+}
+
+const groupUsageRollupPublicationQuery = `
+	SELECT COUNT(*) AS row_count,
+		MAX(closed_before)::text AS closed_before,
+		MAX(retained_from) AS retained_from,
+		MAX(timezone_name) AS timezone_name
+	FROM usage_group_rollup_state
+	WHERE id = 1
+`
 
 // readGroupUsageRollupSnapshot 读一次汇总水位并在 Go 侧判定有效性。
 //
 // 判定条件与原先 SQL 里的 state_values CTE 完全一致：
 // 恰好一行、时区名与当前服务端配置相同、且水位不在未来。
 func (r *usageLogRepository) readGroupUsageRollupSnapshot(ctx context.Context, timezoneName, todayDate string) (groupUsageRollupSnapshot, error) {
-	epoch := time.Unix(0, 0).UTC()
-	invalid := groupUsageRollupSnapshot{
-		closedBefore: "1970-01-01",
-		retainedDate: "1970-01-01",
-		tailStart:    epoch,
-	}
-
-	var rowCount int
-	var closedBefore sql.NullString
-	var retainedFrom sql.NullTime
-	var stateTimezone sql.NullString
-	if err := scanSingleRow(ctx, r.sql, `
-		SELECT
-			COUNT(*),
-			MAX(closed_before)::text,
-			MAX(retained_from),
-			MAX(timezone_name)
-		FROM usage_group_rollup_state
-		WHERE id = 1
-	`, nil, &rowCount, &closedBefore, &retainedFrom, &stateTimezone); err != nil {
+	var publication groupUsageRollupPublication
+	if err := scanSingleRow(ctx, r.sql, groupUsageRollupPublicationQuery, nil,
+		&publication.count, &publication.closedBefore, &publication.retainedFrom, &publication.timezone); err != nil {
 		return groupUsageRollupSnapshot{}, fmt.Errorf("读取分组用量汇总水位: %w", err)
 	}
-	if rowCount != 1 || !closedBefore.Valid || !retainedFrom.Valid ||
-		!stateTimezone.Valid || stateTimezone.String != timezoneName ||
-		closedBefore.String > todayDate {
-		return invalid, nil
+	state := groupUsageRollupSnapshot{
+		closedBefore: "1970-01-01",
+		retainedDate: "1970-01-01",
+		tailStart:    time.Unix(0, 0).UTC(),
+		publication:  publication,
+	}
+	if publication.count != 1 || !publication.closedBefore.Valid || !publication.retainedFrom.Valid ||
+		!publication.timezone.Valid || publication.timezone.String != timezoneName ||
+		publication.closedBefore.String > todayDate {
+		return state, nil
 	}
 
-	tailStart, err := service.ParseGroupUsageDate(closedBefore.String)
+	tailStart, err := service.ParseGroupUsageDate(publication.closedBefore.String)
 	if err != nil {
 		// 水位值解析不出来，按无效处理：宁可多扫一次，也不要算错钱。
-		return invalid, nil //nolint:nilerr // 与上面的 valid 判定同语义，均降级为全量重算
+		return state, nil //nolint:nilerr // 与上面的 valid 判定同语义，均降级为全量重算
 	}
-	return groupUsageRollupSnapshot{
-		valid:        true,
-		closedBefore: closedBefore.String,
-		retainedDate: service.GroupUsageDate(retainedFrom.Time),
-		tailStart:    tailStart.UTC(),
-	}, nil
+	state.valid = true
+	state.closedBefore = publication.closedBefore.String
+	state.retainedDate = service.GroupUsageDate(publication.retainedFrom.Time)
+	state.tailStart = tailStart.UTC()
+	return state, nil
 }
 
-func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Context, todayStart time.Time) (results []usagestats.GroupUsageSummary, err error) {
-	if db, ok := r.sql.(*sql.DB); ok {
+func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Context, todayStart time.Time) ([]usagestats.GroupUsageSummary, error) {
+	if db, ok := r.sql.(sqlTxBeginner); ok {
 		// Keep the watermark and totals on one snapshot while rollups or retained
 		// history change. No locks are taken on gateway usage-log writes.
 		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
@@ -75,9 +80,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 			return nil, err
 		}
 		defer func() { _ = tx.Rollback() }()
-		txRepo := &usageLogRepository{sql: tx}
-		txRepo.rollupReadEnabled.Store(r.rollupReadEnabled.Load())
-		txRepo.rollupStalenessNanos.Store(r.rollupStalenessNanos.Load())
+		txRepo := r.verifiedRollupSnapshot(tx)
 		results, err := txRepo.getAllGroupUsageSummaryFromRollups(ctx, todayStart)
 		if err != nil {
 			return nil, err
@@ -90,6 +93,53 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 
 	todayStart = service.GroupUsageTodayStart(todayStart)
 	yesterdayStart := service.GroupUsageYesterdayStart(todayStart)
+	stable := r.stableRollupTransaction(ctx)
+	rows, err := r.queryGroupUsageSummary(ctx, todayStart, yesterdayStart, stable)
+	if err != nil {
+		return nil, err
+	}
+	results, publicationChanged, err := readGroupUsageSummaryRows(rows)
+	if err != nil || !publicationChanged {
+		return results, err
+	}
+	rows, err = r.queryGroupUsageSummaryRaw(ctx, todayStart, yesterdayStart)
+	if err != nil {
+		return nil, err
+	}
+	results, _, err = readGroupUsageSummaryRows(rows)
+	return results, err
+}
+
+func readGroupUsageSummaryRows(rows *sql.Rows) (results []usagestats.GroupUsageSummary, publicationChanged bool, err error) {
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+			results = nil
+		}
+	}()
+
+	results = make([]usagestats.GroupUsageSummary, 0)
+	for rows.Next() {
+		var row usagestats.GroupUsageSummary
+		var groupID sql.NullInt64
+		if err := rows.Scan(&groupID, &row.TotalCost, &row.TodayCost, &row.YesterdayCost); err != nil {
+			return nil, false, err
+		}
+		// The guarded query returns a NULL group id if the watermark changed.
+		if !groupID.Valid {
+			publicationChanged = true
+			continue
+		}
+		row.GroupID = groupID.Int64
+		results = append(results, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return results, publicationChanged, nil
+}
+
+func (r *usageLogRepository) queryGroupUsageSummary(ctx context.Context, todayStart, yesterdayStart time.Time, stable bool) (*sql.Rows, error) {
 	timezoneName := service.GroupUsageTimezoneName()
 	todayDate := service.GroupUsageDate(todayStart)
 	yesterdayDate := service.GroupUsageDate(yesterdayStart)
@@ -97,6 +147,14 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 	state, err := r.readGroupUsageRollupSnapshot(ctx, timezoneName, todayDate)
 	if err != nil {
 		return nil, err
+	}
+	if !stable {
+		// Published daily totals can outlive their source rows. Check the publication
+		// again in the statement that reads the daily totals and raw tail. This also
+		// preserves the publisher's Go timezone rules for the retained date and cutoff.
+		return r.sql.QueryContext(ctx, groupUsageSummaryCheckedTailQuery,
+			todayStart, yesterdayStart, yesterdayDate, state.valid, state.retainedDate, state.closedBefore, state.tailStart,
+			state.publication.count, state.publication.closedBefore, state.publication.retainedFrom, state.publication.timezone)
 	}
 
 	// When hourly dimension rollups cover closed hours since state.tailStart, read
@@ -111,7 +169,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 		}
 	}
 
-	// 尾段起点必须以**查询参数**的形式给进来。
+	// 在可重复读事务中用参数传入尾段起点，以便 planner 估算选择性并使用索引。
 	//
 	// 此前它是在同一条 SQL 里由 state CTE 算出、再 CROSS JOIN 给 tail 用的，
 	// 于是 created_at 的下界对 planner 来说是个运行期才知道的值：既进不了
@@ -124,7 +182,6 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 	//   Execution Time: 34 ms
 	// 只有可与 groups.id 匹配的用量才会进入结果。显式排除 NULL group_id，
 	// 让尾段能使用 (created_at, group_id) INCLUDE (actual_cost) 的部分覆盖索引。
-	var rows *sql.Rows
 	if useHourlyTail {
 		const hourlyTailQuery = `
 		WITH historical AS (
@@ -181,7 +238,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 		LEFT JOIN tail ON tail.group_id = g.id
 		ORDER BY g.id
 	`
-		rows, err = r.sql.QueryContext(
+		return r.sql.QueryContext(
 			ctx,
 			hourlyTailQuery,
 			todayStart,
@@ -193,9 +250,29 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 			state.tailStart,
 			hourlyCutoff,
 		)
-	} else {
-		const query = `
-		WITH historical AS (
+	}
+	return r.sql.QueryContext(
+		ctx,
+		groupUsageSummaryBoundTailQuery,
+		todayStart,
+		yesterdayStart,
+		yesterdayDate,
+		state.valid,
+		state.retainedDate,
+		state.closedBefore,
+		state.tailStart,
+	)
+}
+
+func (r *usageLogRepository) queryGroupUsageSummaryRaw(ctx context.Context, todayStart, yesterdayStart time.Time) (*sql.Rows, error) {
+	yesterdayDate := service.GroupUsageDate(yesterdayStart)
+	epochDate := "1970-01-01"
+	return r.sql.QueryContext(ctx, groupUsageSummaryBoundTailQuery,
+		todayStart, yesterdayStart, yesterdayDate, false, epochDate, epochDate, time.Unix(0, 0).UTC())
+}
+
+const groupUsageSummaryDailyAndRawSQL = `
+		historical AS (
 			SELECT
 				rollup.group_id,
 				COALESCE(SUM(rollup.actual_cost), 0) AS actual_cost,
@@ -205,7 +282,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 			FROM usage_group_daily_rollups rollup
 			WHERE $4::boolean
 				AND rollup.bucket_date >= $5::date
-				AND rollup.bucket_date < $6::date
+				AND rollup.bucket_date < $6::date%s
 			GROUP BY rollup.group_id
 		),
 		tail AS (
@@ -219,7 +296,7 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 				), 0) AS yesterday_cost
 			FROM usage_logs ul
 			WHERE ul.created_at >= $7
-				AND ul.group_id IS NOT NULL
+				AND ul.group_id IS NOT NULL%s
 			GROUP BY ul.group_id
 		)
 		SELECT
@@ -230,43 +307,28 @@ func (r *usageLogRepository) getAllGroupUsageSummaryFromRollups(ctx context.Cont
 		FROM groups g
 		LEFT JOIN historical ON historical.group_id = g.id
 		LEFT JOIN tail ON tail.group_id = g.id
-		ORDER BY g.id
 	`
-		rows, err = r.sql.QueryContext(
-			ctx,
-			query,
-			todayStart,
-			yesterdayStart,
-			yesterdayDate,
-			state.valid,
-			state.retainedDate,
-			state.closedBefore,
-			state.tailStart,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-			results = nil
-		}
-	}()
 
-	results = make([]usagestats.GroupUsageSummary, 0)
-	for rows.Next() {
-		var row usagestats.GroupUsageSummary
-		if err := rows.Scan(&row.GroupID, &row.TotalCost, &row.TodayCost, &row.YesterdayCost); err != nil {
-			return nil, err
-		}
-		results = append(results, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return results, nil
-}
+var groupUsageSummaryBoundTailQuery = "WITH " + fmt.Sprintf(groupUsageSummaryDailyAndRawSQL, "", "") + "ORDER BY g.id"
+
+const groupUsagePublicationMatchesSQL = "EXISTS (SELECT 1 FROM publication_matches)"
+
+var groupUsageSummaryCheckedTailQuery = `
+	WITH publication_matches AS MATERIALIZED (
+		SELECT 1 FROM (` + groupUsageRollupPublicationQuery + `) publication
+		WHERE row_count = $8::bigint
+			AND closed_before IS NOT DISTINCT FROM $9::text
+			-- The retained watermark only changes the daily boundary when its
+			-- configured-local date changes. A same-day trim leaves the published
+			-- day bucket and its raw tail boundary semantically unchanged.
+			AND (retained_from AT TIME ZONE $11::text)::date IS NOT DISTINCT FROM
+				($10::timestamptz AT TIME ZONE $11::text)::date
+			AND timezone_name IS NOT DISTINCT FROM $11::text
+	),` + fmt.Sprintf(groupUsageSummaryDailyAndRawSQL, " AND "+groupUsagePublicationMatchesSQL, " AND "+groupUsagePublicationMatchesSQL) + `
+	WHERE ` + groupUsagePublicationMatchesSQL + `
+	UNION ALL SELECT NULL, 0, 0, 0 WHERE NOT ` + groupUsagePublicationMatchesSQL + `
+	ORDER BY group_id
+`
 
 // SyncGroupUsageRollups 将服务端配置时区今日以前的用量发布为分组日桶。
 func (r *dashboardAggregationRepository) SyncGroupUsageRollups(ctx context.Context, todayStart time.Time) error {

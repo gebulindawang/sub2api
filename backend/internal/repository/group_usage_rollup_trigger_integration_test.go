@@ -458,6 +458,86 @@ func TestGroupUsageSummaryUsesConfiguredDSTBoundaries(t *testing.T) {
 	require.InDelta(t, 7, result[0].YesterdayCost, 0.0000001)
 }
 
+func TestGroupUsageSummaryConcurrentSameDayTrimPreservesPublishedDay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	useGroupUsageRepositoryTestTimezone(t, "Asia/Shanghai")
+
+	todayStart := time.Date(2026, 12, 22, 16, 0, 0, 0, time.UTC)
+	trimCutoff := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	schema := createGroupUsageRollupTriggerTestSchema(t, ctx, false)
+	seedTx := beginGroupUsageRollupTriggerTestTx(t, ctx, schema)
+	_, err := seedTx.ExecContext(ctx, `
+		INSERT INTO groups (id) VALUES (7);
+		INSERT INTO users (id) VALUES (1);
+		INSERT INTO usage_logs (id, user_id, group_id, actual_cost, created_at) VALUES
+			(1, 1, 7, 4, TIMESTAMPTZ '2026-12-20 01:00:00+08'),
+			(2, 1, 7, 1, TIMESTAMPTZ '2026-12-20 12:00:00+08'),
+			(3, 1, 7, 2, TIMESTAMPTZ '2026-12-23 01:00:00+08');
+		INSERT INTO usage_group_daily_rollups (bucket_date, group_id, actual_cost)
+		VALUES (DATE '2026-12-20', 7, 5);
+		UPDATE usage_group_rollup_state
+		SET closed_before = DATE '2026-12-21',
+			retained_from = TIMESTAMPTZ '2026-12-20 00:00:00+08',
+			timezone_name = 'Asia/Shanghai'
+		WHERE id = 1;
+	`)
+	require.NoError(t, err)
+	require.NoError(t, seedTx.Commit())
+
+	reader, err := integrationDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true})
+	require.NoError(t, err)
+	defer func() { _ = reader.Rollback() }()
+	require.NoError(t, setGroupUsageRollupTriggerSearchPath(ctx, reader, pq.QuoteIdentifier(schema)))
+	_, err = reader.ExecContext(ctx, "SET LOCAL application_name TO 'group_history_same_day_trim_rc'")
+	require.NoError(t, err)
+	var isolation string
+	require.NoError(t, reader.QueryRowContext(ctx, "SHOW transaction_isolation").Scan(&isolation))
+	require.Equal(t, "read committed", isolation)
+	var baseline float64
+	require.NoError(t, reader.QueryRowContext(ctx, "SELECT SUM(actual_cost) FROM usage_logs").Scan(&baseline))
+	before := groupUsageSummaryFixtureRows(t, ctx, reader)
+
+	writerConn, err := integrationDB.Conn(ctx)
+	require.NoError(t, err)
+	defer writerConn.Close()
+	_, err = writerConn.ExecContext(ctx, "SET search_path TO "+pq.QuoteIdentifier(schema)+"; SET TIME ZONE 'Asia/Shanghai'")
+	require.NoError(t, err)
+	defer func() {
+		_, resetErr := writerConn.ExecContext(context.Background(), "RESET search_path; RESET TIME ZONE; RESET application_name")
+		require.NoError(t, resetErr)
+	}()
+	var deleted int64
+	executor := &groupUsageSummaryPublicationTestExecutor{Tx: reader, beforeRead: func() {
+		var cleanupErr error
+		deleted, cleanupErr = cleanupUsageLogsBatchWithRollupInvalidation(ctx, writerConn, trimCutoff)
+		require.NoError(t, cleanupErr)
+	}}
+	repo := newUsageLogRepositoryWithSQL(nil, executor)
+	got, err := repo.GetAllGroupUsageSummary(ctx, todayStart)
+	require.NoError(t, err)
+
+	var retainedLocal, closed string
+	var daily, liveRaw float64
+	require.NoError(t, reader.QueryRowContext(ctx, "SELECT to_char(retained_from AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD HH24:MI:SS'), closed_before::text FROM usage_group_rollup_state WHERE id = 1").Scan(&retainedLocal, &closed))
+	require.NoError(t, reader.QueryRowContext(ctx, "SELECT SUM(actual_cost) FROM usage_group_daily_rollups").Scan(&daily))
+	require.NoError(t, reader.QueryRowContext(ctx, "SELECT SUM(actual_cost) FROM usage_logs").Scan(&liveRaw))
+	t.Logf("application=group_history_same_day_trim_rc isolation=%s fixture_before=%s retained_after_local=%s closed_before=%s published_daily_cost=%v raw_oracle_before_trim=%v live_raw_after_trim=%v actual=%+v guarded_queries=%d raw_fallbacks=%d deleted_rows=%d", isolation, before, retainedLocal, closed, daily, baseline, liveRaw, got, executor.reads, executor.rawReads, deleted)
+	require.EqualValues(t, 1, deleted)
+	require.Equal(t, "2026-12-20 12:00:00", retainedLocal)
+	require.Equal(t, "2026-12-21", closed)
+	require.Equal(t, 5.0, daily)
+	require.Equal(t, 7.0, baseline)
+	require.Equal(t, 3.0, liveRaw)
+	require.Equal(t, 1, executor.reads)
+	require.Zero(t, executor.rawReads)
+	require.Len(t, got, 1)
+	require.Equal(t, int64(7), got[0].GroupID)
+	require.InDelta(t, 7, got[0].TotalCost, 0.0000001)
+	require.InDelta(t, 2, got[0].TodayCost, 0.0000001)
+	require.InDelta(t, 0, got[0].YesterdayCost, 0.0000001)
+}
+
 func TestGroupUsageSummarySnapshotSurvivesConcurrentHistoryCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -21,6 +21,7 @@ func expectGroupDimCoverage(mock sqlmock.Sqlmock, now, minStart, closedStart, cl
 	mock.ExpectQuery(`(?s)SELECT hours\.bucket_start.*group_dim_computed_at IS NOT NULL.*LIMIT \$3`).
 		WithArgs(closedStart, closedEnd, defaultRollupMaxMissingHours+1).
 		WillReturnRows(sqlmock.NewRows([]string{"bucket_start"}))
+	mock.ExpectQuery(`(?s)FROM usage_logs.*FROM usage_group_hourly_dimensions.*EXCEPT ALL.*EXCEPT ALL`).WithArgs(closedStart, closedEnd, int64(118), sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 }
 
 func TestGroupOnlyUsageRollupEligibilityGuards(t *testing.T) {

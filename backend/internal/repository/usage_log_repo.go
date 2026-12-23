@@ -183,6 +183,8 @@ type usageLogRepository struct {
 	bestEffortRecent     *gocache.Cache
 	rollupReadEnabled    atomic.Bool
 	rollupStalenessNanos atomic.Int64
+	// Set only on a short-lived repository bound to a verified snapshot.
+	rollupSnapshotVerified bool
 	// statsCache is the optional short-TTL Redis cache for dashboard/usage
 	// aggregates. Nil (no Redis, disabled, or a transaction-scoped repo) keeps
 	// the plain database path.

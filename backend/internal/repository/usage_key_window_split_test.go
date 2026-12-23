@@ -61,6 +61,19 @@ func newSplitModelEnv(t *testing.T, now time.Time, cacheTTL time.Duration) *spli
 	return &splitModelEnv{splitTrendEnv: newSplitTrendEnv(t, now, cacheTTL), source: usagestats.ModelSourceRequested}
 }
 
+// Keep recording the raw queries while forwarding the snapshot creation of
+// the underlying pool. Statements within those snapshots use sqlmock directly.
+type keyModelSnapshotProbe struct {
+	keyDailyProbe
+	db     *sql.DB
+	begins int
+}
+
+func (p *keyModelSnapshotProbe) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	p.begins++
+	return p.db.BeginTx(ctx, opts)
+}
+
 // expectModels registers one read of the key's model report over [start, end), answered with the given rows.
 func (e *splitModelEnv) expectModels(start, end time.Time, rows ...ModelStat) {
 	e.mock.ExpectQuery(keyModelsSQL[e.source]).WithArgs(instant(start), instant(end), splitTrendKey).WillReturnRows(modelRows(rows...))
@@ -537,30 +550,36 @@ func TestKeyModelsSplitStillGoesThroughTheRollupReadPath(t *testing.T) {
 
 	t.Run("requested source probes api_key_model rollup then falls back to usage_logs", func(t *testing.T) {
 		env := newSplitModelEnv(t, time.Date(2026, 11, 26, 10, 20, 0, 0, shanghai), time.Minute)
-		probe := &keyDailyProbe{inner: env.repo.sql}
+		db := env.repo.sql.(*sql.DB)
+		probe := &keyModelSnapshotProbe{keyDailyProbe: keyDailyProbe{inner: db}, db: db}
 		env.repo.sql = probe
 		env.repo.rollupReadEnabled.Store(true)
 
+		env.mock.ExpectBegin()
 		env.mock.ExpectQuery(`SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1`).
 			WillReturnError(sql.ErrNoRows)
+		env.mock.ExpectRollback()
 		env.expectModels(start, today, ms("a", 10))
+		env.mock.ExpectBegin()
 		env.mock.ExpectQuery(`SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1`).
 			WillReturnError(sql.ErrNoRows)
+		env.mock.ExpectRollback()
 		env.expectModels(today, end, ms("a", 1))
 
 		env.requireModels(start, end, []ModelStat{ms("a", 11)}, "")
 		require.NoError(t, env.mock.ExpectationsWereMet())
-		require.Len(t, probe.calls, 4, "one rollup watermark probe + one usage_logs fallback per split part")
-		require.Contains(t, probe.calls[0].query, "usage_dashboard_aggregation_watermark")
-		require.Contains(t, probe.calls[1].query, "FROM usage_logs")
-		require.Contains(t, probe.calls[2].query, "usage_dashboard_aggregation_watermark")
-		require.Contains(t, probe.calls[3].query, "FROM usage_logs")
+		require.Equal(t, 2, probe.begins, "one rollup snapshot per split part")
+		require.Len(t, probe.calls, 2, "one usage_logs fallback per split part")
+		for _, call := range probe.calls {
+			require.Contains(t, call.query, "FROM usage_logs")
+		}
 	})
 
 	t.Run("upstream source skips rollup probes and reads usage_logs directly", func(t *testing.T) {
 		env := newSplitModelEnv(t, time.Date(2026, 11, 26, 10, 20, 0, 0, shanghai), time.Minute)
 		env.source = usagestats.ModelSourceUpstream
-		probe := &keyDailyProbe{inner: env.repo.sql}
+		db := env.repo.sql.(*sql.DB)
+		probe := &keyModelSnapshotProbe{keyDailyProbe: keyDailyProbe{inner: db}, db: db}
 		env.repo.sql = probe
 		env.repo.rollupReadEnabled.Store(true)
 
@@ -568,6 +587,7 @@ func TestKeyModelsSplitStillGoesThroughTheRollupReadPath(t *testing.T) {
 		env.expectModels(today, end, ms("a", 1))
 		env.requireModels(start, end, []ModelStat{ms("a", 11)}, "")
 		require.NoError(t, env.mock.ExpectationsWereMet())
+		require.Zero(t, probe.begins)
 		require.Len(t, probe.calls, 2, "one statement per part, none for the rollups")
 		for _, call := range probe.calls {
 			require.Contains(t, call.query, "FROM usage_logs")

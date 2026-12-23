@@ -875,10 +875,11 @@ func (r *usageLogRepository) userPlatformUsageWithRollups(ctx context.Context, u
 	if effectiveEnd.IsZero() {
 		effectiveEnd = r.dashboardNow().UTC()
 	}
-	window, ok := r.rollupBoundsForDimension(ctx, windowStart, effectiveEnd, "user_group", userID)
+	r, window, release, ok := r.dimensionSnapshot(ctx, windowStart, effectiveEnd, "user_group", userID)
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 
 	const query = `
 		SELECT

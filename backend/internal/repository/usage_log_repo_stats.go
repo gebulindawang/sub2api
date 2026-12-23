@@ -1752,7 +1752,11 @@ func (r *usageLogRepository) getBatchUserUsageStatsWithRollups(ctx context.Conte
 		ok     bool
 	)
 	if includePlatformBreakdown {
-		window, ok = r.rollupBoundsForDimension(ctx, minStart, maxEnd, "user_group", 0)
+		var release func()
+		r, window, release, ok = r.dimensionSnapshot(ctx, minStart, maxEnd, "user_group", 0)
+		if ok {
+			defer release()
+		}
 	} else {
 		window, ok = r.rollupBounds(ctx, minStart, maxEnd)
 	}
@@ -3379,15 +3383,18 @@ func (r *usageLogRepository) runAccountStatsCoveredSnapshotTx(
 ) (bool, error) {
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
+		if ctx.Err() == nil {
+			// The RR snapshot is an optional rollup tier. Let the caller use
+			// the existing RC raw transaction once when only this BeginTx failed.
+			return false, nil
+		}
 		return false, fmt.Errorf("begin account usage stats snapshot transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, accountStatsCoverageProbeStatementTimeoutSQL); err != nil {
 		return false, fmt.Errorf("set account usage stats coverage probe timeout: %w", err)
 	}
-	scoped := &usageLogRepository{client: r.client, sql: tx, clock: r.clock}
-	scoped.rollupReadEnabled.Store(r.rollupReadEnabled.Load())
-	scoped.rollupStalenessNanos.Store(r.rollupStalenessNanos.Load())
+	scoped := r.verifiedRollupSnapshot(tx)
 
 	probeCtx, cancelProbe := context.WithTimeout(ctx, accountStatsCoverageProbeTimeout)
 	window, ok, txAborted, probeErr := scoped.getDimensionCoverageWindowDetailed(probeCtx, startTime, endTime, coverageCol, defaultRollupMaxMissingHours)

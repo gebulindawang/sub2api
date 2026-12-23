@@ -318,6 +318,7 @@ func TestSubsiteUsageTrendAndModelsWithRollups(t *testing.T) {
 		// resolveSubsiteUsageUserIDsForRollupEdge inside tx
 		mock.ExpectQuery("x").WithArgs(int64(77), maxSubsiteUsageUserIDs+1).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_bound_at"}).AddRow(int64(101), nil).AddRow(int64(102), nil))
+		mock.ExpectQuery("x").WithArgs(instant(start), instant(cutoff), "user_model").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		// usage_dashboard_hourly_dimensions query (must NOT reference account_cost)
 		mock.ExpectQuery("x").WithArgs("user_model", "{101,102}", instant(start), instant(cutoff)).
 			WillReturnRows(sqlmock.NewRows([]string{"model", "r", "in", "out", "cc", "cr", "cost", "actual"}).
@@ -346,9 +347,9 @@ func TestSubsiteUsageTrendAndModelsWithRollups(t *testing.T) {
 		require.Zero(t, got[0].AccountCost)
 		require.Equal(t, "gpt-5", got[1].Model)
 		require.Zero(t, got[1].AccountCost)
-		require.Contains(t, captured.queries[4], "FROM usage_dashboard_hourly_dimensions")
-		require.NotContains(t, captured.queries[4], "account_cost")
-		require.Contains(t, captured.queries[6], "0::double precision as account_cost")
+		require.Contains(t, captured.queries[5], "FROM usage_dashboard_hourly_dimensions")
+		require.NotContains(t, captured.queries[5], "account_cost")
+		require.Contains(t, captured.queries[7], "0::double precision as account_cost")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -427,6 +428,7 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(start))
 		mock.ExpectQuery("x").WithArgs(instant(start), instant(cutoff)).WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
+		mock.ExpectQuery("x").WithArgs(instant(start), instant(cutoff), "user").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		// Closed-hour rollup: user 1 leads, user 2 second, user 3 third
 		mock.ExpectQuery("x").WithArgs("user", instant(start), instant(cutoff)).
 			WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "r", "in", "out", "cache", "tot", "cost", "actual", "acc"}).
@@ -451,9 +453,9 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		require.Equal(t, int64(1), got[1].UserID)
 		require.EqualValues(t, 200, got[1].TotalTokens)
 		require.Zero(t, got[1].AccountCost)
-		require.Contains(t, captured.queries[3], "FROM usage_dashboard_hourly_dimensions d")
-		require.Contains(t, captured.queries[3], "INNER JOIN users u ON u.id = d.user_id AND u.subsite_id IS NULL")
-		require.Contains(t, captured.queries[3], "0::double precision as account_cost")
+		require.Contains(t, captured.queries[4], "FROM usage_dashboard_hourly_dimensions d")
+		require.Contains(t, captured.queries[4], "INNER JOIN users u ON u.id = d.user_id AND u.subsite_id IS NULL")
+		require.Contains(t, captured.queries[4], "0::double precision as account_cost")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -468,6 +470,7 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(start))
 		mock.ExpectQuery("x").WithArgs(instant(start), instant(closedEnd)).WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
+		mock.ExpectQuery("x").WithArgs(instant(start), instant(closedEnd), "user_group").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		mock.ExpectQuery("x").WithArgs("user_group", instant(start), instant(closedEnd), int64(9)).
 			WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "r", "in", "out", "cache", "tot", "cost", "actual", "acc"}).
 				AddRow(int64(11), "admin-view@test", int64(50), int64(500), int64(500), int64(100), int64(1100), 10.0, 8.0, 3.25))
@@ -481,8 +484,8 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		require.Len(t, got, 1)
 		require.InDelta(t, 8.0, got[0].ActualCost, 1e-9)
 		require.InDelta(t, 3.25, got[0].AccountCost, 1e-9)
-		require.Contains(t, captured.queries[3], "COALESCE(SUM(d.account_cost), 0) as account_cost")
-		require.Contains(t, captured.queries[3], "LIMIT 20")
+		require.Contains(t, captured.queries[4], "COALESCE(SUM(d.account_cost), 0) as account_cost")
+		require.Contains(t, captured.queries[4], "LIMIT 20")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -500,6 +503,7 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		mock.ExpectQuery("x").WithArgs(instant(start), instant(closedEnd)).WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		mock.ExpectQuery("x").WithArgs(subID, maxSubsiteUsageUserIDs+1).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "subsite_bound_at"}).AddRow(int64(101), nil).AddRow(int64(102), nil))
+		mock.ExpectQuery("x").WithArgs(instant(start), instant(closedEnd), "user").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		mock.ExpectQuery("x").WithArgs("user", instant(start), instant(closedEnd), "{101,102}").
 			WillReturnRows(sqlmock.NewRows([]string{"user_id", "email", "r", "in", "out", "cache", "tot", "cost", "actual", "acc"}).
 				AddRow(int64(101), "s1@test", int64(12), int64(100), int64(200), int64(0), int64(300), 1.5, 1.8, 0.0))
@@ -513,8 +517,8 @@ func TestGetUserBreakdownStatsWithRollups(t *testing.T) {
 		require.Len(t, got, 1)
 		require.Equal(t, int64(101), got[0].UserID)
 		require.Zero(t, got[0].AccountCost)
-		require.Contains(t, captured.queries[4], "AND d.user_id = ANY($4)")
-		require.Contains(t, captured.queries[4], "0::double precision as account_cost")
+		require.Contains(t, captured.queries[5], "AND d.user_id = ANY($4)")
+		require.Contains(t, captured.queries[5], "0::double precision as account_cost")
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 

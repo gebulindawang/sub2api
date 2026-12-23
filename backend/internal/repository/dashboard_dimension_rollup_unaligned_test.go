@@ -88,6 +88,7 @@ func newRollupReaderMock(t *testing.T) (*usageLogRepository, sqlmock.Sqlmock) {
 
 // expectRollupBounds scripts the three statements rollupBoundsForDimension runs when the rollups can be read.
 func expectRollupBounds(mock sqlmock.Sqlmock, from, cutoff time.Time, dimensionType string, userID int64) {
+	mock.ExpectBegin()
 	mock.ExpectQuery("usage_dashboard_aggregation_watermark").
 		WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(time.Now()))
 	mock.ExpectQuery(`SELECT COALESCE\(MIN\(bucket_start\)`).
@@ -208,6 +209,7 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 		mock.ExpectQuery("FROM usage_logs").WithArgs(tailArgs(int64(7))...).WillReturnRows(sqlmock.NewRows(cols).
 			AddRow("m1", int64(3), int64(5), int64(5), int64(0), int64(0), int64(10), 0.3, 0.3, 0.3))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetModelStatsWithRollups(ctx, start, end, UsageLogFilters{UserID: 7}, usagestats.ModelSourceRequested)
 
 		require.NoError(t, err)
@@ -233,6 +235,7 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 		mock.ExpectQuery("FROM usage_logs").WithArgs(tailArgs(int64(7))...).WillReturnRows(sqlmock.NewRows(cols).
 			AddRow(tailDate, int64(3), int64(3), int64(3), int64(0), int64(0), int64(6), 0.3, 0.3))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetUsageTrendWithRollups(ctx, start, end, "hour", UsageLogFilters{UserID: 7})
 
 		require.NoError(t, err)
@@ -256,6 +259,7 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 		mock.ExpectQuery("FROM usage_logs ul").WithArgs(tailArgs(int64(7))...).WillReturnRows(sqlmock.NewRows(cols).AddRow(int64(3), "G", int64(3), int64(6), 0.3, 0.3, 0.0))
 		mock.ExpectQuery("FROM groups").WillReturnRows(sqlmock.NewRows([]string{"id", "name"}).AddRow(int64(3), "G"))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetGroupStatsWithRollups(ctx, start, end, UsageLogFilters{UserID: 7, OmitAccountCost: true})
 
 		require.NoError(t, err)
@@ -280,6 +284,7 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 			AddRow(int64(3), int64(15), int64(15), int64(0), int64(0), 0.3, 0.3, 0.0, 100.0))
 		mock.ExpectQuery(`COUNT\(duration_ms\)`).WithArgs(instant(cutoff), instant(end), int64(7)).WillReturnRows(sqlmock.NewRows([]string{"sum", "count"}).AddRow(300.0, int64(3)))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetStatsWithRollups(ctx, UsageLogFilters{UserID: 7, StartTime: &start, EndTime: &end, StatsScope: usagestats.StatsScopeSummary, OmitAccountCost: true})
 
 		require.NoError(t, err)
@@ -293,13 +298,16 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 	t.Run("user usage trend", func(t *testing.T) {
 		repo, mock := newRollupReaderMock(t)
 		expectRollupBounds(mock, from, cutoff, "user", 0)
-		expectRollupRows(mock, rollupRow("7", 7, 0, 4), "user", instant(from), instant(cutoff))
-		cols := []string{"date", "user_id", "requests", "tokens", "cost", "actual_cost"}
+		cols := []string{"date", "user_id", "email", "username", "requests", "tokens", "cost", "actual_cost"}
 		headDate, tailDate := formatRollupDate(start, "hour"), formatRollupDate(cutoff, "hour")
-		mock.ExpectQuery("FROM usage_logs").WithArgs(headArgs()...).WillReturnRows(sqlmock.NewRows(cols).AddRow(headDate, int64(7), int64(1), int64(2), 0.1, 0.1))
-		mock.ExpectQuery("FROM usage_logs").WithArgs(tailArgs()...).WillReturnRows(sqlmock.NewRows(cols).AddRow(tailDate, int64(7), int64(3), int64(6), 0.3, 0.3))
-		mock.ExpectQuery("FROM users").WillReturnRows(sqlmock.NewRows([]string{"id", "email", "username"}).AddRow(int64(7), "u@example.com", "u"))
+		mock.ExpectQuery(`(?s)WITH edge_points AS MATERIALIZED.*FROM usage_logs.*created_at >= \$5 AND created_at < \$6.*FROM usage_logs.*created_at >= \$7 AND created_at < \$8.*FROM closed_totals.*UNION ALL SELECT user_id, tokens FROM edge_points.*ORDER BY SUM\(tokens\) DESC, user_id LIMIT \$3`).
+			WithArgs(instant(from), instant(cutoff), 12, timezone.Name(), instant(start), instant(from), instant(cutoff), instant(end)).
+			WillReturnRows(sqlmock.NewRows(cols).
+				AddRow(headDate, int64(7), "u@example.com", "u", int64(1), int64(2), 0.1, 0.1).
+				AddRow(formatRollupDate(from, "hour"), int64(7), "u@example.com", "u", int64(4), int64(33), 0.5, 0.4).
+				AddRow(tailDate, int64(7), "u@example.com", "u", int64(3), int64(6), 0.3, 0.3))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetUserUsageTrendWithRollups(ctx, start, end, "hour", 12)
 
 		require.NoError(t, err)
@@ -324,6 +332,7 @@ func TestUnalignedWindowReadsBothEdgesFromUsageLogs(t *testing.T) {
 			AddRow(int64(7), "", "", 0.3, int64(3), int64(6), 0.3, int64(3), int64(6)))
 		mock.ExpectQuery("FROM users").WillReturnRows(sqlmock.NewRows([]string{"id", "email", "username"}).AddRow(int64(7), "u@example.com", "u"))
 
+		mock.ExpectRollback()
 		got, covered, err := repo.GetUserSpendingRankingWithRollups(ctx, start, end, 12)
 
 		require.NoError(t, err)
@@ -366,6 +375,7 @@ func TestRollupEndpointRowsOfDifferentHoursAreAddedUp(t *testing.T) {
 					AddRow(start.Add(time.Hour), "/v1/messages", int64(7), int64(0), "inbound", int64(4), int64(10), int64(20), int64(0), int64(0), 0.25, 0.2, 0.3, int64(4), int64(400)).
 					AddRow(start.Add(time.Hour), "/v1/responses", int64(7), int64(0), "inbound", int64(1), int64(1), int64(1), int64(0), int64(0), 0.1, 0.1, 0.15, int64(1), int64(10)))
 
+			mock.ExpectRollback()
 			got, covered, err := repo.GetStatsWithRollups(context.Background(), UsageLogFilters{
 				UserID:          7,
 				StartTime:       &start,

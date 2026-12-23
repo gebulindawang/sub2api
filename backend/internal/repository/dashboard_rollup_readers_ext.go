@@ -803,6 +803,10 @@ func (r *usageLogRepository) getExtendedModelStatsWithRollups(
 			return nil
 		}
 
+		if !snap.dashboardKeysMatch(ctx, window, dimensionType, 0) {
+			return nil
+		}
+
 		var (
 			query string
 			args  []any
@@ -1119,6 +1123,10 @@ func (r *usageLogRepository) getUserBreakdownStatsWithRollups(
 				// requests in the binding hour.
 				return nil
 			}
+		}
+
+		if !snap.dashboardKeysMatch(ctx, window, spec.dimensionType, dim.UserID) {
+			return nil
 		}
 
 		accountCostExpr := "COALESCE(SUM(d.account_cost), 0) as account_cost"

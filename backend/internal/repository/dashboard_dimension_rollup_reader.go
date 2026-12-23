@@ -18,33 +18,70 @@ import (
 // withReadOnlySnapshot runs fn against a repository pinned to a single
 // REPEATABLE READ READ ONLY transaction when backed by *sql.DB, ensuring
 // coverage checks, rollup reads, and raw edge queries observe the exact same
-// MVCC snapshot. If r.sql is already a transaction or non-*sql.DB executor,
-// fn runs directly against r without opening a nested transaction.
+// MVCC snapshot. Skip the optional read when an existing transaction cannot
+// provide one snapshot. Callers then take their normal uncovered/raw path.
 func (r *usageLogRepository) withReadOnlySnapshot(ctx context.Context, fn func(snap *usageLogRepository) error) error {
-	if r == nil {
-		return fn(nil)
+	snap, release, err := r.openReadOnlySnapshot(ctx)
+	if err != nil || snap == nil {
+		return err
 	}
-	db, ok := r.sql.(*sql.DB)
+	defer release()
+	return fn(snap)
+}
+
+// READ COMMITTED can see different rows between the proof and the read.
+// Only a known connection or a verified transaction may use the rollup probes.
+func (r *usageLogRepository) stableRollupTransaction(ctx context.Context) bool {
+	if r == nil || r.sql == nil {
+		return false
+	}
+	if r.rollupSnapshotVerified {
+		return true
+	}
+	switch executor := r.sql.(type) {
+	case *sql.DB, *sql.Conn:
+		return true
+	case *sql.Tx:
+		var level string
+		if err := executor.QueryRowContext(ctx, "SHOW transaction_isolation").Scan(&level); err != nil {
+			return false
+		}
+		return level == "repeatable read" || level == "serializable"
+	default:
+		return false
+	}
+}
+
+func (r *usageLogRepository) verifiedRollupSnapshot(tx *sql.Tx) *usageLogRepository {
+	snap := &usageLogRepository{client: r.client, sql: tx, clock: r.clock, rollupSnapshotVerified: true}
+	snap.rollupReadEnabled.Store(r.rollupReadEnabled.Load())
+	snap.rollupStalenessNanos.Store(r.rollupStalenessNanos.Load())
+	return snap
+}
+
+func (r *usageLogRepository) openReadOnlySnapshot(ctx context.Context) (*usageLogRepository, func(), error) {
+	if r == nil {
+		return nil, nil, nil
+	}
+	if r.rollupSnapshotVerified {
+		return r, func() {}, nil
+	}
+	db, ok := r.sql.(sqlTxBeginner)
 	if !ok {
-		return fn(r)
+		tx, ok := r.sql.(*sql.Tx)
+		if !ok || !r.stableRollupTransaction(ctx) {
+			return nil, nil, nil
+		}
+		return r.verifiedRollupSnapshot(tx), func() {}, nil
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{
 		Isolation: sql.LevelRepeatableRead,
 		ReadOnly:  true,
 	})
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	snap := &usageLogRepository{
-		client: r.client,
-		sql:    tx,
-		clock:  r.clock,
-	}
-	snap.rollupReadEnabled.Store(r.rollupReadEnabled.Load())
-	snap.rollupStalenessNanos.Store(r.rollupStalenessNanos.Load())
-	return fn(snap)
+	return r.verifiedRollupSnapshot(tx), func() { _ = tx.Rollback() }, nil
 }
 
 const (
@@ -522,7 +559,7 @@ func (r *usageLogRepository) rollupBounds(ctx context.Context, start, end time.T
 }
 
 func (r *usageLogRepository) computeHourlyRollupBounds(ctx context.Context, start, end time.Time) (rollupWindow, bool) {
-	if r == nil || r.sql == nil || !end.After(start) {
+	if r == nil || r.sql == nil || !end.After(start) || !r.stableRollupTransaction(ctx) {
 		return rollupWindow{}, false
 	}
 	now := time.Now().UTC()
@@ -612,7 +649,7 @@ func (r *usageLogRepository) getDimensionCoverageWindowHoleTolerant(ctx context.
 }
 
 func (r *usageLogRepository) getDimensionCoverageWindowDetailed(ctx context.Context, start, end time.Time, coverageColumn string, maxMissing int) (rollupWindow, bool, bool, error) {
-	if r == nil || r.sql == nil || !r.rollupReadEnabled.Load() || !end.After(start) {
+	if r == nil || r.sql == nil || !r.rollupReadEnabled.Load() || !end.After(start) || !r.stableRollupTransaction(ctx) {
 		return rollupWindow{}, false, false, nil
 	}
 	col, ok := validRollupCoverageColumn(coverageColumn)
@@ -749,64 +786,47 @@ func (r *usageLogRepository) getDimensionCoverageWindowDetailed(ctx context.Cont
 	return win, true, false, nil
 }
 
-// rollupBoundsForDimension additionally proves that every processed hour in
-// the rollup part of the range has a row for the selected dimension. This keeps
-// partial backfills and failed bucket writes on the raw-query path instead of
-// silently returning incomplete aggregates. The raw head is not part of that
-// proof: it never reads the rollups.
-func (r *usageLogRepository) rollupBoundsForDimension(ctx context.Context, start, end time.Time, dimensionType string, userID int64) (rollupWindow, bool) {
-	window, ok := r.rollupBounds(ctx, start, end)
+// Keep the independent key check and subsequent reads in one snapshot.
+// A concurrent delete between those statements must not turn a proven window
+// into a partial answer. Callers already inside a transaction reuse it.
+func (r *usageLogRepository) dimensionSnapshot(ctx context.Context, start, end time.Time, dimensionType string, userID int64) (*usageLogRepository, rollupWindow, func(), bool) {
+	if r == nil || !r.rollupReadEnabled.Load() || !floorLocalHour(end).After(ceilLocalHour(start)) {
+		return nil, rollupWindow{}, nil, false
+	}
+	snap, release, err := r.openReadOnlySnapshot(ctx)
+	if err != nil || snap == nil {
+		return nil, rollupWindow{}, nil, false
+	}
+	w, ok := snap.rollupBoundsForDimension(ctx, start, end, dimensionType, userID)
 	if !ok {
-		return rollupWindow{}, false
+		release()
+		return nil, rollupWindow{}, nil, false
 	}
+	return snap, w, release, true
+}
 
-	expected := `
-		SELECT bucket_start
-		FROM usage_dashboard_hourly
-		WHERE bucket_start >= $1 AND bucket_start < $2 AND total_requests > 0
-	`
-	args := []any{window.from, window.cutoff, dimensionType}
-	if userID > 0 {
-		expected = `
-			SELECT bucket_start
-			FROM usage_dashboard_hourly_dimensions
-			WHERE dimension_type = 'user' AND user_id = $4
-			  AND bucket_start >= $1 AND bucket_start < $2
-		`
-		args = append(args, userID)
+func (r *usageLogRepository) baseHourlySnapshot(ctx context.Context, start, end time.Time) (*usageLogRepository, rollupWindow, func(), bool) {
+	if r == nil || !r.rollupReadEnabled.Load() || !floorLocalHour(end).After(ceilLocalHour(start)) {
+		return nil, rollupWindow{}, nil, false
 	}
-	query := fmt.Sprintf(`
-		SELECT (
-			NOT EXISTS (
-				SELECT 1
-				FROM generate_series($1::timestamptz, ($2::timestamptz - interval '1 microsecond'), interval '1 hour') AS hours(bucket_start)
-				WHERE NOT EXISTS (
-					SELECT 1 FROM usage_dashboard_hourly_dimension_coverage c
-					WHERE c.bucket_start = hours.bucket_start
-				)
-			)
-			AND NOT EXISTS (
-				SELECT 1
-				FROM (%s) expected
-				WHERE NOT EXISTS (
-					SELECT 1
-					FROM usage_dashboard_hourly_dimensions d
-					WHERE d.dimension_type = $3
-					  AND d.bucket_start = expected.bucket_start
-					%s
-				)
-			)
-		)`, expected, func() string {
-		if userID > 0 {
-			return " AND d.user_id = $4"
-		}
-		return ""
-	}())
-	var complete bool
-	if err := scanSingleRow(ctx, r.sql, query, args, &complete); err != nil || !complete {
+	snap, release, err := r.openReadOnlySnapshot(ctx)
+	if err != nil || snap == nil {
+		return nil, rollupWindow{}, nil, false
+	}
+	w, ok := snap.rollupBounds(ctx, start, end)
+	if !ok || !snap.baseHourlyMetricsMatch(ctx, w) {
+		release()
+		return nil, rollupWindow{}, nil, false
+	}
+	return snap, w, release, true
+}
+
+func (r *usageLogRepository) rollupBoundsForDimension(ctx context.Context, start, end time.Time, dimensionType string, userID int64) (rollupWindow, bool) {
+	w, ok := r.rollupBounds(ctx, start, end)
+	if !ok || !r.dashboardKeysMatch(ctx, w, dimensionType, userID) {
 		return rollupWindow{}, false
 	}
-	return window, true
+	return w, true
 }
 
 func (r *usageLogRepository) queryRollupMetrics(ctx context.Context, start, end time.Time, dimensionType string, userID int64, endpointType string) ([]dashboardRollupMetric, error) {
@@ -856,29 +876,83 @@ func (r *usageLogRepository) GetUserUsageTrendWithRollups(ctx context.Context, s
 	if granularity != "hour" && granularity != "day" {
 		return nil, false, nil
 	}
-	window, ok := r.rollupBoundsForDimension(ctx, startTime, endTime, "user", 0)
+	r, window, release, ok := r.dimensionSnapshot(ctx, startTime, endTime, "user", 0)
 	if !ok {
 		return nil, false, nil
 	}
-	metrics, err := r.queryRollupMetrics(ctx, window.from, window.cutoff, "user", 0, "")
-	if err != nil || len(metrics) == 0 {
-		return nil, false, err
-	}
-	points, err := r.mergeUserTrendMetrics(ctx, metrics, window, granularity)
-	if err != nil {
-		return nil, false, err
-	}
+	defer release()
 	if limit <= 0 {
 		limit = 12
 	}
-	return topUserTrendPoints(points, limit), true, nil
+	points, err := r.queryRankedUserTrendWithRollups(ctx, window, granularity, limit)
+	return points, len(points) > 0 && err == nil, err
+}
+
+func (r *usageLogRepository) queryRankedUserTrendWithRollups(ctx context.Context, w rollupWindow, granularity string, limit int) ([]UserUsageTrendPoint, error) {
+	const tokenSum = "input_tokens::bigint + output_tokens + cache_creation_tokens + cache_read_tokens"
+	const closedWindow = "dimension_type = 'user' AND bucket_start >= $1 AND bucket_start < $2"
+	args := []any{w.from, w.cutoff, limit, resolveUsageStatsTimezone()}
+	var edges []string
+	for _, span := range w.rawRanges() {
+		edges = append(edges, fmt.Sprintf(`SELECT TO_CHAR(created_at, '%s') AS date, user_id, COUNT(*) AS requests,
+			SUM(%s) AS tokens, SUM(total_cost) AS cost, SUM(actual_cost) AS actual_cost
+			FROM usage_logs WHERE created_at >= $%d AND created_at < $%d GROUP BY 1, 2`,
+			safeDateFormat(granularity), tokenSum, len(args)+1, len(args)+2))
+		args = append(args, span.start, span.end)
+	}
+	rawPoints := `SELECT NULL::text AS date, 0::bigint AS user_id, 0::bigint AS requests,
+		0::numeric AS tokens, 0::numeric AS cost, 0::numeric AS actual_cost WHERE false`
+	if len(edges) > 0 {
+		rawPoints = strings.Join(edges, " UNION ALL ")
+	}
+	// Rank on totals from the whole window before fetching any points. The
+	// proven closed hours supply every user's tokens, but only winning users'
+	// buckets cross the wire. Raw edges are evaluated once in this snapshot.
+	query := fmt.Sprintf(`WITH edge_points AS MATERIALIZED (%s),
+		closed_totals AS MATERIALIZED (
+			SELECT user_id, SUM(%s) AS tokens
+			FROM usage_dashboard_hourly_dimensions WHERE %s GROUP BY user_id
+		), top_users AS (
+			SELECT user_id FROM (
+				SELECT user_id, tokens FROM closed_totals
+				UNION ALL SELECT user_id, tokens FROM edge_points
+			) totals
+			WHERE EXISTS (SELECT 1 FROM closed_totals)
+			GROUP BY user_id ORDER BY SUM(tokens) DESC, user_id LIMIT $3
+		), bucket_points AS (
+			SELECT TO_CHAR(bucket_start AT TIME ZONE $4, '%s') AS date, b.user_id,
+				total_requests AS requests, %s AS tokens, total_cost AS cost, actual_cost
+			FROM usage_dashboard_hourly_dimensions b JOIN top_users USING (user_id)
+			WHERE %s
+			UNION ALL SELECT date, user_id, requests, tokens, cost, actual_cost FROM edge_points JOIN top_users USING (user_id)
+		)
+		SELECT date, p.user_id, COALESCE(u.email, ''), COALESCE(u.username, ''),
+			SUM(requests), SUM(tokens) AS tokens, SUM(cost), SUM(actual_cost)
+		FROM bucket_points p LEFT JOIN users u ON u.id = p.user_id
+		GROUP BY date, p.user_id, u.email, u.username ORDER BY date, tokens DESC, p.user_id`,
+		rawPoints, tokenSum, closedWindow, safeDateFormat(granularity), tokenSum, closedWindow)
+	rows, err := r.sql.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	points := make([]UserUsageTrendPoint, 0)
+	for rows.Next() {
+		var p UserUsageTrendPoint
+		if err := rows.Scan(&p.Date, &p.UserID, &p.Email, &p.Username, &p.Requests, &p.Tokens, &p.Cost, &p.ActualCost); err != nil {
+			return nil, err
+		}
+		points = append(points, p)
+	}
+	return points, rows.Err()
 }
 
 func (r *usageLogRepository) GetUserSpendingRankingWithRollups(ctx context.Context, startTime, endTime time.Time, limit int) (*UserSpendingRankingResponse, bool, error) {
-	window, ok := r.rollupBoundsForDimension(ctx, startTime, endTime, "user", 0)
+	r, window, release, ok := r.dimensionSnapshot(ctx, startTime, endTime, "user", 0)
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 	metrics, err := r.queryRollupMetrics(ctx, window.from, window.cutoff, "user", 0, "")
 	if err != nil || len(metrics) == 0 {
 		return nil, false, err
@@ -938,95 +1012,15 @@ func (r *usageLogRepository) GetUserSpendingRankingWithRollups(ctx context.Conte
 	return &UserSpendingRankingResponse{Ranking: items, TotalActualCost: totalActualCost, TotalRequests: totalRequests, TotalTokens: totalTokens}, true, nil
 }
 
-func (r *usageLogRepository) mergeUserTrendMetrics(ctx context.Context, metrics []dashboardRollupMetric, window rollupWindow, granularity string) ([]UserUsageTrendPoint, error) {
-	points := make(map[string]UserUsageTrendPoint)
-	add := func(date string, m dashboardRollupMetric) {
-		key := strconv.FormatInt(m.UserID, 10) + "\x00" + date
-		p := points[key]
-		p.Date, p.UserID = date, m.UserID
-		p.Requests += m.Requests
-		p.Tokens += m.InputTokens + m.OutputTokens + m.CacheCreation + m.CacheRead
-		p.Cost += m.Cost
-		p.ActualCost += m.ActualCost
-		points[key] = p
-	}
-	for _, m := range metrics {
-		add(formatRollupDate(m.BucketStart, granularity), m)
-	}
-	for _, raw := range window.rawRanges() {
-		part, err := r.getUserUsageTrendRawAll(ctx, raw.start, raw.end, granularity)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range part {
-			add(p.Date, dashboardRollupMetric{UserID: p.UserID, Requests: p.Requests, InputTokens: p.Tokens, Cost: p.Cost, ActualCost: p.ActualCost})
-		}
-	}
-	result := make([]UserUsageTrendPoint, 0, len(points))
-	for _, p := range points {
-		result = append(result, p)
-	}
-	if err := r.populateUserNames(ctx, result); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-func topUserTrendPoints(points []UserUsageTrendPoint, limit int) []UserUsageTrendPoint {
-	totals := make(map[int64]int64)
-	for _, p := range points {
-		totals[p.UserID] += p.Tokens
-	}
-	ids := make([]int64, 0, len(totals))
-	for id := range totals {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool {
-		if totals[ids[i]] != totals[ids[j]] {
-			return totals[ids[i]] > totals[ids[j]]
-		}
-		return ids[i] < ids[j]
-	})
-	if len(ids) > limit {
-		ids = ids[:limit]
-	}
-	allowed := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		allowed[id] = struct{}{}
-	}
-	result := make([]UserUsageTrendPoint, 0)
-	for _, p := range points {
-		if _, ok := allowed[p.UserID]; ok {
-			result = append(result, p)
-		}
-	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Date != result[j].Date {
-			return result[i].Date < result[j].Date
-		}
-		return result[i].Tokens > result[j].Tokens
-	})
-	return result
-}
-
 func unsupportedRollupModelSource(source string) bool {
 	trimmed := strings.TrimSpace(source)
 	return trimmed != "" && usagestats.NormalizeModelSource(trimmed) != usagestats.ModelSourceRequested
 }
 
-func (r *usageLogRepository) populateUserNames(ctx context.Context, values any) error {
+func (r *usageLogRepository) populateUserNames(ctx context.Context, items []UserSpendingRankingItem) error {
 	ids := make(map[int64]struct{})
-	switch rows := values.(type) {
-	case []UserUsageTrendPoint:
-		for _, row := range rows {
-			ids[row.UserID] = struct{}{}
-		}
-	case []UserSpendingRankingItem:
-		for _, row := range rows {
-			ids[row.UserID] = struct{}{}
-		}
-	default:
-		return nil
+	for _, item := range items {
+		ids[item.UserID] = struct{}{}
 	}
 	if len(ids) == 0 {
 		return nil
@@ -1051,43 +1045,12 @@ func (r *usageLogRepository) populateUserNames(ctx context.Context, values any) 
 		}
 		names[id] = [2]string{email, username}
 	}
-	switch rows := values.(type) {
-	case []UserUsageTrendPoint:
-		for i := range rows {
-			if name, ok := names[rows[i].UserID]; ok {
-				rows[i].Email, rows[i].Username = name[0], name[1]
-			}
-		}
-	case []UserSpendingRankingItem:
-		for i := range rows {
-			if name, ok := names[rows[i].UserID]; ok {
-				rows[i].Email, rows[i].Username = name[0], name[1]
-			}
+	for i := range items {
+		if name, ok := names[items[i].UserID]; ok {
+			items[i].Email, items[i].Username = name[0], name[1]
 		}
 	}
 	return rows.Err()
-}
-
-func (r *usageLogRepository) getUserUsageTrendRawAll(ctx context.Context, startTime, endTime time.Time, granularity string) ([]UserUsageTrendPoint, error) {
-	dateFormat := safeDateFormat(granularity)
-	query := fmt.Sprintf(`SELECT TO_CHAR(created_at, '%s'), user_id, COUNT(*),
-		COALESCE(SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens), 0),
-		COALESCE(SUM(total_cost), 0), COALESCE(SUM(actual_cost), 0)
-		FROM usage_logs WHERE created_at >= $1 AND created_at < $2 GROUP BY 1, 2 ORDER BY 1 ASC`, dateFormat)
-	rows, err := r.sql.QueryContext(ctx, query, startTime, endTime)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	result := make([]UserUsageTrendPoint, 0)
-	for rows.Next() {
-		var p UserUsageTrendPoint
-		if err := rows.Scan(&p.Date, &p.UserID, &p.Requests, &p.Tokens, &p.Cost, &p.ActualCost); err != nil {
-			return nil, err
-		}
-		result = append(result, p)
-	}
-	return result, rows.Err()
 }
 
 func rollupDimensionType(source, userScoped string) string {
@@ -1227,16 +1190,20 @@ func (r *usageLogRepository) GetUsageTrendWithRollups(ctx context.Context, start
 	if !isGlobalOrUserUsageRollupEligible(filters) {
 		return nil, false, nil
 	}
-	var window rollupWindow
-	var ok bool
+	var (
+		window  rollupWindow
+		release func()
+		ok      bool
+	)
 	if filters.UserID > 0 {
-		window, ok = r.rollupBoundsForDimension(ctx, startTime, endTime, "user", filters.UserID)
+		r, window, release, ok = r.dimensionSnapshot(ctx, startTime, endTime, "user", filters.UserID)
 	} else {
-		window, ok = r.rollupBounds(ctx, startTime, endTime)
+		r, window, release, ok = r.baseHourlySnapshot(ctx, startTime, endTime)
 	}
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 	var (
 		metrics []dashboardRollupMetric
 		err     error
@@ -1293,10 +1260,11 @@ func (r *usageLogRepository) GetModelStatsWithRollups(ctx context.Context, start
 		userScoped = "user_model"
 	}
 	dimensionType := rollupDimensionType(source, userScoped)
-	window, ok := r.rollupBoundsForDimension(ctx, startTime, endTime, dimensionType, filters.UserID)
+	r, window, release, ok := r.dimensionSnapshot(ctx, startTime, endTime, dimensionType, filters.UserID)
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 	metrics, err := r.queryRollupMetrics(ctx, window.from, window.cutoff, dimensionType, filters.UserID, "")
 	if err != nil || len(metrics) == 0 {
 		return nil, false, err
@@ -1333,10 +1301,11 @@ func (r *usageLogRepository) GetGroupStatsWithRollups(ctx context.Context, start
 	if userID > 0 {
 		dimensionType = "user_group"
 	}
-	window, ok := r.rollupBoundsForDimension(ctx, startTime, endTime, dimensionType, userID)
+	r, window, release, ok := r.dimensionSnapshot(ctx, startTime, endTime, dimensionType, userID)
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 	metrics, err := r.queryRollupMetrics(ctx, window.from, window.cutoff, dimensionType, userID, "")
 	if err != nil || len(metrics) == 0 {
 		return nil, false, err
@@ -1445,10 +1414,11 @@ func (r *usageLogRepository) GetStatsWithRollups(ctx context.Context, filters Us
 	if userID == 0 {
 		endpointType = "endpoint"
 	}
-	window, ok := r.rollupBoundsForDimension(ctx, start, end, endpointType, userID)
+	r, window, release, ok := r.dimensionSnapshot(ctx, start, end, endpointType, userID)
 	if !ok {
 		return nil, false, nil
 	}
+	defer release()
 	// A scoped request only needs half of the answer: skip the other half's rollup rows and its raw queries.
 	wantTotals := filters.StatsScope != usagestats.StatsScopeEndpoints
 	wantEndpoints := filters.StatsScope != usagestats.StatsScopeSummary
@@ -2359,7 +2329,7 @@ func (r *usageLogRepository) getEntityUsageTrendWithRollups(
 	)
 	if err := r.withReadOnlySnapshot(ctx, func(snap *usageLogRepository) error {
 		window, ok, txAborted := snap.getDimensionCoverageWindowHoleTolerant(ctx, startTime, endTime, spec.trendCoverageCol)
-		if !ok || txAborted {
+		if !ok || txAborted || (spec.kind == rollupEntityGroup && !snap.groupKeysMatch(ctx, window, entityID, "summary")) {
 			return nil
 		}
 		trendQuery := fmt.Sprintf(`
@@ -2530,7 +2500,7 @@ func (r *usageLogRepository) getEntityModelStatsWithRollups(
 	)
 	if err := r.withReadOnlySnapshot(ctx, func(snap *usageLogRepository) error {
 		window, ok, txAborted := snap.getDimensionCoverageWindowHoleTolerant(ctx, startTime, endTime, coverageCol)
-		if !ok || txAborted {
+		if !ok || txAborted || (spec.kind == rollupEntityGroup && !snap.groupKeysMatch(ctx, window, entityID, dimType)) {
 			return nil
 		}
 		query := fmt.Sprintf(`
@@ -2846,7 +2816,7 @@ func (r *usageLogRepository) getEntityEndpointStatsWithRollups(
 	)
 	if err := r.withReadOnlySnapshot(ctx, func(snap *usageLogRepository) error {
 		window, ok, txAborted := snap.getDimensionCoverageWindowHoleTolerant(ctx, startTime, endTime, spec.dimCoverageCol)
-		if !ok || txAborted {
+		if !ok || txAborted || (spec.kind == rollupEntityGroup && !snap.groupKeysMatch(ctx, window, entityID, endpointColumn)) {
 			return nil
 		}
 		query := fmt.Sprintf(`
@@ -2960,7 +2930,7 @@ func (r *usageLogRepository) getGroupStatsSummaryAndEndpointsWithRollups(ctx con
 	)
 	if err := r.withReadOnlySnapshot(ctx, func(snap *usageLogRepository) error {
 		window, ok, txAborted := snap.getDimensionCoverageWindowHoleTolerant(ctx, start, end, rollupCoverageColGroupDim)
-		if !ok || txAborted {
+		if !ok || txAborted || !snap.groupKeysMatch(ctx, window, filters.GroupID, dimTypes...) {
 			return nil
 		}
 		grpStatsQuery := `
@@ -3085,7 +3055,7 @@ func (r *usageLogRepository) getSingleGroupStatsWithRollups(ctx context.Context,
 	)
 	if err := r.withReadOnlySnapshot(ctx, func(snap *usageLogRepository) error {
 		window, ok, txAborted := snap.getDimensionCoverageWindowHoleTolerant(ctx, startTime, endTime, rollupCoverageColGroupDim)
-		if !ok || txAborted {
+		if !ok || txAborted || !snap.groupKeysMatch(ctx, window, filters.GroupID, "summary") {
 			return nil
 		}
 		var (

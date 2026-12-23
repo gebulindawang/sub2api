@@ -143,6 +143,7 @@ func TestUsageLogRepo_UserSubsiteIDIsolation_IncludesDeletedUsers(t *testing.T) 
 			OmitAccountCost: true,
 			StatsScope:      usagestats.StatsScopeSummary,
 		}
+		mock.ExpectRollback()
 		controlStats, controlCovered, err := repo.GetStatsWithRollups(context.Background(), baseFilters)
 		require.NoError(t, err)
 		require.True(t, controlCovered, "unscoped eligible request must be served by rollups")

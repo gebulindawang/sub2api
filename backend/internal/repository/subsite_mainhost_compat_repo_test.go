@@ -441,6 +441,7 @@ func TestSubsiteBoundAtUsageCutoff_RollupOverflowAndMidHourUserBreakdown(t *test
 		mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM users WHERE subsite_id = \$1 AND subsite_bound_at IS NOT NULL\)`).
 			WithArgs(int64(77)).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`EXCEPT ALL`).WithArgs(instant(start), instant(end), "user_model").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		mock.ExpectQuery(`(?s)FROM usage_dashboard_hourly_dimensions d\s+INNER JOIN users u ON u\.id = d\.user_id AND u\.subsite_id = \$2`).
 			WithArgs("user_model", int64(77), instant(start), instant(end)).
 			WillReturnRows(sqlmock.NewRows([]string{
@@ -496,6 +497,7 @@ func TestSubsiteBoundAtUsageCutoff_RollupOverflowAndMidHourUserBreakdown(t *test
 		mock.ExpectQuery(`SELECT subsite_bound_at FROM users WHERE id = \$1 AND subsite_id = \$2`).
 			WithArgs(int64(101), int64(77)).
 			WillReturnRows(sqlmock.NewRows([]string{"subsite_bound_at"}).AddRow(priorBoundAt))
+		mock.ExpectQuery(`EXCEPT ALL`).WithArgs(instant(start), instant(end), "user", int64(101)).WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
 		mock.ExpectQuery(`(?s)FROM usage_dashboard_hourly_dimensions d\s+INNER JOIN users u ON u\.id = d\.user_id AND u\.subsite_id = \$4\s+WHERE`).
 			WithArgs("user", instant(start), instant(end), int64(77), int64(101)).
 			WillReturnRows(sqlmock.NewRows([]string{

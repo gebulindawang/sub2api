@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -15,6 +16,172 @@ import (
 	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAccountRollupBeginFailureFallsBackToRawHistory(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+
+	// The optional RR tier fails before a transaction exists. The established
+	// RC raw path must be attempted once and provide the response.
+	mock.ExpectBegin().WillReturnError(errors.New("RR unavailable"))
+	mock.ExpectBegin()
+	mock.ExpectExec(`SET LOCAL statement_timeout = '4500ms'`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)FROM usage_logs\s+WHERE account_id = \$1 AND created_at >= \$2 AND created_at < \$3`).
+		WithArgs(int64(7), start, end).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"date", "requests", "tokens", "cost", "actual_cost", "user_cost", "duration_sum", "duration_count",
+		}).AddRow("2026-12-01", int64(3), int64(300), 1.5, 1.2, 1.0, int64(900), int64(2)))
+	mock.ExpectRollback()
+
+	history, summary, err := repo.loadAccountUsageHistoryWithFallback(context.Background(), db, 7, start, end)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	require.Equal(t, int64(3), summary.TotalRequests)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountRollupBeginFailureKeepsRawHistoryError(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+	rawErr := errors.New("raw history failed")
+
+	mock.ExpectBegin().WillReturnError(errors.New("RR unavailable"))
+	mock.ExpectBegin()
+	mock.ExpectExec(`SET LOCAL statement_timeout = '4500ms'`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)FROM usage_logs\s+WHERE account_id = \$1 AND created_at >= \$2 AND created_at < \$3`).
+		WithArgs(int64(7), start, end).WillReturnError(rawErr)
+	mock.ExpectRollback()
+
+	_, _, err := repo.loadAccountUsageHistoryWithFallback(context.Background(), db, 7, start, end)
+	require.ErrorIs(t, err, rawErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountRollupBusinessQueryErrorPropagatesWithoutRawFallback(t *testing.T) {
+	useRollupTestTimezone(t, "UTC")
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	now := time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
+	repo.clock = func() time.Time { return now }
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+	rollupErr := errors.New("account daily rollup query failed")
+
+	// Coverage succeeds in the RR snapshot, then the first rollup business
+	// query fails. The error must return directly without opening the RC raw
+	// fallback or trying another optional rollup tier.
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL statement_timeout = '800ms'").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1").
+		WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
+	mock.ExpectQuery("account_daily_computed_at IS NOT NULL").
+		WillReturnRows(sqlmock.NewRows([]string{"min"}).AddRow(start))
+	mock.ExpectQuery("SELECT hours").
+		WithArgs(start, end, defaultRollupMaxMissingHours+1).
+		WillReturnRows(sqlmock.NewRows([]string{"bucket_start"}))
+	mock.ExpectExec("SET LOCAL statement_timeout = '4500ms'").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("FROM usage_account_daily").
+		WithArgs(int64(7), "2026-12-01", "2026-12-02").
+		WillReturnError(rollupErr)
+	mock.ExpectRollback()
+
+	_, _, err := repo.loadAccountUsageHistoryWithFallback(context.Background(), db, 7, start, end)
+	require.ErrorIs(t, err, rollupErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountRollupBeginFailureKeepsRawBeginError(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+	rawBeginErr := errors.New("RC raw transaction unavailable")
+
+	// A failed optional RR Begin permits exactly one RC raw attempt. The raw
+	// Begin error itself must be returned to the caller.
+	mock.ExpectBegin().WillReturnError(errors.New("RR unavailable"))
+	mock.ExpectBegin().WillReturnError(rawBeginErr)
+
+	_, _, err := repo.loadAccountUsageHistoryWithFallback(context.Background(), db, 7, start, end)
+	require.ErrorIs(t, err, rawBeginErr)
+	require.ErrorContains(t, err, "begin account usage stats transaction")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountRollupBeginFailureKeepsContextError(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, ctx := range []context.Context{canceled, expired} {
+		t.Run(ctx.Err().Error(), func(t *testing.T) {
+			db, mock := newSQLMock(t)
+			repo := newUsageLogRepositoryWithSQL(nil, db)
+			repo.SetDashboardRollupReadEnabled(true)
+			start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			_, _, err := repo.loadAccountUsageHistoryWithFallback(ctx, db, 7, start, start.AddDate(0, 0, 1))
+			require.ErrorIs(t, err, ctx.Err())
+			require.ErrorContains(t, err, "begin account usage stats snapshot transaction")
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestAccountBreakdownRollupBeginFailureUsesRawHelper(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+
+	mock.ExpectBegin().WillReturnError(errors.New("RR unavailable"))
+	mock.ExpectBegin()
+	mock.ExpectExec(`SET LOCAL statement_timeout = '4500ms'`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(`(?s)GROUP BY GROUPING SETS`).
+		WithArgs(int64(7), start, end).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"dim", "dim_key", "requests", "input_tokens", "output_tokens",
+			"cache_creation_tokens", "cache_read_tokens", "total_tokens", "cost", "actual_cost", "account_cost",
+		}).AddRow(int64(1), "gpt-5", int64(2), int64(100), int64(50), int64(0), int64(0), int64(150), 0.5, 0.6, 0.4))
+	mock.ExpectRollback()
+
+	breakdown, err := repo.loadAccountStatsBreakdownWithFallback(context.Background(), db, 7, start, end)
+	require.NoError(t, err)
+	require.Len(t, breakdown.models, 1)
+	require.Equal(t, "gpt-5", breakdown.models[0].Model)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAccountBreakdownRawQueryErrorPropagatesAfterRollupFallback(t *testing.T) {
+	db, mock := newSQLMock(t)
+	repo := newUsageLogRepositoryWithSQL(nil, db)
+	repo.SetDashboardRollupReadEnabled(true)
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 1)
+	rawErr := errors.New("account breakdown raw query failed")
+
+	// Rollup Begin fails, so the existing RC raw helper is selected once. Its
+	// business query error must propagate instead of becoming an empty breakdown.
+	mock.ExpectBegin().WillReturnError(errors.New("RR unavailable"))
+	mock.ExpectBegin()
+	mock.ExpectExec("SET LOCAL statement_timeout = '4500ms'").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("GROUP BY GROUPING SETS").
+		WithArgs(int64(7), start, end).
+		WillReturnError(rawErr)
+	mock.ExpectRollback()
+
+	_, err := repo.loadAccountStatsBreakdownWithFallback(context.Background(), db, 7, start, end)
+	require.ErrorIs(t, err, rawErr)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 // The admin account stats endpoint used to read usage_logs five times: the daily
 // aggregate, a separate AVG(duration_ms), and one statement per breakdown. This

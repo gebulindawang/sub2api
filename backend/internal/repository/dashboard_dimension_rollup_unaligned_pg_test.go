@@ -76,7 +76,12 @@ func rollupDiffEnvInt(name string, fallback int) int {
 type statementProbe struct {
 	inner   sqlExecutor
 	mu      sync.Mutex
-	queries []string
+	queries []observedQuery
+}
+
+type observedQuery struct {
+	sql  string
+	args []any
 }
 
 func (p *statementProbe) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -85,13 +90,13 @@ func (p *statementProbe) ExecContext(ctx context.Context, query string, args ...
 
 func (p *statementProbe) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
 	p.mu.Lock()
-	p.queries = append(p.queries, query)
+	p.queries = append(p.queries, observedQuery{sql: query, args: append([]any(nil), args...)})
 	p.mu.Unlock()
 	return p.inner.QueryContext(ctx, query, args...)
 }
 
 // take returns what was recorded since the last call.
-func (p *statementProbe) take() []string {
+func (p *statementProbe) take() []observedQuery {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	queries := p.queries
@@ -100,12 +105,14 @@ func (p *statementProbe) take() []string {
 }
 
 // classify counts the statements that read the rollups and the ones that read usage_logs.
-func classifyStatements(queries []string) (rollupReads, rawReads int) {
+func classifyStatements(queries []observedQuery) (rollupReads, rawReads int) {
 	for _, query := range queries {
 		switch {
-		case strings.Contains(query, "ORDER BY bucket_start"):
+		case strings.Contains(query.sql, "EXCEPT ALL"):
+			// Integrity probes read raw, but are neither a raw answer nor an edge read.
+		case strings.Contains(query.sql, "ORDER BY bucket_start"):
 			rollupReads++
-		case strings.Contains(query, "FROM usage_logs"):
+		case strings.Contains(query.sql, "FROM usage_logs"):
 			rawReads++
 		}
 	}
@@ -182,6 +189,7 @@ func runRollupDifferentialOnce(t *testing.T, db *sql.DB, cfg rollupDiffConfig) (
 		e.report.windows++
 		failures = append(failures, found...)
 	}
+	e.checkGlobalTrendBranches()
 	scenarioFailures := e.runBrokenRollupScenarios()
 	if rolled() {
 		return true
@@ -207,7 +215,7 @@ func newRollupDiffEnv(t *testing.T, db *sql.DB, cfg rollupDiffConfig) *rollupDif
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	t.Cleanup(cancel)
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback() })
 	exec := func(query string, args ...any) {
@@ -256,6 +264,7 @@ func newRollupDiffEnv(t *testing.T, db *sql.DB, cfg rollupDiffConfig) *rollupDif
 
 	probe := &statementProbe{inner: tx}
 	repo := newUsageLogRepositoryWithSQL(nil, probe)
+	repo.rollupSnapshotVerified = true // Probe forwards every query to the repeatable-read tx above.
 	repo.SetDashboardRollupReadEnabled(true)
 	oracle := newUsageLogRepositoryWithSQL(nil, tx)
 	oracle.SetDashboardRollupReadEnabled(true) // keeps the legacy hourly aggregates out of the raw trend query
@@ -561,6 +570,116 @@ func (e *rollupDiffEnv) compareWindow(rnd *rand.Rand, w diffWindow) []string {
 	return found
 }
 
+func (e *rollupDiffEnv) checkGlobalTrendBranches() {
+	aligned := timeRange{e.open.Add(-30 * time.Hour).UTC(), e.open.Add(-6 * time.Hour).UTC()}
+	unaligned := timeRange{aligned.start.Add(-17 * time.Minute), aligned.end.Add(25 * time.Minute)}
+	middle := aligned.start.Add(5 * time.Hour)
+	first := timeRange{e.firstHr.UTC(), e.firstHr.Add(3 * time.Hour).UTC()}
+	deleteBase := `DELETE FROM usage_dashboard_hourly WHERE bucket_start = $1`
+	for _, tc := range []struct {
+		name   string
+		window timeRange
+		rollup *timeRange
+		damage string
+		bucket time.Time
+		empty  bool
+	}{
+		{name: "healthy aligned", window: aligned, rollup: &aligned},
+		{name: "healthy non-aligned", window: unaligned, rollup: &aligned},
+		{name: "missing middle base hour", window: unaligned, damage: deleteBase, bucket: middle},
+		{name: "missing first base hour", window: first, damage: deleteBase, bucket: first.start},
+		{name: "changed base requests", window: unaligned, damage: `UPDATE usage_dashboard_hourly SET total_requests = total_requests + 1 WHERE bucket_start = $1`, bucket: middle},
+		{name: "empty covered hour", window: timeRange{middle, middle.Add(time.Hour)}, damage: deleteBase, bucket: middle, empty: true},
+	} {
+		e.t.Run("global trend/"+tc.name, func(t *testing.T) {
+			exec := func(query string, args ...any) sql.Result {
+				t.Helper()
+				result, err := e.tx.ExecContext(e.ctx, query, args...)
+				require.NoError(t, err)
+				return result
+			}
+			exec("SAVEPOINT base_trend")
+			t.Cleanup(func() {
+				exec("ROLLBACK TO SAVEPOINT base_trend")
+				exec("RELEASE SAVEPOINT base_trend")
+			})
+			if tc.empty {
+				exec(`DELETE FROM usage_logs WHERE created_at >= $1 AND created_at < $2`, tc.window.start, tc.window.end)
+			}
+			if tc.damage != "" {
+				var coverage time.Time
+				require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT computed_at FROM usage_dashboard_hourly_dimension_coverage WHERE bucket_start = $1`, tc.bucket).Scan(&coverage))
+				result := exec(tc.damage, tc.bucket)
+				affected, err := result.RowsAffected()
+				require.NoError(t, err)
+				require.Equal(t, int64(1), affected)
+				var after time.Time
+				require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT computed_at FROM usage_dashboard_hourly_dimension_coverage WHERE bucket_start = $1`, tc.bucket).Scan(&after))
+				require.Equal(t, coverage, after)
+			}
+			for _, granularity := range []string{"hour", "day"} {
+				t.Run(granularity, func(t *testing.T) {
+					got := e.verifyGlobalTrendQueries(t, tc.window, tc.rollup, granularity)
+					if tc.empty {
+						require.Empty(t, got)
+					}
+				})
+			}
+		})
+	}
+}
+
+func (e *rollupDiffEnv) verifyGlobalTrendQueries(t *testing.T, requested timeRange, rollup *timeRange, granularity string) []TrendDataPoint {
+	t.Helper()
+	e.probe.take()
+	got, err := e.repo.GetUsageTrendWithUsageFilters(e.ctx, requested.start, requested.end, granularity, UsageLogFilters{ExactWindow: true})
+	require.NoError(t, err)
+	var proofs int
+	var rollupRanges, rawRanges []timeRange
+	queryRange := func(query observedQuery) timeRange {
+		t.Helper()
+		require.Len(t, query.args, 2, query.sql)
+		start, firstOK := query.args[0].(time.Time)
+		end, secondOK := query.args[1].(time.Time)
+		require.True(t, firstOK && secondOK, "expected timestamp parameters: %v", query.args)
+		return timeRange{start.UTC(), end.UTC()}
+	}
+	for _, query := range e.probe.take() {
+		switch {
+		case strings.Contains(query.sql, "EXCEPT ALL"):
+			require.Contains(t, query.sql, "FROM usage_dashboard_hourly")
+			require.Contains(t, query.sql, "FROM usage_logs")
+			proofs++
+		case strings.Contains(query.sql, "FROM usage_logs"):
+			rawRanges = append(rawRanges, queryRange(query))
+		case strings.Contains(query.sql, "ORDER BY bucket_start"):
+			require.Contains(t, query.sql, "FROM usage_dashboard_hourly WHERE")
+			rollupRanges = append(rollupRanges, queryRange(query))
+		}
+	}
+	require.Equal(t, 1, proofs, "base hourly proof count")
+	if rollup == nil {
+		require.Empty(t, rollupRanges, "rejected proof must not read rollup data")
+		require.Equal(t, []timeRange{requested}, rawRanges, "expected exactly one full-window raw query")
+		t.Log("SQL branches: proof=1, base rollup=0, full-window raw=1, edge raw=0")
+	} else {
+		require.Equal(t, []timeRange{*rollup}, rollupRanges, "expected exactly one closed-window base read")
+		var edges []timeRange
+		if requested.start.Before(rollup.start) {
+			edges = append(edges, timeRange{requested.start, rollup.start})
+		}
+		if requested.end.After(rollup.end) {
+			edges = append(edges, timeRange{rollup.end, requested.end})
+		}
+		require.Equal(t, edges, rawRanges, "raw reads must match the window edges")
+		t.Logf("SQL branches: proof=1, base rollup=1, full-window raw=0, edge raw=%d", len(edges))
+	}
+	want, err := e.oracle.getUsageTrendRawWithTeamFilters(e.ctx, requested.start, requested.end, granularity, 0, nil, false, 0, 0, 0, 0, "", "", nil, nil, nil, "", nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, diffTrend(got, want))
+	return got
+}
+
 // runBrokenRollupScenarios damages the rollups one way at a time (savepoint, damage, ask, roll back). The reader
 // must notice damage inside the part of the window it would read from the rollups and fall back to the raw query,
 // and it must not be put off by damage in the parts it reads raw: the hour before the first whole hour (the head)
@@ -595,6 +714,21 @@ func (e *rollupDiffEnv) runBrokenRollupScenarios() []string {
 		{name: "rollups start after the window's first whole hour (clamps covered suffix)", damage: `DELETE FROM usage_dashboard_hourly WHERE bucket_start < $1`, args: []any{from.Add(time.Hour)}, wantGlobal: true, wantHeavy: true},
 		{name: "rollups start at or after cutoff (no covered hour)", damage: `DELETE FROM usage_dashboard_hourly WHERE bucket_start < $1`, args: []any{e.open}},
 		{name: "watermark stale from an earlier hour", damage: `UPDATE usage_dashboard_aggregation_watermark SET last_aggregated_at = $1`, args: []any{e.open.Add(-3 * time.Hour)}},
+	}
+	for _, field := range []string{
+		"total_requests", "input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens",
+		"total_cost", "actual_cost", "account_cost", "duration_count", "total_duration_ms",
+	} {
+		// Keep every key and the other nine measures fixed. Duration fields are
+		// not part of ModelStat, so the covered assertion is essential here.
+		query := fmt.Sprintf(`UPDATE usage_dashboard_hourly_dimensions SET %[1]s = %[1]s + 1
+			WHERE (bucket_start, dimension_type, dimension_key, user_id, group_id, endpoint_type) = (
+				SELECT bucket_start, dimension_type, dimension_key, user_id, group_id, endpoint_type
+				FROM usage_dashboard_hourly_dimensions
+				WHERE bucket_start = $1 AND dimension_type = 'model'
+				ORDER BY dimension_key LIMIT 1
+			)`, field)
+		scenarios = append(scenarios, scenario{name: "alter one model " + field, damage: query, args: []any{middle}, wantHeavy: true})
 	}
 	for _, sc := range scenarios {
 		e.mustExec("SAVEPOINT broken")

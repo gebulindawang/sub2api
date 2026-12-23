@@ -20,8 +20,7 @@ import (
 //
 // 机理：每分钟的聚合只重算 [水位-lookback, now)（生产 lookback=120 秒、间隔 60 秒）。created_at 在某小时
 // 最后一秒、却在该小时结束约 2 分钟以后才提交的行，之后没有任何一次增量聚合再覆盖那个小时：usage_logs
-// 里有、小时汇总里没有，而用量页几乎所有窗口都读小时汇总，于是永久少算。自愈每小时把最近 3 小时重新聚合
-// 一遍，把这类行补回来。
+// 里有、小时汇总里没有。读侧完整性校验会回退 raw，自愈每小时把最近 3 小时重新聚合一遍，让汇总读恢复命中。
 //
 // 测试按服务的真实调度节奏逐个事件推演：行在各自的提交时刻出现，分钟聚合按「上一次时刻 - lookback」取窗口，
 // 自愈取 service.DashboardAggregationSelfHealRange；窗口里的 SQL 走仓储真实的 AggregateRange。
@@ -42,6 +41,74 @@ func TestDashboardSelfHealLateRowsPostgres(t *testing.T) {
 
 func TestDashboardSelfHealKeepsDailyActiveUsersPostgres(t *testing.T) {
 	runDashboardSelfHealKeepsDailyActiveUsers(t, openSelfHealPGFromEnv(t))
+}
+
+func TestDashboardRollupBaseAccountCostPrecisionPostgres(t *testing.T) {
+	e := newSelfHealPGEnv(t, openSelfHealPGFromEnv(t), "UTC")
+	hour := floorLocalHour(time.Now()).Add(-5 * time.Hour)
+	end := hour.Add(time.Hour)
+	e.insert(hour.Add(time.Minute), 9300101, "m-rounding", 0.0000000001)
+	e.insert(hour.Add(time.Minute), 9300102, "m-rounding", 0.0000000001)
+	_, err := e.tx.ExecContext(e.ctx, `UPDATE usage_logs SET account_rate_multiplier = 0.5`)
+	require.NoError(t, err)
+	// Two paths share an inbound endpoint. Rounding either pair before
+	// producing the inbound total would double its stored account cost.
+	_, err = e.tx.ExecContext(e.ctx, `UPDATE usage_logs SET inbound_endpoint = '/request', upstream_endpoint = user_id::text`)
+	require.NoError(t, err)
+	require.NoError(t, e.agg.AggregateRange(e.ctx, hour, end))
+	require.NoError(t, e.agg.UpdateAggregationWatermark(e.ctx, time.Now()))
+
+	var stored, raw string
+	require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT account_cost::text FROM usage_dashboard_hourly WHERE bucket_start = $1`, hour).Scan(&stored))
+	require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT SUM(total_cost * account_rate_multiplier)::numeric(20, 10)::text FROM usage_logs`).Scan(&raw))
+	require.Equal(t, "0.0000000002", stored, "base hourly sums two separately rounded user costs")
+	require.Equal(t, "0.0000000001", raw, "rounding at the global key gives a different value")
+
+	filters := UsageLogFilters{StartTime: &hour, EndTime: &end}
+	stats, covered, err := e.repo.GetStatsWithRollups(e.ctx, filters)
+	require.NoError(t, err)
+	require.True(t, covered, "proof must reproduce the base writer's exact precision")
+	require.Equal(t, int64(2), stats.TotalRequests)
+	require.Len(t, stats.Endpoints, 1)
+	require.Equal(t, 0.0000000001, stats.Endpoints[0].AccountCost)
+	require.Len(t, stats.EndpointPaths, 2)
+	for _, path := range stats.EndpointPaths {
+		require.Equal(t, 0.0000000001, path.AccountCost)
+	}
+
+	_, err = e.tx.ExecContext(e.ctx, `UPDATE usage_dashboard_hourly SET account_cost = account_cost + 0.0000000001 WHERE bucket_start = $1`, hour)
+	require.NoError(t, err)
+	_, covered, err = e.repo.GetStatsWithRollups(e.ctx, filters)
+	require.NoError(t, err)
+	require.False(t, covered, "even one stored decimal unit of damage must reject the rollup")
+	stats, err = e.repo.GetStatsWithFilters(e.ctx, filters)
+	require.NoError(t, err)
+	require.NotNil(t, stats.TotalAccountCost)
+	require.Equal(t, 0.0000000001, *stats.TotalAccountCost)
+}
+
+func TestDashboardRankedUserTrendKeepsRawEdgesAndTiesPostgres(t *testing.T) {
+	e := newSelfHealPGEnv(t, openSelfHealPGFromEnv(t), "UTC")
+	hour := floorLocalHour(time.Now()).Add(-5 * time.Hour)
+	start, end := hour.Add(-time.Minute), hour.Add(time.Hour+time.Minute)
+	const headWinner, tailWinner, closedLeader = 9300101, 9300102, 9300103
+	e.insert(start, headWinner, "m", 0.125)
+	e.insert(end.Add(-time.Second), tailWinner, "m", 0.125)
+	e.insert(hour, closedLeader, "m", 0.125)
+	_, err := e.tx.ExecContext(e.ctx, `UPDATE usage_logs SET input_tokens = 100 WHERE user_id IN ($1, $2)`, headWinner, tailWinner)
+	require.NoError(t, err)
+	require.NoError(t, e.agg.AggregateRange(e.ctx, start, end))
+	require.NoError(t, e.agg.UpdateAggregationWatermark(e.ctx, time.Now()))
+	for _, granularity := range []string{"hour", "day"} {
+		got, covered, err := e.repo.GetUserUsageTrendWithRollups(e.ctx, start, end, granularity, 1)
+		require.NoError(t, err)
+		require.True(t, covered)
+		require.Len(t, got, 1)
+		require.EqualValues(t, headWinner, got[0].UserID, "the winner is present only in the raw head and ties the raw tail")
+		want, err := e.oracle.getUserUsageTrendRaw(e.ctx, start, end, granularity, 1)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }
 
 func openSelfHealPGFromEnv(t *testing.T) *sql.DB {
@@ -71,7 +138,7 @@ func newSelfHealPGEnv(t *testing.T, db *sql.DB, zone string) *selfHealPGEnv {
 	useRollupTestTimezone(t, zone)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	t.Cleanup(cancel)
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tx.Rollback() })
 	exec := func(query string, args ...any) {
@@ -250,20 +317,40 @@ func runDashboardSelfHealLateRows(t *testing.T, db *sql.DB) {
 			t.Run("minute job alone loses the late rows", func(t *testing.T) {
 				e := newSelfHealPGEnv(t, db, zone)
 				hour, hourEnd := replayLateRows(e, -1)
-				raw := requestsByModel(e.modelStats(hour, hourEnd, false))
-				rollup := requestsByModel(e.modelStats(hour, hourEnd, true))
+				rawStats := e.modelStats(hour, hourEnd, false)
+				raw := requestsByModel(rawStats)
+				_, covered, err := e.repo.GetModelStatsWithRollups(e.ctx, hour, hourEnd, UsageLogFilters{}, usagestats.ModelSourceRequested)
+				require.NoError(t, err)
+				require.False(t, covered, "missing late-row dimension keys must reject the rollup window")
+				publicStats, err := e.repo.GetModelStatsWithUsageFiltersBySource(e.ctx, hour, hourEnd, UsageLogFilters{}, usagestats.ModelSourceRequested)
+				require.NoError(t, err)
+				require.Empty(t, diffModelStats(publicStats, rawStats), "public model read must fall back to the raw oracle")
+				public := requestsByModel(publicStats)
 				lastCovering := lastMinutePassCoveringHour()
 				t.Logf("the last minute pass that still re-aggregates the closed hour runs %s after it closed", lastCovering)
+				wantHourly := raw[selfHealOnTimeModel]
 				for _, row := range selfHealLateRows {
 					lost := row.delay > lastCovering
-					t.Logf("late row committed %-5s after the hour closed: raw=%d rollup=%d", row.label, raw[row.model], rollup[row.model])
+					var stored int64
+					require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT COALESCE(SUM(total_requests), 0)
+						FROM usage_dashboard_hourly_dimensions
+						WHERE bucket_start = $1 AND dimension_type = 'model' AND dimension_key = $2`, hour, row.model).Scan(&stored))
+					t.Logf("late row committed %-5s after the hour closed: raw=%d stored-dimension=%d public=%d", row.label, raw[row.model], stored, public[row.model])
 					require.Equal(t, int64(1), raw[row.model], row.label)
 					if lost {
-						require.Zero(t, rollup[row.model], "%s: expected to be missing without the self-heal", row.label)
+						require.Zero(t, stored, "%s: the minute-only dimension is still missing this key", row.label)
 					} else {
-						require.Equal(t, int64(1), rollup[row.model], "%s: still covered by the minute job", row.label)
+						require.Equal(t, int64(1), stored, "%s: the minute aggregate should contain this key", row.label)
+						wantHourly++
 					}
+					require.Equal(t, int64(1), public[row.model], "public raw fallback must include %s", row.label)
 				}
+				var storedHourly, rawHourly int64
+				require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT total_requests FROM usage_dashboard_hourly WHERE bucket_start = $1`, hour).Scan(&storedHourly))
+				require.NoError(t, e.tx.QueryRowContext(e.ctx, `SELECT COUNT(*) FROM usage_logs WHERE created_at >= $1 AND created_at < $2`, hour, hourEnd).Scan(&rawHourly))
+				t.Logf("minute-only base hour has %d requests, raw has %d", storedHourly, rawHourly)
+				require.Equal(t, wantHourly, storedHourly)
+				require.Less(t, storedHourly, rawHourly)
 			})
 		})
 	}

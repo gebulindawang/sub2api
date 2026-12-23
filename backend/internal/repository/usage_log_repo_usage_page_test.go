@@ -109,6 +109,7 @@ func TestGroupStatsRollupTailFollowsOmitAccountCost(t *testing.T) {
 
 	for _, omit := range []bool{true, false} {
 		db, mock, captured := newCapturingSQLMock(t)
+		mock.ExpectBegin()
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"coverage_start"}).AddRow(start))
 		mock.ExpectQuery("x").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
@@ -119,6 +120,7 @@ func TestGroupStatsRollupTailFollowsOmitAccountCost(t *testing.T) {
 		repo := newUsageLogRepositoryWithSQL(nil, db)
 		repo.SetDashboardRollupReadEnabled(true)
 
+		mock.ExpectRollback()
 		groups, covered, err := repo.GetGroupStatsWithRollups(context.Background(), start, end, usagestats.UsageLogFilters{UserID: 7, OmitAccountCost: omit})
 
 		require.NoError(t, err)
@@ -470,6 +472,7 @@ func TestStatsFromRollupsHonoursTheScope(t *testing.T) {
 		"total_cost", "actual_cost", "account_cost", "duration_count", "total_duration_ms",
 	}
 	expectCoverage := func(mock sqlmock.Sqlmock) {
+		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark").
 			WillReturnRows(sqlmock.NewRows([]string{"last_aggregated_at"}).AddRow(now))
 		mock.ExpectQuery(`SELECT COALESCE\(MIN\(bucket_start\)`).
@@ -490,6 +493,7 @@ func TestStatsFromRollupsHonoursTheScope(t *testing.T) {
 		repo := newUsageLogRepositoryWithSQL(nil, db)
 		repo.SetDashboardRollupReadEnabled(true)
 
+		mock.ExpectRollback()
 		stats, covered, err := repo.GetStatsWithRollups(context.Background(), filters(usagestats.StatsScopeSummary))
 
 		require.NoError(t, err)
@@ -512,6 +516,7 @@ func TestStatsFromRollupsHonoursTheScope(t *testing.T) {
 		repo := newUsageLogRepositoryWithSQL(nil, db)
 		repo.SetDashboardRollupReadEnabled(true)
 
+		mock.ExpectRollback()
 		stats, covered, err := repo.GetStatsWithRollups(context.Background(), filters(usagestats.StatsScopeEndpoints))
 
 		require.NoError(t, err)
@@ -532,6 +537,7 @@ func TestStatsFromRollupsHonoursTheScope(t *testing.T) {
 		repo := newUsageLogRepositoryWithSQL(nil, db)
 		repo.SetDashboardRollupReadEnabled(true)
 
+		mock.ExpectRollback()
 		_, covered, err := repo.GetStatsWithRollups(context.Background(), filters(usagestats.StatsScopeEndpoints))
 
 		require.NoError(t, err)
