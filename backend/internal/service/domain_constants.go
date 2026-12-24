@@ -31,20 +31,21 @@ const (
 
 // Affiliate rebate settings
 const (
-	AffiliateRebateRateDefault          = 20.0
-	AffiliateRebateRateMin              = 0.0
-	AffiliateRebateRateMax              = 100.0
-	AffiliateEnabledDefault             = false // 邀请返利总开关默认关闭
-	AffiliateRebateFreezeHoursDefault   = 0     // 0 = 不冻结（向后兼容）
-	AffiliateRebateFreezeHoursMax       = 720   // 最大 30 天
-	AffiliateRebateDurationDaysDefault  = 0     // 0 = 永久有效
-	AffiliateRebateDurationDaysMax      = 3650  // ~10 年
-	AffiliateRebatePerInviteeCapDefault = 0.0   // 0 = 无上限
-	AdminRechargeRebateEnabledDefault   = true  // 管理员加余额默认参与返利（扣余额自动扣回返利）
-	AffiliateWithdrawalEnabledDefault   = false // 邀请返利提现默认关闭（蓝绿切流后由超管开启）
-	AffiliateMinWithdrawalAmountDefault = 10.0  // 邀请返利最低提现金额默认 10
-	AffiliateMinWithdrawalAmountMin     = 1.0
-	AffiliateMinWithdrawalAmountMax     = 100000.0
+	AffiliateRebateRateDefault            = 20.0
+	AffiliateRebateRateMin                = 0.0
+	AffiliateRebateRateMax                = 100.0
+	AffiliateEnabledDefault               = false // 邀请返利总开关默认关闭
+	AffiliateRebateFreezeHoursDefault     = 0     // 0 = 不冻结（向后兼容）
+	AffiliateRebateFreezeHoursMax         = 720   // 最大 30 天
+	AffiliateRebateDurationDaysDefault    = 0     // 0 = 永久有效
+	AffiliateRebateDurationDaysMax        = 3650  // ~10 年
+	AffiliateRebatePerInviteeCapDefault   = 0.0   // 0 = 无上限
+	AdminRechargeRebateEnabledDefault     = true  // 管理员加余额默认参与返利（扣余额自动扣回返利）
+	AffiliateWithdrawalEnabledDefault     = false // 邀请返利提现默认关闭（蓝绿切流后由超管开启）
+	AffiliateWithdrawalAutoApproveDefault = false // 邀请返利提现自动审核默认关闭（仅跳第一道门，仍须人工打款后确认打款）
+	AffiliateMinWithdrawalAmountDefault   = 10.0  // 邀请返利最低提现金额默认 10
+	AffiliateMinWithdrawalAmountMin       = 1.0
+	AffiliateMinWithdrawalAmountMax       = 100000.0
 )
 
 // Platform constants
@@ -257,6 +258,7 @@ const (
 	SettingKeyAffiliateRebatePerInviteeCap        = "affiliate_rebate_per_invitee_cap"   // 单人返利上限（0=无上限）
 	SettingKeyAffiliateAdminRechargeEnabled       = "affiliate_admin_recharge_enabled"   // 管理员充值是否产生返利
 	SettingKeyAffiliateWithdrawalEnabled          = "affiliate_withdrawal_enabled"       // 邀请返利提现开关（默认关闭）
+	SettingKeyAffiliateWithdrawalAutoApprove      = "affiliate_withdrawal_auto_approve"  // 邀请返利提现自动审核通过开关（默认关闭）
 	SettingKeyAffiliateMinWithdrawalAmount        = "affiliate_min_withdrawal_amount"    // 邀请返利最低提现金额（默认 10.0）
 	SettingKeyRiskControlEnabled                  = "risk_control_enabled"               // 是否启用风控中心入口与审计链路
 	SettingKeyContentModerationConfig             = "content_moderation_config"          // 内容审计配置（JSON）
@@ -578,6 +580,10 @@ const (
 	// default interval (hours) for periodic upstream model whitelist auto-sync.
 	SettingKeyModelWhitelistAutoSyncSettings = "model_whitelist_auto_sync_settings"
 
+	// SettingKeyAPIKeyAccountCreateDefaults stores the global default configuration
+	// automatically applied when creating new custom/upstream API-key accounts (#1256).
+	SettingKeyAPIKeyAccountCreateDefaults = "apikey_account_create_defaults"
+
 	// SettingKeyOllamaCloudUsageSettings stores the opt-in global runner switch and interval.
 	SettingKeyOllamaCloudUsageSettings = "ollama_cloud_usage_settings"
 
@@ -746,9 +752,12 @@ const (
 	SettingKeyOpenAIAllowClaudeCodeCodexPlugin = "openai_allow_claude_code_codex_plugin"
 
 	// 余额不足提醒
-	SettingKeyBalanceLowNotifyEnabled     = "balance_low_notify_enabled"      // 全局开关
-	SettingKeyBalanceLowNotifyThreshold   = "balance_low_notify_threshold"    // 默认阈值（USD）
-	SettingKeyBalanceLowNotifyRechargeURL = "balance_low_notify_recharge_url" // 充值页面 URL
+	SettingKeyBalanceLowNotifyEnabled         = "balance_low_notify_enabled"          // 全局开关
+	SettingKeyBalanceLowNotifyThreshold       = "balance_low_notify_threshold"        // 默认阈值（USD）
+	SettingKeyBalanceLowNotifyRechargeURL     = "balance_low_notify_recharge_url"     // 充值页面 URL
+	SettingKeyBalanceLowNotifyCooldownMinutes = "balance_low_notify_cooldown_minutes" // 重复提醒冷却分钟（最低 30，默认 30）
+	SettingKeyBalanceLowNotifyRunwayEnabled   = "balance_low_notify_runway_enabled"   // 预计耗尽阶梯提醒总开关（默认开启）
+	SettingKeyBalanceLowNotifyRunwayTiers     = "balance_low_notify_runway_tiers"     // 预计耗尽提醒档位 CSV（默认 60,30,20,10,5）
 
 	// 订阅到期提醒
 	SettingKeySubscriptionExpiryNotifyEnabled = "subscription_expiry_notify_enabled" // 订阅到期提醒全局开关，默认开启
@@ -798,13 +807,15 @@ const SettingKeySubsiteCnameTarget = "subsite_cname_target"
 
 // Isolated neutral wildcard base-domain provisioning settings for subsites (Issue #1034).
 const (
-	SettingKeySubsiteWildcardBaseDomains   = "subsite_wildcard_base_domains"
-	SettingKeySubsiteWildcardMaxPerSubsite = "subsite_wildcard_max_per_subsite"
+	SettingKeySubsiteWildcardBaseDomains      = "subsite_wildcard_base_domains"
+	SettingKeySubsiteWildcardMaxPerSubsite    = "subsite_wildcard_max_per_subsite"
+	SettingKeySubsiteWildcardReservedPrefixes = "subsite_wildcard_reserved_prefixes"
 
-	SubsiteDefaultWildcardMaxPerSubsite = 1
-	SubsiteMinWildcardMaxPerSubsite     = 1
-	SubsiteMaxWildcardMaxPerSubsite     = 10
-	SubsiteMaxWildcardBaseDomains       = 10
+	SubsiteDefaultWildcardMaxPerSubsite       = 1
+	SubsiteMinWildcardMaxPerSubsite           = 1
+	SubsiteMaxWildcardMaxPerSubsite           = 10
+	SubsiteMaxWildcardBaseDomains             = 10
+	SubsiteMaxWildcardReservedPrefixesPerBase = 200
 )
 
 // Subsite self-application configuration keys and defaults.
@@ -814,16 +825,18 @@ const (
 	SettingKeySubsiteApplyMinTotalRecharged      = "subsite_apply_min_total_recharged"
 	SettingKeySubsiteApplyBalanceFee             = "subsite_apply_balance_fee"
 	SettingKeySubsiteMinWithdrawalAmount         = "subsite_min_withdrawal_amount"
+	SettingKeySubsiteWithdrawalAutoApprove       = "subsite_withdrawal_auto_approve"
 	SettingKeySubsiteDefaultRebateMode           = "subsite_default_rebate_mode"
 	SettingKeySubsiteDefaultCommissionFreezeDays = "subsite_default_commission_freeze_days"
 )
 
 const (
-	SubsiteDefaultSelfApplyEnabled       = true
+	SubsiteDefaultSelfApplyEnabled       = false
 	SubsiteDefaultApplyAutoApprove       = true
 	SubsiteDefaultApplyMinTotalRecharged = 1000.0
 	SubsiteDefaultApplyBalanceFee        = 188.0
 	SubsiteDefaultMinWithdrawalAmount    = 10.0
+	SubsiteDefaultWithdrawalAutoApprove  = false
 	SubsiteMinWithdrawalAmountMin        = 1.0
 	SubsiteMinWithdrawalAmountMax        = 100000.0
 	SubsiteCommissionFreezeDaysMin       = 0
@@ -836,10 +849,11 @@ const (
 	TeamsEnabledDefault    = true
 )
 
-// Subsite feature flag key and default (defaults to true for backwards compatibility).
+// Subsite feature flag key and default (opt-in: disabled by default on fresh installs;
+// existing deployments with subsites are preserved via migration 512).
 const (
 	SettingKeySubsiteEnabled = "subsite_enabled"
-	SubsiteEnabledDefault    = true
+	SubsiteEnabledDefault    = false
 )
 
 // Issue #953 feature switches (opt-out defaults to true for backwards compatibility).

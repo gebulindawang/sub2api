@@ -495,6 +495,7 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	// Affiliate (邀请返利) feature switch & withdrawal config
 	updates[SettingKeyAffiliateEnabled] = strconv.FormatBool(settings.AffiliateEnabled)
 	updates[SettingKeyAffiliateWithdrawalEnabled] = strconv.FormatBool(settings.AffiliateWithdrawalEnabled)
+	updates[SettingKeyAffiliateWithdrawalAutoApprove] = strconv.FormatBool(settings.AffiliateWithdrawalAutoApprove)
 	if settings.AffiliateMinWithdrawalAmount != 0 {
 		dec, err := validateMinWithdrawalThreshold(settings.AffiliateMinWithdrawalAmount, "affiliate_min_withdrawal_amount")
 		if err != nil {
@@ -596,9 +597,14 @@ func (s *SettingService) buildSystemSettingsUpdates(ctx context.Context, setting
 	updates[SettingKeyOpenAIAdvancedSchedulerWeightSessionSticky] = settings.OpenAIAdvancedSchedulerWeightSessionSticky
 
 	// 余额、订阅到期与账号限额通知
+	cooldownMinutes := ClampBalanceLowCooldownMinutes(settings.BalanceLowNotifyCooldownMinutes)
+	runwayTiersCSV := FormatRunwayTiersCSV(ParseRunwayTiersCSV(settings.BalanceLowNotifyRunwayTiers))
 	updates[SettingKeyBalanceLowNotifyEnabled] = strconv.FormatBool(settings.BalanceLowNotifyEnabled)
 	updates[SettingKeyBalanceLowNotifyThreshold] = strconv.FormatFloat(settings.BalanceLowNotifyThreshold, 'f', 8, 64)
-	updates[SettingKeyBalanceLowNotifyRechargeURL] = settings.BalanceLowNotifyRechargeURL
+	updates[SettingKeyBalanceLowNotifyRechargeURL] = strings.TrimSpace(settings.BalanceLowNotifyRechargeURL)
+	updates[SettingKeyBalanceLowNotifyCooldownMinutes] = strconv.Itoa(cooldownMinutes)
+	updates[SettingKeyBalanceLowNotifyRunwayEnabled] = strconv.FormatBool(settings.BalanceLowNotifyRunwayEnabled)
+	updates[SettingKeyBalanceLowNotifyRunwayTiers] = runwayTiersCSV
 	updates[SettingKeySubscriptionExpiryNotifyEnabled] = strconv.FormatBool(settings.SubscriptionExpiryNotifyEnabled)
 	updates[SettingKeyAccountQuotaNotifyEnabled] = strconv.FormatBool(settings.AccountQuotaNotifyEnabled)
 	updates[SettingKeyAccountQuotaNotifyEmails] = MarshalNotifyEmails(settings.AccountQuotaNotifyEmails)

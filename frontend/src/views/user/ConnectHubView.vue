@@ -996,6 +996,7 @@
       :show="showCcsImportModal && !hideCcsImport"
       :api-key="liveApiKey"
       :platform="activeKeyPlatform"
+      :preferred-model="activeKeyPreferredModel"
       :base-url="endpointOrigin"
       :site-name="siteName"
       :default-app="activeCcSwitchApp"
@@ -1163,6 +1164,7 @@ const selectedKeyId = ref<number | null>(null)
 const liveApiKey = ref('')
 const activeKeyName = ref('')
 const activeKeyPlatform = ref<GroupPlatform | null>(null)
+const activeKeyPreferredModel = ref('')
 const maskKey = ref(true)
 
 const hasLiveKey = computed(() => liveApiKey.value.trim().length > 0)
@@ -1363,6 +1365,7 @@ const directCcSwitchDeeplink = computed(() => {
     apiKey: key,
     usageScript,
     app: activeCcSwitchApp.value,
+    model: activeKeyPreferredModel.value || undefined,
   })
 })
 
@@ -1482,6 +1485,7 @@ function applyKey(item: ApiKey, secret: string) {
   liveApiKey.value = secret
   activeKeyName.value = item.name
   activeKeyPlatform.value = item.group?.platform ?? null
+  activeKeyPreferredModel.value = (item.group?.ccs_preferred_model ?? '').trim()
 }
 
 async function hydrateFromEphemeralStore(
@@ -1616,6 +1620,7 @@ function onSelectKeyPicked(value: string | number | boolean | null) {
     liveApiKey.value = ''
     activeKeyName.value = ''
     activeKeyPlatform.value = item?.group?.platform ?? null
+    activeKeyPreferredModel.value = (item?.group?.ccs_preferred_model ?? '').trim()
   }
 }
 
@@ -1840,6 +1845,7 @@ watch(
     liveApiKey.value = ''
     activeKeyName.value = ''
     activeKeyPlatform.value = null
+    activeKeyPreferredModel.value = ''
     maskKey.value = true
     fallbackNotice.value = null
     clearFallbackWatch()

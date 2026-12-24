@@ -80,7 +80,7 @@
           <button v-for="option in ranges" :key="option.value" type="button" :aria-pressed="filter.range === option.value" @click="setRange(option.value)">{{ option.label }}</button>
         </div>
         <span class="text-xs text-muted">{{ t('channelMonitorV3.description') }}</span>
-        <span v-if="snapshot" class="ml-auto text-xs font-medium tabular-nums text-muted">{{ t('channelMonitorV3.summary', { success: formatPercent(1 - (latestSnapshotMetrics?.error_rate ?? 0)), cache: formatPercent(latestSnapshotMetrics?.cache_rate ?? 0) }) }}</span>
+        <span v-if="snapshot" class="ml-auto text-xs font-medium tabular-nums text-muted">{{ t('channelMonitorV3.summary', { success: summarySuccessText, cache: summaryCacheText }) }}</span>
       </section>
 
       <div
@@ -199,7 +199,7 @@ import {
   isViewCacheGenerationCurrent,
   setViewCache,
 } from '@/utils/viewCache'
-import { formatMonitorPercent } from '@/features/channel-monitor-v2/monitorFormat'
+import { formatMonitorPercent, metricHasCacheSamples } from '@/features/channel-monitor-v2/monitorFormat'
 import { buildChannelStatusLayout, channelStatusLayoutBlockKey } from '@/features/channel-monitor-v2/channelStatusLayout'
 import type { GroupSignalSource } from '@/utils/groupRateSignals'
 
@@ -300,6 +300,16 @@ const latestSnapshotMetrics = computed(() => {
     .sort((a, b) => Date.parse(a.bucket_start) - Date.parse(b.bucket_start))
   return trend.at(-1)?.metrics ?? snapshot.value?.metrics
 })
+const summarySuccessText = computed(() => {
+  const m = latestSnapshotMetrics.value
+  if (!m || m.has_samples === false) return '-'
+  return formatPercent(1 - (m.error_rate ?? 0))
+})
+const summaryCacheText = computed(() => {
+  const m = latestSnapshotMetrics.value
+  if (!m || m.has_samples === false || !metricHasCacheSamples(m)) return '-'
+  return formatPercent(m.cache_rate ?? 0)
+})
 
 function formatPercent(value: number) { return formatMonitorPercent(value, locale.value || 'zh-CN') }
 function formatTime(value?: string) {
@@ -343,9 +353,8 @@ async function loadWatchSubscriptions() {
   }
   try {
     const ids = await groupWatchAPI.listSubscriptions()
-    if (!isViewCacheGenerationCurrent(cacheGen)) return
+    if (seq !== watchLoadSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     setViewCache(MONITOR_WATCH_SUBS_CACHE_KEY, ids, { generation: cacheGen })
-    if (seq !== watchLoadSeq) return
     subscribedGroupIds.value = new Set(ids)
     watchSubscriptionsState.value = 'ready'
   } catch (error) {

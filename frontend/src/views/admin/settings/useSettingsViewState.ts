@@ -55,6 +55,7 @@ import type {
   AdminUserAffiliateCodeQuota,
 } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
+import { defaultAPIKeyAccountCreateDefaults } from "@/components/account/upstreamBillingDefaults";
 import { getViewCache, getViewCacheGeneration, invalidateViewCache, isViewCacheGenerationCurrent, setViewCache } from "@/utils/viewCache";
 import { useDelayedLoading } from "@/composables/useDelayedLoading";
 import { parseTableDefaultPageSizeInput, parseTablePageSizeOptionsInput } from "@/utils/tablePreferences";
@@ -355,20 +356,28 @@ export function useSettingsViewState() {
   const newAdminApiKey = ref("");
   const subscriptionGroups = ref<AdminGroup[]>([]);
 
+  // Custom / API-key account creation global defaults (#1256)
+  const apiKeyAccountCreateDefaultsLoading = ref(true);
+  const apiKeyAccountCreateDefaultsSaving = ref(false);
+  const apiKeyAccountCreateDefaultsForm = reactive(defaultAPIKeyAccountCreateDefaults());
+
   // Upstream billing probe state
   const upstreamBillingProbeLoading = ref(true);
   const upstreamBillingProbeSaving = ref(false);
+  const upstreamBillingProbeApplying = ref(false);
   const upstreamBillingProbeForm = reactive({
     enabled: true,
     interval_minutes: 30,
     balance_interval_minutes: 30,
   });
 
-  // Model whitelist auto-sync global settings (#872)
+  // Model whitelist auto-sync global settings (#872, #1256)
   const modelWhitelistAutoSyncLoading = ref(true);
   const modelWhitelistAutoSyncSaving = ref(false);
+  const modelWhitelistAutoSyncApplying = ref(false);
   const modelWhitelistAutoSyncForm = reactive({
     enabled: true,
+    default_enabled: true,
     default_interval_hours: 1,
   });
 
@@ -398,6 +407,8 @@ export function useSettingsViewState() {
 
   // Panel API Rate Limit 状态
   const panelRateLimitLoading = ref(true);
+  const panelRateLimitLoaded = ref(false);
+  const panelRateLimitLoadError = ref(false);
   const panelRateLimitSaving = ref(false);
   const panelRateLimitForm = reactive({
     enabled: true,
@@ -896,6 +907,8 @@ export function useSettingsViewState() {
     invoice_cny_to_balance_rate: number;
     invoice_default_item: string;
     invoice_min_amount_cny: number;
+    invoice_auto_approve_enabled: boolean;
+    invoice_auto_approve_max_amount_cny: number;
     invoice_webhook_url: string;
     invoice_webhook_secret_configured: boolean;
     smtp_password: string;
@@ -999,6 +1012,7 @@ export function useSettingsViewState() {
     affiliate_rebate_per_invitee_cap: 0,
     affiliate_admin_recharge_enabled: true,
     affiliate_withdrawal_enabled: false,
+    affiliate_withdrawal_auto_approve: false,
     affiliate_min_withdrawal_amount: 10,
     default_concurrency: 1,
     default_subscriptions: [],
@@ -1043,6 +1057,8 @@ export function useSettingsViewState() {
     payment_cancel_rate_limit_window_mode: "rolling",
     payment_alipay_force_qrcode: false,
     payment_alipay_mobile_precreate_deep_link: false,
+    payment_auto_refund_enabled: false,
+    payment_auto_refund_max_amount: 0,
     invoice_enabled: false,
     invoice_api_base_url: "",
     invoice_api_key: "",
@@ -1052,6 +1068,8 @@ export function useSettingsViewState() {
     invoice_cny_to_balance_rate: 0,
     invoice_default_item: "技术服务费",
     invoice_min_amount_cny: 0.01,
+    invoice_auto_approve_enabled: false,
+    invoice_auto_approve_max_amount_cny: 0,
     invoice_webhook_url: "",
     invoice_webhook_secret_configured: false,
     table_default_page_size: tablePageSizeDefault,
@@ -1277,6 +1295,9 @@ export function useSettingsViewState() {
     balance_low_notify_enabled: false,
     balance_low_notify_threshold: 0,
     balance_low_notify_recharge_url: "",
+    balance_low_notify_cooldown_minutes: 30,
+    balance_low_notify_runway_enabled: true,
+    balance_low_notify_runway_tiers: "60,30,20,10,5",
     subscription_expiry_notify_enabled: true,
     account_quota_notify_enabled: false,
     account_quota_notify_emails: [] as NotifyEmailEntry[],
@@ -1294,8 +1315,8 @@ export function useSettingsViewState() {
     affiliate_enabled: false,
     // Teams collaboration feature switch
     teams_enabled: true,
-    // Subsite feature switch
-    subsite_enabled: true,
+    // Subsite feature switch (opt-in, default false)
+    subsite_enabled: false,
     // AI tools & user profile feature switches
     ai_tools_enabled: true,
     personal_api_key_enabled: true,
@@ -2458,6 +2479,22 @@ export function useSettingsViewState() {
       settings.account_scheduling_thresholds,
     );
     form.backend_mode_enabled = settings.backend_mode_enabled;
+    form.payment_auto_refund_enabled =
+      settings.payment_auto_refund_enabled === true;
+    form.payment_auto_refund_max_amount =
+      typeof settings.payment_auto_refund_max_amount === "number" &&
+      Number.isFinite(settings.payment_auto_refund_max_amount) &&
+      settings.payment_auto_refund_max_amount >= 0
+        ? settings.payment_auto_refund_max_amount
+        : 0;
+    form.invoice_auto_approve_enabled =
+      settings.invoice_auto_approve_enabled === true;
+    form.invoice_auto_approve_max_amount_cny =
+      typeof settings.invoice_auto_approve_max_amount_cny === "number" &&
+      Number.isFinite(settings.invoice_auto_approve_max_amount_cny) &&
+      settings.invoice_auto_approve_max_amount_cny >= 0
+        ? settings.invoice_auto_approve_max_amount_cny
+        : 0;
     form.zero_output_client_cancel_default_policy = normalizeZeroOutputEffectivePolicy(
       settings.zero_output_client_cancel_default_policy,
       "bill_after_accepted",
@@ -2478,6 +2515,7 @@ export function useSettingsViewState() {
     form.max_output_tokens_cap_enabled =
       settings.max_output_tokens_cap_enabled !== false;
     form.affiliate_withdrawal_enabled = Boolean(settings.affiliate_withdrawal_enabled);
+    form.affiliate_withdrawal_auto_approve = Boolean(settings.affiliate_withdrawal_auto_approve);
     form.affiliate_min_withdrawal_amount =
       typeof settings.affiliate_min_withdrawal_amount === "number" &&
       Number.isFinite(settings.affiliate_min_withdrawal_amount) &&
@@ -2823,6 +2861,7 @@ export function useSettingsViewState() {
         affiliate_rebate_per_invitee_cap: Math.max(0, Number(form.affiliate_rebate_per_invitee_cap) || 0),
         affiliate_admin_recharge_enabled: form.affiliate_admin_recharge_enabled,
         affiliate_withdrawal_enabled: Boolean(form.affiliate_withdrawal_enabled),
+        affiliate_withdrawal_auto_approve: Boolean(form.affiliate_withdrawal_auto_approve),
         affiliate_min_withdrawal_amount: Math.min(
           100000,
           Math.max(1, Number(form.affiliate_min_withdrawal_amount) || 10),
@@ -3111,6 +3150,12 @@ export function useSettingsViewState() {
         payment_alipay_force_qrcode: form.payment_alipay_force_qrcode,
         payment_alipay_mobile_precreate_deep_link:
           form.payment_alipay_mobile_precreate_deep_link,
+        payment_auto_refund_enabled: Boolean(form.payment_auto_refund_enabled),
+        payment_auto_refund_max_amount:
+          Number.isFinite(Number(form.payment_auto_refund_max_amount)) &&
+          Number(form.payment_auto_refund_max_amount) >= 0
+            ? Number(form.payment_auto_refund_max_amount)
+            : 0,
         // Invoice integration configuration
         invoice_enabled: form.invoice_enabled,
         invoice_api_base_url: form.invoice_api_base_url.trim(),
@@ -3128,6 +3173,12 @@ export function useSettingsViewState() {
           0.01,
           Number(form.invoice_min_amount_cny) || 0.01,
         ),
+        invoice_auto_approve_enabled: Boolean(form.invoice_auto_approve_enabled),
+        invoice_auto_approve_max_amount_cny: Number.isFinite(
+          Number(form.invoice_auto_approve_max_amount_cny),
+        )
+          ? Number(form.invoice_auto_approve_max_amount_cny)
+          : -1,
         openai_low_upstream_rate_priority_enabled:
           form.openai_low_upstream_rate_priority_enabled,
         openai_oauth_scheduling_rate_multiplier:
@@ -3168,10 +3219,16 @@ export function useSettingsViewState() {
           form.openai_advanced_scheduler_weight_session_sticky.trim(),
         // 余额、订阅到期与账号限额通知
         balance_low_notify_enabled: form.balance_low_notify_enabled,
-        balance_low_notify_threshold:
-          Number(form.balance_low_notify_threshold) || 0,
-        balance_low_notify_recharge_url: (form.balance_low_notify_recharge_url =
-          form.balance_low_notify_recharge_url || currentOrigin),
+        balance_low_notify_threshold: Math.max(0, Number(form.balance_low_notify_threshold) || 0),
+        balance_low_notify_recharge_url:
+          (form.balance_low_notify_recharge_url || "").trim() || currentOrigin,
+        balance_low_notify_cooldown_minutes: Math.min(
+          1440,
+          Math.max(30, Math.round(Number(form.balance_low_notify_cooldown_minutes) || 30)),
+        ),
+        balance_low_notify_runway_enabled: form.balance_low_notify_runway_enabled !== false,
+        balance_low_notify_runway_tiers:
+          (form.balance_low_notify_runway_tiers || "").trim() || "60,30,20,10,5",
         subscription_expiry_notify_enabled:
           form.subscription_expiry_notify_enabled,
         account_quota_notify_enabled: form.account_quota_notify_enabled,
@@ -3413,6 +3470,22 @@ export function useSettingsViewState() {
         appStore.showError(t("admin.settings.registration.emailSuffixWhitelistInvalidError"));
         return;
       }
+      const rawAutoRefundMaxAmount: unknown = form.payment_auto_refund_max_amount;
+      const autoRefundMaxAmountEmpty =
+        rawAutoRefundMaxAmount === null ||
+        rawAutoRefundMaxAmount === undefined ||
+        (typeof rawAutoRefundMaxAmount === "string" && rawAutoRefundMaxAmount.trim() === "");
+      const normalizedAutoRefundMaxAmount = autoRefundMaxAmountEmpty
+        ? 0
+        : Number(rawAutoRefundMaxAmount);
+      if (
+        !Number.isFinite(normalizedAutoRefundMaxAmount) ||
+        normalizedAutoRefundMaxAmount < 0
+      ) {
+        appStore.showError(t("payment.errors.INVALID_AUTO_REFUND_MAX_AMOUNT"));
+        return;
+      }
+      form.payment_auto_refund_max_amount = normalizedAutoRefundMaxAmount;
       const payload = buildSettingsPayload();
 
       const changedPayload = Object.fromEntries(
@@ -3563,6 +3636,12 @@ export function useSettingsViewState() {
         appStore.showError(t("admin.settings.security.stepUpEnableRequiresTotp"));
         return;
       }
+      if (
+        (error as { reason?: string })?.reason === "INVALID_AUTO_REFUND_MAX_AMOUNT"
+      ) {
+        appStore.showError(t("payment.errors.INVALID_AUTO_REFUND_MAX_AMOUNT"));
+        return;
+      }
       appStore.showError(
         extractApiErrorMessage(error, t("admin.settings.failedToSave")),
       );
@@ -3710,6 +3789,63 @@ export function useSettingsViewState() {
       });
   }
 
+  async function loadAPIKeyAccountCreateDefaults() {
+    apiKeyAccountCreateDefaultsLoading.value = true;
+    try {
+      if (typeof adminAPI.accounts.getAPIKeyAccountCreateDefaults === "function") {
+        const loaded = await adminAPI.accounts.getAPIKeyAccountCreateDefaults();
+        Object.assign(apiKeyAccountCreateDefaultsForm, {
+          ...defaultAPIKeyAccountCreateDefaults(),
+          ...loaded,
+        });
+      }
+    } catch (_error: unknown) {
+      // Keep built-in defaults when optional setting fails to load.
+    } finally {
+      apiKeyAccountCreateDefaultsLoading.value = false;
+    }
+  }
+
+  async function saveAPIKeyAccountCreateDefaults() {
+    apiKeyAccountCreateDefaultsSaving.value = true;
+    try {
+      const payload = {
+        ...apiKeyAccountCreateDefaultsForm,
+        upstream_billing_rate_sync_enabled:
+          apiKeyAccountCreateDefaultsForm.upstream_billing_probe_enabled &&
+          apiKeyAccountCreateDefaultsForm.upstream_billing_rate_sync_enabled,
+        upstream_balance_auto_pause_enabled:
+          apiKeyAccountCreateDefaultsForm.upstream_balance_alert_enabled &&
+          apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_enabled,
+        upstream_balance_auto_pause_threshold:
+          apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold === null ||
+          (apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold as unknown) === ""
+            ? null
+            : Number(apiKeyAccountCreateDefaultsForm.upstream_balance_auto_pause_threshold),
+        upstream_rate_guard_max_rate_multiplier:
+          apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier === null ||
+          (apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier as unknown) === ""
+            ? null
+            : Number(apiKeyAccountCreateDefaultsForm.upstream_rate_guard_max_rate_multiplier),
+      };
+      const updated = await adminAPI.accounts.updateAPIKeyAccountCreateDefaults(payload);
+      Object.assign(apiKeyAccountCreateDefaultsForm, {
+        ...defaultAPIKeyAccountCreateDefaults(),
+        ...updated,
+      });
+      appStore.showSuccess(t("admin.settings.apiKeyAccountCreateDefaults.saved"));
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.apiKeyAccountCreateDefaults.saveFailed"),
+        ),
+      );
+    } finally {
+      apiKeyAccountCreateDefaultsSaving.value = false;
+    }
+  }
+
   async function loadUpstreamBillingProbeSettings() {
     upstreamBillingProbeLoading.value = true;
     try {
@@ -3750,14 +3886,41 @@ export function useSettingsViewState() {
     }
   }
 
+  async function applyUpstreamBillingProbeDefaultsToExisting() {
+    if (upstreamBillingProbeApplying.value) return;
+    if (!(await confirm(t("admin.settings.upstreamBillingProbe.applyToAllConfirm")))) return;
+    upstreamBillingProbeApplying.value = true;
+    try {
+      const res = await adminAPI.accounts.applyUpstreamBillingProbeDefaults({
+        reset_overrides: true,
+      });
+      appStore.showSuccess(
+        t("admin.settings.upstreamBillingProbe.applyToAllSuccess", {
+          count: res?.affected ?? 0,
+        }),
+      );
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.upstreamBillingProbe.applyToAllFailed"),
+        ),
+      );
+    } finally {
+      upstreamBillingProbeApplying.value = false;
+    }
+  }
+
   async function loadModelWhitelistAutoSyncSettings() {
     modelWhitelistAutoSyncLoading.value = true;
     try {
       if (typeof adminAPI.accounts.getModelWhitelistAutoSyncSettings === "function") {
-        Object.assign(
-          modelWhitelistAutoSyncForm,
-          await adminAPI.accounts.getModelWhitelistAutoSyncSettings(),
-        );
+        const loaded = await adminAPI.accounts.getModelWhitelistAutoSyncSettings();
+        Object.assign(modelWhitelistAutoSyncForm, {
+          enabled: loaded.enabled,
+          default_enabled: loaded.default_enabled !== false,
+          default_interval_hours: loaded.default_interval_hours,
+        });
       }
     } catch (_error: unknown) {
       // Keep defaults when this optional setting cannot be loaded.
@@ -3772,7 +3935,11 @@ export function useSettingsViewState() {
       const updated = await adminAPI.accounts.updateModelWhitelistAutoSyncSettings({
         ...modelWhitelistAutoSyncForm,
       });
-      Object.assign(modelWhitelistAutoSyncForm, updated);
+      Object.assign(modelWhitelistAutoSyncForm, {
+        enabled: updated.enabled,
+        default_enabled: updated.default_enabled !== false,
+        default_interval_hours: updated.default_interval_hours,
+      });
       appStore.showSuccess(t("admin.settings.modelWhitelistAutoSync.saved"));
     } catch (error: unknown) {
       appStore.showError(
@@ -3783,6 +3950,31 @@ export function useSettingsViewState() {
       );
     } finally {
       modelWhitelistAutoSyncSaving.value = false;
+    }
+  }
+
+  async function applyModelWhitelistAutoSyncDefaultsToExisting() {
+    if (modelWhitelistAutoSyncApplying.value) return;
+    if (!(await confirm(t("admin.settings.modelWhitelistAutoSync.applyToAllConfirm")))) return;
+    modelWhitelistAutoSyncApplying.value = true;
+    try {
+      const res = await adminAPI.accounts.applyModelWhitelistAutoSyncDefaults({
+        reset_overrides: true,
+      });
+      appStore.showSuccess(
+        t("admin.settings.modelWhitelistAutoSync.applyToAllSuccess", {
+          count: res?.affected ?? 0,
+        }),
+      );
+    } catch (error: unknown) {
+      appStore.showError(
+        extractApiErrorMessage(
+          error,
+          t("admin.settings.modelWhitelistAutoSync.applyToAllFailed"),
+        ),
+      );
+    } finally {
+      modelWhitelistAutoSyncApplying.value = false;
     }
   }
 
@@ -3854,17 +4046,20 @@ export function useSettingsViewState() {
   // Panel API Rate Limit 方法
   async function loadPanelRateLimitSettings() {
     panelRateLimitLoading.value = true;
+    panelRateLimitLoadError.value = false;
     try {
       const settings = await adminAPI.settings.getPanelRateLimitSettings();
       Object.assign(panelRateLimitForm, settings);
+      panelRateLimitLoaded.value = true;
     } catch (_error: unknown) {
-      // Silent fail - settings will use defaults
+      panelRateLimitLoadError.value = true;
     } finally {
       panelRateLimitLoading.value = false;
     }
   }
 
   async function savePanelRateLimitSettings() {
+    if (!panelRateLimitLoaded.value || panelRateLimitLoading.value) return;
     panelRateLimitSaving.value = true;
     try {
       const updated = await adminAPI.settings.updatePanelRateLimitSettings({
@@ -4265,6 +4460,10 @@ export function useSettingsViewState() {
       invoice_cny_to_balance_rate: Number(form.invoice_cny_to_balance_rate ?? 0),
       invoice_default_item: String(form.invoice_default_item || "技术服务费"),
       invoice_min_amount_cny: Number(form.invoice_min_amount_cny ?? 0.01),
+      invoice_auto_approve_enabled: Boolean(form.invoice_auto_approve_enabled),
+      invoice_auto_approve_max_amount_cny: Number(
+        form.invoice_auto_approve_max_amount_cny ?? 0,
+      ),
     }),
     set: (next) => {
       form.invoice_enabled = next.invoice_enabled;
@@ -4275,6 +4474,9 @@ export function useSettingsViewState() {
       form.invoice_cny_to_balance_rate = next.invoice_cny_to_balance_rate;
       form.invoice_default_item = next.invoice_default_item;
       form.invoice_min_amount_cny = next.invoice_min_amount_cny;
+      form.invoice_auto_approve_enabled = next.invoice_auto_approve_enabled;
+      form.invoice_auto_approve_max_amount_cny =
+        next.invoice_auto_approve_max_amount_cny;
     },
   });
 
@@ -4691,6 +4893,7 @@ export function useSettingsViewState() {
     }
     loadSubscriptionGroups();
     loadAdminApiKey();
+    loadAPIKeyAccountCreateDefaults();
     loadUpstreamBillingProbeSettings();
     loadModelWhitelistAutoSyncSettings();
     loadOllamaCloudUsageSettings();
@@ -5287,11 +5490,18 @@ export function useSettingsViewState() {
     linuxdoRedirectUrlSuggestion,
     loadBalanceOptions,
     loadFailed,
+    loadPanelRateLimitSettings,
     loadProviders,
     loading,
     localText,
     loginAgreementRoutePath,
+    apiKeyAccountCreateDefaultsForm,
+    apiKeyAccountCreateDefaultsLoading,
+    apiKeyAccountCreateDefaultsSaving,
+    applyModelWhitelistAutoSyncDefaultsToExisting,
+    applyUpstreamBillingProbeDefaultsToExisting,
     markClaudeOAuthSystemPromptBlockCustom,
+    modelWhitelistAutoSyncApplying,
     modelWhitelistAutoSyncForm,
     modelWhitelistAutoSyncLoading,
     modelWhitelistAutoSyncSaving,
@@ -5319,6 +5529,8 @@ export function useSettingsViewState() {
     overloadCooldownLoading,
     overloadCooldownSaving,
     panelRateLimitForm,
+    panelRateLimitLoadError,
+    panelRateLimitLoaded,
     panelRateLimitLoading,
     panelRateLimitSaving,
     parseSubscribedAt,
@@ -5355,6 +5567,7 @@ export function useSettingsViewState() {
     removeWebSearchProvider,
     resetClaudeOAuthSystemPromptBlocks,
     resetWebSearchUsage,
+    saveAPIKeyAccountCreateDefaults,
     saveAdminAuthProbeSettings,
     saveBetaPolicySettings,
     saveModelWhitelistAutoSyncSettings,
@@ -5405,6 +5618,7 @@ export function useSettingsViewState() {
     toggleClaudeOAuthSystemPromptBlock,
     togglePaymentType,
     toggleProviderExpand,
+    upstreamBillingProbeApplying,
     upstreamBillingProbeForm,
     upstreamBillingProbeLoading,
     upstreamBillingProbeSaving,

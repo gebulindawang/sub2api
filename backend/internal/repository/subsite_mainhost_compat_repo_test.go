@@ -365,8 +365,8 @@ func TestSubsiteRepo_TxAware_GetUserSubsiteID_And_IncrementDailyNewUsers(t *test
 	mock.ExpectQuery(`SELECT subsite_id FROM users WHERE id = \$1 AND deleted_at IS NULL`).
 		WithArgs(int64(42)).
 		WillReturnRows(sqlmock.NewRows([]string{"subsite_id"}).AddRow(int64(7)))
-	mock.ExpectExec(`(?s)INSERT INTO subsite_usage_daily \(subsite_id, bucket_date, new_users, updated_at\)`).
-		WithArgs(int64(7), "2026-12-10", int64(1)).
+	mock.ExpectExec(`(?s)INSERT INTO subsite_new_user_events \(subsite_id, occurred_at, delta\)`).
+		WithArgs(int64(7), day, int64(1)).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectRollback()
 

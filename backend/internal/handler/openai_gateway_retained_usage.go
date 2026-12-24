@@ -11,7 +11,6 @@ import (
 
 // Each smart-route bind replaces the request context, key, subscription and
 // mapping. Keep the ones that produced this attempt until the retry resolves.
-// Only the detached input, never this request context, goes into the worker.
 type openAIUsageAttempt struct {
 	ctx            context.Context
 	input          service.OpenAIRecordUsageInput
@@ -61,12 +60,8 @@ func (a *openAIUsageAttempt) usageInput(result *service.OpenAIForwardResult) ser
 func (a *openAIUsageAttempt) billingContext(current *service.APIKey, activeGuard *service.BalancePreauthorizationGuard) context.Context {
 	ctx := a.ctx
 	if keyRouteGroupChanged(a.input.APIKey, current) {
-		// The shared route-health state now belongs to the later selection.
 		ctx = service.WithRouteHealthOutcomeSkipped(ctx)
 	}
-	// A request may already carry a hold even when the handler created none.
-	// Detach only a hold this owner released while switching wallets. A stale
-	// handle must still block a second submission after transfer to a worker.
 	if guard, ok := service.BalancePreauthorizationGuardFromContext(ctx); ok && guard != activeGuard && guard.RefundedByOwner() {
 		ctx = service.ContextWithoutBalancePreauthorizationGuard(ctx)
 	}
@@ -88,8 +83,9 @@ func (a *openAIUsageAttempt) billingContext(current *service.APIKey, activeGuard
 // added, so a failover chain cannot stack bills. settle is idempotent, so every exit
 // path can call it safely.
 type retainedOpenAIUsage struct {
-	pending func()
-	settled bool
+	pending   func()
+	settled   bool
+	hasBilled bool
 }
 
 // retain remembers the billing closure of a replayable attempt the loop is about to
@@ -117,12 +113,14 @@ func (r *retainedOpenAIUsage) settle(bill func()) {
 	r.settled = true
 	if bill != nil {
 		r.pending = nil
+		r.hasBilled = true
 		bill()
 		return
 	}
 	if r.pending != nil {
 		pending := r.pending
 		r.pending = nil
+		r.hasBilled = true
 		pending()
 	}
 }
@@ -135,7 +133,61 @@ func (r *retainedOpenAIUsage) discard() {
 		return
 	}
 	r.settled = true
+	r.hasBilled = true
 	r.pending = nil
+}
+
+// billed reports whether billing has already been dispatched or superseded via
+// another billing channel for this logical request.
+func (r *retainedOpenAIUsage) billed() bool {
+	return r != nil && r.hasBilled
+}
+
+// deferredCyberPolicyAttempt defers cyber_policy recording until the failover
+// loop finishes so a retryable attempt never writes a standalone $0
+// RequestTypeCyberBlocked usage row that collides with a successful retry's
+// local:<request_id> billing dedup key.
+type deferredCyberPolicyAttempt struct {
+	mark            *service.CyberPolicyMark
+	record          func(hasSettledUsage bool)
+	forceStandalone bool
+}
+
+func (d *deferredCyberPolicyAttempt) capture(c *gin.Context, record func(hasSettledUsage bool)) {
+	if d == nil || record == nil {
+		return
+	}
+	mark := service.GetOpsCyberPolicy(c)
+	if mark == nil {
+		return
+	}
+	cp := *mark
+	d.mark = &cp
+	d.record = record
+}
+
+func (d *deferredCyberPolicyAttempt) clear() {
+	if d == nil {
+		return
+	}
+	d.mark = nil
+	d.record = nil
+	d.forceStandalone = false
+}
+
+func (d *deferredCyberPolicyAttempt) flush(c *gin.Context, hasSettledUsage bool) {
+	if d == nil || d.record == nil {
+		return
+	}
+	if c != nil && service.GetOpsCyberPolicy(c) == nil && d.mark != nil {
+		service.MarkOpsCyberPolicy(c, *d.mark)
+	}
+	record := d.record
+	forceStandalone := d.forceStandalone
+	d.mark = nil
+	d.record = nil
+	d.forceStandalone = false
+	record(hasSettledUsage && !forceStandalone)
 }
 
 // openAISettleUsage turns a (possibly nil) forward result plus the attempt's submit

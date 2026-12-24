@@ -37,8 +37,9 @@ const (
 
 	// CreditRateModeCustom settles 1 USDT at the fixed CreditMultiplier.
 	CreditRateModeCustom = usdtrate.SourceCustom
-	// CreditRateModeOKXC2C settles 1 USDT at the lowest-10 average sell price
-	// fetched from OKX's public C2C order book and cached for 10 minutes.
+	// CreditRateModeOKXC2C settles 1 USDT at the combined Binance C2C lowest-5
+	// and OKX C2C lowest-5 average price cached for 10 minutes (keeping the
+	// "okx_c2c" identifier for backward compatibility with stored configs).
 	CreditRateModeOKXC2C = usdtrate.SourceOKXC2C
 
 	maxCreditMultiplier       = 1000
@@ -246,12 +247,15 @@ type CryptoConfig struct {
 	// both stablecoin and native-coin deposits.
 	CreditBonusPercent float64 `json:"credit_bonus_percent"`
 	// CreditRateMode selects whether deposits convert 1 USDT / 1 USD notional
-	// using the fixed CreditMultiplier ("custom", default) or the lowest-10
-	// OKX C2C sell-order average cached for 10 minutes ("okx_c2c").
+	// using the fixed CreditMultiplier ("custom", default) or the combined
+	// Binance + OKX C2C lowest-5 average cached for 10 minutes ("okx_c2c").
 	CreditRateMode string `json:"credit_rate_mode,omitempty"`
 	// OKXC2CPriceURL optionally overrides OKX's public C2C order-book URL.
 	// Empty uses usdtrate.DefaultOKXC2CURL.
 	OKXC2CPriceURL string `json:"okx_c2c_price_url,omitempty"`
+	// BinanceC2CPriceURL optionally overrides Binance's public C2C search URL.
+	// Empty uses usdtrate.DefaultBinanceC2CURL.
+	BinanceC2CPriceURL string `json:"binance_c2c_price_url,omitempty"`
 
 	// NativePriceURL is the market feed that settles native-coin (ETH/BNB)
 	// deposits. It is a ticker endpoint: the symbol is passed either as
@@ -311,6 +315,106 @@ type CryptoConfig struct {
 	// SharedAddress configures the optional embedded Shared-Address (EPUSDT-style)
 	// USDT/USDC payment mode. Nil or Enabled=false leaves existing HD mode unchanged.
 	SharedAddress *CryptoSharedAddressConfig `json:"shared_address,omitempty"`
+
+	// EVMForwarder configures the optional CREATE2 minimal-proxy forwarder mode
+	// for EVM deposits (24/7 gas-only operator sweeping without Shamir Share B
+	// unlocks). Nil or Enabled=false preserves 100% legacy HD EOA behavior.
+	// Private keys are NEVER stored here; the operator key comes strictly from
+	// the CRYPTO_FORWARDER_OPERATOR_KEY environment variable.
+	EVMForwarder *EVMForwarderConfig `json:"evm_forwarder,omitempty"`
+}
+
+// EVMForwarderConfig holds non-secret on-chain CREATE2 forwarder settings.
+// Only the 7 supported EVM chains are allowed (never Solana, never private keys).
+type EVMForwarderConfig struct {
+	Enabled       bool                `json:"enabled"`
+	Treasury      string              `json:"treasury"`
+	HubAddresses  map[string]string   `json:"hub_addresses,omitempty"`
+	InitCodeHash  string              `json:"init_code_hash"`
+	AllowedTokens map[string][]string `json:"allowed_tokens,omitempty"`
+}
+
+func cloneEVMForwarderConfig(src *EVMForwarderConfig) *EVMForwarderConfig {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.HubAddresses != nil {
+		cp.HubAddresses = maps.Clone(src.HubAddresses)
+	}
+	if src.AllowedTokens != nil {
+		cp.AllowedTokens = make(map[string][]string, len(src.AllowedTokens))
+		for chain, tokens := range src.AllowedTokens {
+			cp.AllowedTokens[chain] = slices.Clone(tokens)
+		}
+	}
+	return &cp
+}
+
+// EVMForwarderEnabled reports whether optional CREATE2 EVM forwarder mode is active.
+func (cfg CryptoConfig) EVMForwarderEnabled() bool {
+	return cfg.EVMForwarder != nil && cfg.EVMForwarder.Enabled
+}
+
+// ForwarderHubForChain returns the normalized configured Hub address for an EVM chain.
+func (cfg CryptoConfig) ForwarderHubForChain(chain string) (string, bool) {
+	if !cfg.EVMForwarderEnabled() || !IsEVMChain(chain) {
+		return "", false
+	}
+	addr := strings.TrimSpace(cfg.EVMForwarder.HubAddresses[chain])
+	if !validEVMAddress(addr) {
+		return "", false
+	}
+	return strings.ToLower(addr), true
+}
+
+// ForwarderAllocationHub resolves the deterministic Hub address used for newly
+// allocated shared EVM deposit addresses. Because all enabled EVM chains share
+// one user deposit address, every enabled EVM chain in cfg.Chains must have a
+// configured Hub and all configured EVM hubs must agree on a single
+// deterministic CREATE2 Hub address; partial or conflicting hubs fail closed.
+func (cfg CryptoConfig) ForwarderAllocationHub() (string, error) {
+	if !cfg.EVMForwarderEnabled() {
+		return "", nil
+	}
+	var resolved string
+	checkHub := func(chain, raw string, required bool) error {
+		addr := strings.ToLower(strings.TrimSpace(raw))
+		if addr == "" {
+			if required {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses[%q] is required while %s is enabled", chain, chain)
+			}
+			return nil
+		}
+		if !validEVMAddress(addr) {
+			return fmt.Errorf("crypto config: evm_forwarder hub_addresses[%q] is invalid", chain)
+		}
+		if resolved == "" {
+			resolved = addr
+			return nil
+		}
+		if !strings.EqualFold(resolved, addr) {
+			return fmt.Errorf("crypto config: evm_forwarder hub_addresses must share one deterministic hub address across EVM chains for shared deposit address allocation")
+		}
+		return nil
+	}
+	for _, chain := range cfg.Chains {
+		if !IsEVMChain(chain) {
+			continue
+		}
+		if err := checkHub(chain, cfg.EVMForwarder.HubAddresses[chain], true); err != nil {
+			return "", err
+		}
+	}
+	for _, chain := range evmChains {
+		if err := checkHub(chain, cfg.EVMForwarder.HubAddresses[chain], false); err != nil {
+			return "", err
+		}
+	}
+	if resolved == "" {
+		return "", fmt.Errorf("crypto config: evm_forwarder has no configured EVM hub address")
+	}
+	return resolved, nil
 }
 
 // CryptoSharedChainConfig configures one EVM chain's shared receiving wallet
@@ -499,10 +603,11 @@ func DefaultCryptoConfig() CryptoConfig {
 		CreditMinAmount: 0.001,
 		CreditMaxAmount: 10000,
 		// 1 USDT credits 6.7 balance units (operator-confirmed 2026-10-12).
-		CreditMultiplier: 6.7,
-		CreditRateMode:   CreditRateModeCustom,
-		OKXC2CPriceURL:   usdtrate.DefaultOKXC2CURL,
-		NativePriceURL:   nativeprice.DefaultBaseURL,
+		CreditMultiplier:   6.7,
+		CreditRateMode:     CreditRateModeCustom,
+		OKXC2CPriceURL:     usdtrate.DefaultOKXC2CURL,
+		BinanceC2CPriceURL: usdtrate.DefaultBinanceC2CURL,
+		NativePriceURL:     nativeprice.DefaultBaseURL,
 		// The block scan is the default native source. The address poll is an
 		// operator choice: it costs one request per address per interval
 		// instead of one request per block, but needs an explorer key.
@@ -712,7 +817,7 @@ func normalizeRPCLimits(cfg *CryptoConfig) error {
 // normalizeNativeScan validates the address-based native scan settings. It
 // refuses values that would make the poller useless (a typo'd mode, a poll
 // interval that drains the provider plan) instead of clamping them silently.
-func normalizeNativeScan(cfg *CryptoConfig, def CryptoConfig) error {
+func normalizeNativeScan(cfg *CryptoConfig, def CryptoConfig, allowLegacyHTTP bool) error {
 	switch strings.ToLower(strings.TrimSpace(cfg.NativeScan)) {
 	case "":
 		cfg.NativeScan = def.NativeScan
@@ -743,8 +848,8 @@ func normalizeNativeScan(cfg *CryptoConfig, def CryptoConfig) error {
 		if root == "" {
 			continue // keep the built-in default for this chain
 		}
-		if !validPublicExplorerURL(root) {
-			return fmt.Errorf("crypto config: explorer_api_url for chain %q must be a public absolute http(s) URL without query string", chain)
+		if !validPublicExplorerURL(root, allowLegacyHTTP) {
+			return fmt.Errorf("crypto config: explorer_api_url for chain %q must be a public absolute https URL without query string", chain)
 		}
 		urls[key] = strings.TrimSuffix(root, "/")
 	}
@@ -876,8 +981,27 @@ func validPublicOutboundURL(endpoint string, allowPrivate bool) bool {
 	return true
 }
 
-func validPublicExplorerURL(endpoint string) bool {
+// validPublicHTTPSOutboundURL validates a credential-bearing public outbound
+// URL (explorer API endpoints carrying apikey, notify/Bark webhook URLs
+// carrying bearer device keys) and strictly enforces HTTPS transport without
+// altering validPublicOutboundURL for other callers.
+func validPublicHTTPSOutboundURL(endpoint string) bool {
 	if !validPublicOutboundURL(endpoint, false) {
+		return false
+	}
+	parsed, err := url.Parse(strings.Trim(endpoint, " "))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") {
+		return false
+	}
+	return true
+}
+
+func validPublicExplorerURL(endpoint string, allowLegacyHTTP bool) bool {
+	if allowLegacyHTTP {
+		if !validPublicOutboundURL(endpoint, false) {
+			return false
+		}
+	} else if !validPublicHTTPSOutboundURL(endpoint) {
 		return false
 	}
 	parsed, err := url.Parse(strings.TrimSpace(endpoint))
@@ -891,8 +1015,17 @@ func validRPCURL(endpoint string) bool {
 	return validPublicOutboundURL(endpoint, false)
 }
 
-// NormalizeConfig fills defaults for zero values and validates.
+// NormalizeConfig fills defaults for zero values and strictly validates
+// configuration for writes (enforcing HTTPS-only explorer and notify URLs).
 func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
+	return normalizeConfig(cfg, false)
+}
+
+// normalizeConfig validates and fills defaults. allowLegacyHTTP is enabled only
+// on read paths (LoadConfig / LoadConfigForUpdate) so a deployment upgrading
+// from a previously saved public http:// explorer or notify URL can still boot
+// and patch it to https:// via Admin API while runtime clients enforce HTTPS.
+func normalizeConfig(cfg CryptoConfig, allowLegacyHTTP bool) (CryptoConfig, error) {
 	if cfg.HotIndex != 0 {
 		return cfg, fmt.Errorf("crypto config: Gas wallet index must be zero")
 	}
@@ -923,7 +1056,7 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	if err := normalizeRPCLimits(&cfg); err != nil {
 		return cfg, err
 	}
-	if err := normalizeNativeScan(&cfg, def); err != nil {
+	if err := normalizeNativeScan(&cfg, def, allowLegacyHTTP); err != nil {
 		return cfg, err
 	}
 	if err := normalizeScanTuning(&cfg, def); err != nil {
@@ -1010,6 +1143,14 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 		return cfg, fmt.Errorf("crypto config: %w", err)
 	}
 	cfg.OKXC2CPriceURL = normalizedOKXURL
+	if strings.TrimSpace(cfg.BinanceC2CPriceURL) == "" {
+		cfg.BinanceC2CPriceURL = def.BinanceC2CPriceURL
+	}
+	normalizedBinanceURL, err := usdtrate.NormalizeURL(cfg.BinanceC2CPriceURL)
+	if err != nil {
+		return cfg, fmt.Errorf("crypto config: %w", err)
+	}
+	cfg.BinanceC2CPriceURL = normalizedBinanceURL
 	// A stored config from before the instant-credit switch has no key; JSON
 	// leaves the pointer nil, which must mean "the shipped default", never OFF.
 	if cfg.InstantCreditEnabled == nil {
@@ -1076,13 +1217,160 @@ func NormalizeConfig(cfg CryptoConfig) (CryptoConfig, error) {
 	if err := normalizeSweepDestinationLock(&cfg); err != nil {
 		return cfg, err
 	}
-	if err := normalizeNotifyConfig(&cfg); err != nil {
+	if err := normalizeNotifyConfig(&cfg, allowLegacyHTTP); err != nil {
 		return cfg, err
 	}
 	if err := normalizeSharedAddressConfig(&cfg, def); err != nil {
 		return cfg, err
 	}
+	if err := normalizeEVMForwarderConfig(&cfg); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
+}
+
+func validBytes32Hex(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) != 66 || (!strings.HasPrefix(trimmed, "0x") && !strings.HasPrefix(trimmed, "0X")) {
+		return false
+	}
+	decoded, err := hex.DecodeString(trimmed[2:])
+	if err != nil || len(decoded) != 32 {
+		return false
+	}
+	for _, b := range decoded {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeEVMForwarderConfig(cfg *CryptoConfig) error {
+	if cfg.EVMForwarder == nil {
+		return nil
+	}
+	fc := cloneEVMForwarderConfig(cfg.EVMForwarder)
+	fc.Treasury = strings.ToLower(strings.TrimSpace(fc.Treasury))
+	if fc.Treasury != "" && !validEVMAddress(fc.Treasury) {
+		return fmt.Errorf("crypto config: evm_forwarder.treasury must be a valid non-zero EVM address")
+	}
+	fc.InitCodeHash = strings.ToLower(strings.TrimSpace(fc.InitCodeHash))
+	if fc.InitCodeHash != "" && !validBytes32Hex(fc.InitCodeHash) {
+		return fmt.Errorf("crypto config: evm_forwarder.init_code_hash must be a valid non-zero 32-byte 0x hex string")
+	}
+
+	var normalizedHubs map[string]string
+	if len(fc.HubAddresses) > 0 {
+		keys := make([]string, 0, len(fc.HubAddresses))
+		for chain := range fc.HubAddresses {
+			keys = append(keys, chain)
+		}
+		slices.Sort(keys)
+		normalizedHubs = make(map[string]string, len(fc.HubAddresses))
+		for _, rawChain := range keys {
+			chain := strings.ToLower(strings.TrimSpace(rawChain))
+			if !IsEVMChain(chain) {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses chain %q is not a supported EVM chain", rawChain)
+			}
+			if _, dup := normalizedHubs[chain]; dup {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses duplicate chain %q", chain)
+			}
+			addr := strings.ToLower(strings.TrimSpace(fc.HubAddresses[rawChain]))
+			if addr == "" {
+				continue
+			}
+			if !validEVMAddress(addr) {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses[%q] must be a valid non-zero EVM address", chain)
+			}
+			if fc.Treasury != "" && strings.EqualFold(addr, fc.Treasury) {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses[%q] must not equal treasury", chain)
+			}
+			normalizedHubs[chain] = addr
+		}
+		if len(normalizedHubs) == 0 {
+			normalizedHubs = nil
+		}
+	}
+	fc.HubAddresses = normalizedHubs
+
+	var normalizedAllowed map[string][]string
+	if len(fc.AllowedTokens) > 0 {
+		keys := make([]string, 0, len(fc.AllowedTokens))
+		for chain := range fc.AllowedTokens {
+			keys = append(keys, chain)
+		}
+		slices.Sort(keys)
+		normalizedAllowed = make(map[string][]string, len(fc.AllowedTokens))
+		for _, rawChain := range keys {
+			chain := strings.ToLower(strings.TrimSpace(rawChain))
+			if !IsEVMChain(chain) {
+				return fmt.Errorf("crypto config: evm_forwarder.allowed_tokens chain %q is not a supported EVM chain", rawChain)
+			}
+			if _, dup := normalizedAllowed[chain]; dup {
+				return fmt.Errorf("crypto config: evm_forwarder.allowed_tokens duplicate chain %q", chain)
+			}
+			rawTokens := fc.AllowedTokens[rawChain]
+			seen := make(map[string]struct{}, len(rawTokens))
+			out := make([]string, 0, len(rawTokens))
+			for _, rawTok := range rawTokens {
+				tok := strings.ToLower(strings.TrimSpace(rawTok))
+				if tok == "" {
+					continue
+				}
+				if !validEVMAddress(tok) {
+					return fmt.Errorf("crypto config: evm_forwarder.allowed_tokens[%q] contains invalid EVM token address", chain)
+				}
+				if _, dup := seen[tok]; dup {
+					continue
+				}
+				seen[tok] = struct{}{}
+				out = append(out, tok)
+			}
+			if len(out) > 0 {
+				normalizedAllowed[chain] = out
+			}
+		}
+		if len(normalizedAllowed) == 0 {
+			normalizedAllowed = nil
+		}
+	}
+	fc.AllowedTokens = normalizedAllowed
+
+	if fc.Enabled {
+		if fc.Treasury == "" {
+			return fmt.Errorf("crypto config: evm_forwarder.treasury is required when enabled")
+		}
+		if fc.InitCodeHash == "" {
+			return fmt.Errorf("crypto config: evm_forwarder.init_code_hash is required when enabled")
+		}
+		if len(fc.HubAddresses) == 0 {
+			return fmt.Errorf("crypto config: evm_forwarder.hub_addresses requires at least one EVM chain when enabled")
+		}
+		var canonicalHub string
+		for _, chain := range evmChains {
+			addr := fc.HubAddresses[chain]
+			if addr == "" {
+				continue
+			}
+			if canonicalHub == "" {
+				canonicalHub = addr
+			} else if !strings.EqualFold(canonicalHub, addr) {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses must use one deterministic hub address across EVM chains when enabled")
+			}
+		}
+		for _, chain := range cfg.Chains {
+			if !IsEVMChain(chain) {
+				continue
+			}
+			if fc.HubAddresses[chain] == "" {
+				return fmt.Errorf("crypto config: evm_forwarder.hub_addresses[%q] is required when %s is enabled in chains", chain, chain)
+			}
+		}
+	}
+
+	cfg.EVMForwarder = fc
+	return nil
 }
 
 func hasConfiguredRPCEndpoint(raw string) bool {
@@ -1257,6 +1545,14 @@ func (cfg CryptoConfig) ValidateSweepReady() error {
 	}
 	hot := strings.TrimSpace(cfg.HotWalletEVM)
 	if hot == "" {
+		if cfg.EVMForwarderEnabled() && validEVMAddress(cfg.EVMForwarder.Treasury) {
+			if hasSolana {
+				if hotSol := strings.TrimSpace(cfg.HotWalletSolana); hotSol != "" && !validSolanaAddress(hotSol) {
+					return errSweepReadySolanaDestinationInvalid
+				}
+			}
+			return nil
+		}
 		return errSweepReadyDestinationMissing
 	}
 	if !validEVMAddress(hot) {
@@ -1367,7 +1663,7 @@ func LoadConfig(ctx context.Context, store SettingStore) (CryptoConfig, error) {
 			return DefaultCryptoConfig(), fmt.Errorf("crypto config: invalid JSON: %w", err)
 		}
 	}
-	return NormalizeConfig(cfg)
+	return normalizeConfig(cfg, true)
 }
 
 // SaveConfig validates and persists the config.
@@ -1430,6 +1726,7 @@ type CryptoConfigPatch struct {
 	CreditBonusPercent                *float64                      `json:"credit_bonus_percent"`
 	CreditRateMode                    *string                       `json:"credit_rate_mode"`
 	OKXC2CPriceURL                    *string                       `json:"okx_c2c_price_url"`
+	BinanceC2CPriceURL                *string                       `json:"binance_c2c_price_url"`
 	NativePriceURL                    *string                       `json:"native_price_url"`
 	HotIndex                          *uint32                       `json:"hot_index"`
 	SweepAuto                         *bool                         `json:"sweep_auto"`
@@ -1446,6 +1743,8 @@ type CryptoConfigPatch struct {
 	Notify *CryptoNotifyConfig `json:"notify"`
 	// SharedAddress replaces the embedded shared-address payment config when present.
 	SharedAddress *CryptoSharedAddressConfig `json:"shared_address"`
+	// EVMForwarder replaces the optional CREATE2 forwarder config when present.
+	EVMForwarder *EVMForwarderConfig `json:"evm_forwarder"`
 	// SweepDestinationLock is deliberately absent: callers must not be able to
 	// write the lock through the generic config endpoint.
 }
@@ -1565,6 +1864,9 @@ func (p CryptoConfigPatch) Apply(base CryptoConfig) CryptoConfig {
 	if p.OKXC2CPriceURL != nil {
 		out.OKXC2CPriceURL = *p.OKXC2CPriceURL
 	}
+	if p.BinanceC2CPriceURL != nil {
+		out.BinanceC2CPriceURL = *p.BinanceC2CPriceURL
+	}
 	if p.NativePriceURL != nil {
 		out.NativePriceURL = *p.NativePriceURL
 	}
@@ -1597,6 +1899,9 @@ func (p CryptoConfigPatch) Apply(base CryptoConfig) CryptoConfig {
 	}
 	if p.SharedAddress != nil {
 		out.SharedAddress = cloneSharedAddressConfig(p.SharedAddress)
+	}
+	if p.EVMForwarder != nil {
+		out.EVMForwarder = cloneEVMForwarderConfig(p.EVMForwarder)
 	}
 	return out
 }

@@ -183,7 +183,8 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	grokOAuthService := service.ProvideGrokOAuthService(proxyRepository, grokOAuthClient, configConfig, redisClient)
 	grokTokenProvider := service.ProvideGrokTokenProvider(accountRepository, geminiTokenCache, grokOAuthService, oAuthRefreshAPI, tempUnschedCache)
 	balancePreauthorizationService := service.NewBalancePreauthorizationService(configConfig, billingService, billingCacheService, usageBillingRepository)
-	openAIGatewayService := service.ProvideOpenAIGatewayService(accountRepository, usageLogRepository, usageBillingRepository, userRepository, userSubscriptionRepository, userGroupRateRepository, gatewayCache, configConfig, schedulerSnapshotService, concurrencyService, billingService, rateLimitService, billingCacheService, httpUpstream, deferredService, openAITokenProvider, grokTokenProvider, modelPricingResolver, channelService, balanceNotifyService, settingService, serviceUserPlatformQuotaRepository, balancePreauthorizationService, subsiteService, teamRepository)
+	openAIVideoStageStore := repository.ProvideOpenAIVideoStageStore(configConfig)
+	openAIGatewayService := service.ProvideOpenAIGatewayService(accountRepository, usageLogRepository, usageBillingRepository, userRepository, userSubscriptionRepository, userGroupRateRepository, gatewayCache, configConfig, schedulerSnapshotService, concurrencyService, billingService, rateLimitService, billingCacheService, httpUpstream, deferredService, openAITokenProvider, grokTokenProvider, modelPricingResolver, channelService, balanceNotifyService, settingService, serviceUserPlatformQuotaRepository, balancePreauthorizationService, subsiteService, teamRepository, openAIVideoStageStore)
 	geminiOAuthClient := repository.NewGeminiOAuthClient(configConfig)
 	geminiCliCodeAssistClient := repository.NewGeminiCliCodeAssistClient()
 	driveClient := repository.NewGeminiDriveClient()
@@ -323,10 +324,10 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	groupQualityCheckHandler := admin.NewGroupQualityCheckHandler(groupQualityCheckService)
 	subsiteSecurityRepository := repository.NewSubsiteSecurityRepository(db, secretEncryptor)
 	subsiteSecurityVersionStore := repository.NewSubsiteSecurityVersionStore(redisClient)
-	subsiteSecurityService := service.ProvideSubsiteSecurityService(subsiteSecurityRepository, subsiteService, settingService, emailService, turnstileService, aliyunCaptchaService, subsiteSecurityVersionStore)
+	subsiteSecurityService := service.ProvideSubsiteSecurityService(subsiteSecurityRepository, subsiteService, settingService, userService, emailService, turnstileService, aliyunCaptchaService, subsiteSecurityVersionStore)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, groupRepository, accountTestService, settingService, leaderLockCache, db, accountOpsService, emailService, subsiteService, userRepository)
 	subsiteConsoleService := service.ProvideSubsiteConsoleService(subsiteService, userRepository, apiKeyRepository, announcementService, authService, emailService, totpService, billingCacheService, apiKeyAuthCacheInvalidator, settingService, subsiteSecurityService, groupWatchService, accountRepository, groupRepository, schedulerSnapshotService, accountTestService, upstreamBillingProbeService, rateLimitService, paymentService, concurrencyService, proxyRepository, proxyExitInfoProber)
-	userHandler := handler.ProvideUserHandler(userService, authService, emailService, emailCache, affiliateService, serviceUserPlatformQuotaRepository, totpService, subsiteConsoleService)
+	userHandler := handler.ProvideUserHandler(userService, authService, emailService, emailCache, affiliateService, serviceUserPlatformQuotaRepository, totpService, subsiteConsoleService, balanceNotifyService)
 	ticketHandler := handler.ProvideTicketHandler(ticketService, subsiteConsoleService)
 	adminAnnouncementHandler := handler.ProvideAdminAnnouncementHandler(announcementService, totpService, userService, settingService, subsiteConsoleService)
 	subsiteHandler := admin.NewSubsiteHandler(subsiteConsoleService)
@@ -881,6 +882,12 @@ func provideCleanup(
 		}
 
 		infraSteps := []cleanupStep{
+			{"OpenAIVideoStageStore", func() error {
+				if openAIGateway == nil {
+					return nil
+				}
+				return openAIGateway.CloseVideoStageStore()
+			}},
 			{"Redis", func() error {
 				if rdb == nil {
 					return nil

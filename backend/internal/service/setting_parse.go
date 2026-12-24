@@ -590,6 +590,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	// Affiliate (邀请返利) feature (default: disabled; strict true)
 	result.AffiliateEnabled = settings[SettingKeyAffiliateEnabled] == "true"
 	result.AffiliateWithdrawalEnabled = settings[SettingKeyAffiliateWithdrawalEnabled] == "true" || settings[SettingKeyAffiliateWithdrawalEnabled] == "1"
+	result.AffiliateWithdrawalAutoApprove = settings[SettingKeyAffiliateWithdrawalAutoApprove] == "true" || settings[SettingKeyAffiliateWithdrawalAutoApprove] == "1"
 	result.AffiliateMinWithdrawalAmount = AffiliateMinWithdrawalAmountDefault
 	if rawMin := strings.TrimSpace(settings[SettingKeyAffiliateMinWithdrawalAmount]); rawMin != "" {
 		if parsedMin, err := strconv.ParseFloat(rawMin, 64); err == nil && !math.IsNaN(parsedMin) && !math.IsInf(parsedMin, 0) {
@@ -756,10 +757,19 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 
 	// 余额、订阅到期与账号限额通知
 	result.BalanceLowNotifyEnabled = settings[SettingKeyBalanceLowNotifyEnabled] == "true"
-	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && v >= 0 {
+	if v, err := strconv.ParseFloat(settings[SettingKeyBalanceLowNotifyThreshold], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 		result.BalanceLowNotifyThreshold = v
 	}
 	result.BalanceLowNotifyRechargeURL = settings[SettingKeyBalanceLowNotifyRechargeURL]
+	cooldownMin := DefaultBalanceLowCooldownMinutes
+	if rawCooldown := strings.TrimSpace(settings[SettingKeyBalanceLowNotifyCooldownMinutes]); rawCooldown != "" {
+		if parsed, err := strconv.Atoi(rawCooldown); err == nil {
+			cooldownMin = ClampBalanceLowCooldownMinutes(parsed)
+		}
+	}
+	result.BalanceLowNotifyCooldownMinutes = cooldownMin
+	result.BalanceLowNotifyRunwayEnabled = !isFalseSettingValue(settings[SettingKeyBalanceLowNotifyRunwayEnabled])
+	result.BalanceLowNotifyRunwayTiers = FormatRunwayTiersCSV(ParseRunwayTiersCSV(settings[SettingKeyBalanceLowNotifyRunwayTiers]))
 	result.SubscriptionExpiryNotifyEnabled = !isFalseSettingValue(settings[SettingKeySubscriptionExpiryNotifyEnabled])
 
 	// 账号限额通知
@@ -792,7 +802,7 @@ func (s *SettingService) parseSettingsWithRelays(settings map[string]string, smt
 	result.AllowUserViewErrorRequests = settings[SettingKeyAllowUserViewErrorRequests] == "true"                       // default false
 	result.UsageUserRankingEnabled = settings[SettingKeyUsageUserRankingEnabled] == "true"                             // default false
 	result.TeamsEnabled = !isFalseSettingValue(settings[SettingKeyTeamsEnabled])                                       // default true
-	result.SubsiteEnabled = !isFalseSettingValue(settings[SettingKeySubsiteEnabled])                                   // default true
+	result.SubsiteEnabled = isTrueSettingValue(settings[SettingKeySubsiteEnabled])                                     // default false (opt-in)
 	result.AIToolsEnabled = !isFalseSettingValue(settings[SettingKeyAIToolsEnabled])                                   // default true
 	result.PersonalAPIKeyEnabled = !isFalseSettingValue(settings[SettingKeyPersonalAPIKeyEnabled])                     // default true
 	result.APIKeyCreateVerificationEnabled = !isFalseSettingValue(settings[SettingKeyAPIKeyCreateVerificationEnabled]) // default true

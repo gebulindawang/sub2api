@@ -30,16 +30,17 @@
 
       <PageToolbar>
         <template #left>
-          <div class="w-full max-w-full min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <div class="w-full max-w-full min-w-0 overflow-x-auto overflow-y-hidden scrollbar-hide">
             <UTabs
               v-model="activeTab"
               :items="tabItems"
               :content="false"
               variant="link"
-              class="-mx-1 w-max"
+              class="w-max"
               :ui="{
                 list: 'border-b-0 flex-nowrap w-max',
                 trigger: 'shrink-0 grow-0 whitespace-nowrap',
+                indicator: 'bottom-0',
               }"
             />
           </div>
@@ -203,6 +204,80 @@
           </form>
 
           <div
+            v-if="parsedWildcardBaseDomains.length > 0"
+            class="space-y-2.5 rounded-xl border border-default bg-elevated/30 p-3"
+            data-testid="admin-wildcard-reserved-prefixes-section"
+          >
+            <div>
+              <p class="text-xs font-semibold text-highlighted">
+                {{ t('admin.subsites.wildcardConfig.reservedPrefixesTitle') }}
+              </p>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-muted">
+                {{ t('admin.subsites.wildcardConfig.reservedPrefixesHint') }}
+              </p>
+            </div>
+            <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <UFormField
+                v-for="domain in parsedWildcardBaseDomains"
+                :key="domain"
+                :label="`*.${domain}`"
+              >
+                <UTextarea
+                  v-model="wildcardReservedPrefixInputs[domain]"
+                  :rows="3"
+                  class="w-full font-mono text-xs"
+                  :placeholder="t('admin.subsites.wildcardConfig.reservedPrefixesPlaceholder')"
+                  :data-testid="`admin-wildcard-reserved-input-${domain}`"
+                />
+              </UFormField>
+            </div>
+          </div>
+
+          <UAlert
+            v-if="cnameConfig.wildcard_reserved_conflicts?.length"
+            color="warning"
+            variant="subtle"
+            icon="i-lucide-triangle-alert"
+            :title="t('admin.subsites.wildcardConfig.conflictsTitle')"
+            :description="t('admin.subsites.wildcardConfig.conflictsDesc')"
+            data-testid="admin-wildcard-reserved-conflicts"
+          >
+            <template #description>
+              <div class="mt-2 space-y-2">
+                <p class="text-xs">{{ t('admin.subsites.wildcardConfig.conflictsDesc') }}</p>
+                <div class="divide-y divide-warning/20 overflow-hidden rounded-lg border border-warning/25 bg-default/70">
+                  <div
+                    v-for="conflict in cnameConfig.wildcard_reserved_conflicts"
+                    :key="conflict.domain_id"
+                    class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                    :data-testid="`admin-wildcard-conflict-row-${conflict.domain_id}`"
+                  >
+                    <div class="flex min-w-0 flex-wrap items-center gap-2">
+                      <code class="font-mono font-semibold text-highlighted">{{ conflict.domain }}</code>
+                      <span class="text-muted">
+                        {{ t('admin.subsites.wildcardConfig.conflictSubsiteLabel', { id: conflict.subsite_id }) }}
+                        <template v-if="conflict.site_name">· {{ conflict.site_name }}</template>
+                      </span>
+                      <UBadge color="neutral" variant="subtle" size="xs">{{ conflict.status }}</UBadge>
+                      <UBadge v-if="conflict.is_primary" color="primary" variant="subtle" size="xs">
+                        {{ t('admin.subsites.wildcardConfig.conflictPrimaryBadge') }}
+                      </UBadge>
+                    </div>
+                    <UButton
+                      size="xs"
+                      color="neutral"
+                      variant="outline"
+                      :label="t('admin.subsites.wildcardConfig.conflictManageDomains')"
+                      :data-testid="`admin-wildcard-conflict-manage-${conflict.domain_id}`"
+                      @click="handleOpenConflictSubsiteDomains(conflict.subsite_id)"
+                    />
+                  </div>
+                </div>
+              </div>
+            </template>
+          </UAlert>
+
+          <div
             v-if="cnameConfig.wildcard_base_domains?.length"
             class="flex flex-wrap items-center gap-1.5"
             data-testid="admin-wildcard-active-chips"
@@ -317,6 +392,23 @@
                   </template>
                 </UInput>
               </UFormField>
+            </div>
+
+            <div class="flex flex-col gap-2 rounded-xl border border-default/80 bg-elevated/40 px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+              <div class="min-w-0 space-y-0.5">
+                <p class="text-xs font-medium text-highlighted">
+                  {{ t('admin.subsites.selfApplyConfig.withdrawalAutoApproveLabel') }}
+                </p>
+                <p class="text-[11px] leading-relaxed text-muted">
+                  {{ t('admin.subsites.selfApplyConfig.withdrawalAutoApproveHint') }}
+                </p>
+              </div>
+              <USwitch
+                v-model="selfApplyForm.withdrawal_auto_approve"
+                class="shrink-0"
+                data-testid="admin-subsite-withdrawal-auto-approve-switch"
+                @update:model-value="withdrawalAutoApproveDirty = true"
+              />
             </div>
 
             <div class="grid grid-cols-1 gap-3 border-t border-default/60 pt-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto] lg:items-end">
@@ -500,7 +592,7 @@
               <template #cell-policy="{ row }">
                 <div class="text-xs text-muted">
                   <div class="tabular-nums">
-                    ≤ {{ row.max_markup_ratio }}x · {{ t('admin.subsites.policyDaysFormat', { days: row.commission_freeze_days }) }}
+                    {{ t('admin.subsites.policyDaysFormat', { days: row.commission_freeze_days }) }}
                   </div>
                   <div class="max-w-28 truncate" :title="rebateModeLabel(row.rebate_mode)">
                     {{ rebateModeShortLabel(row.rebate_mode) }}
@@ -1523,23 +1615,18 @@
             @update:model-value="createRebateModeDirty = true"
           />
         </UFormField>
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <UFormField :label="t('admin.subsites.createDialog.maxMarkupLabel')" required>
-            <UInput v-model.number="createForm.max_markup_ratio" type="number" min="1" max="20" step="any" class="w-full" />
-          </UFormField>
-          <UFormField :label="t('admin.subsites.createDialog.freezeDaysLabel')" required>
-            <UInput
-              v-model.number="createForm.commission_freeze_days"
-              type="number"
-              min="0"
-              max="365"
-              step="1"
-              class="w-full"
-              data-testid="create-subsite-freeze-days-input"
-              @update:model-value="createFreezeDaysDirty = true"
-            />
-          </UFormField>
-        </div>
+        <UFormField :label="t('admin.subsites.createDialog.freezeDaysLabel')" required>
+          <UInput
+            v-model.number="createForm.commission_freeze_days"
+            type="number"
+            min="0"
+            max="365"
+            step="1"
+            class="w-full"
+            data-testid="create-subsite-freeze-days-input"
+            @update:model-value="createFreezeDaysDirty = true"
+          />
+        </UFormField>
       </form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -1587,14 +1674,9 @@
             data-testid="policy-main-site-aff-select"
           />
         </UFormField>
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <UFormField :label="t('admin.subsites.policyDialog.maxMarkupLabel')" required>
-            <UInput v-model.number="policyForm.max_markup_ratio" type="number" min="1" max="20" step="any" class="w-full" data-testid="policy-max-markup-input" />
-          </UFormField>
-          <UFormField :label="t('admin.subsites.policyDialog.freezeDaysLabel')" required>
-            <UInput v-model.number="policyForm.commission_freeze_days" type="number" min="0" max="365" step="1" class="w-full" data-testid="policy-freeze-days-input" />
-          </UFormField>
-        </div>
+        <UFormField :label="t('admin.subsites.policyDialog.freezeDaysLabel')" required>
+          <UInput v-model.number="policyForm.commission_freeze_days" type="number" min="0" max="365" step="1" class="w-full" data-testid="policy-freeze-days-input" />
+        </UFormField>
         <div
           class="rounded-xl border border-default bg-elevated/45 p-3.5"
           data-testid="policy-allow-online-clawback-card"
@@ -2582,6 +2664,23 @@ const savingSelfApplyConfig = ref(false)
 const cnameTargetInput = ref('')
 const wildcardBaseDomainsInput = ref('')
 const wildcardMaxPerSubsiteInput = ref('1')
+const wildcardReservedPrefixInputs = reactive<Record<string, string>>({})
+const WILDCARD_RESERVED_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
+const parsedWildcardBaseDomains = computed(() => {
+  const entries = wildcardBaseDomainsInput.value
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    const clean = normalizeAndValidateSubsiteDomain(entry)
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    out.push(clean)
+  }
+  return out
+})
 const cnameConfig = reactive<AdminSubsiteConfig>({
   cname_target: '',
   db_cname_target: '',
@@ -2593,14 +2692,19 @@ const cnameConfig = reactive<AdminSubsiteConfig>({
   min_total_recharged: 1000,
   balance_fee: 188,
   min_withdrawal_amount: 10,
+  withdrawal_auto_approve: false,
   default_rebate_mode: 'hybrid',
   default_commission_freeze_days: 7,
   wildcard_base_domains: [],
   wildcard_max_per_subsite: 1,
+  wildcard_reserved_prefixes: {},
+  wildcard_reserved_conflicts: [],
 })
 
 const minWithdrawalInConfig = ref(false)
 const minWithdrawalDirty = ref(false)
+const withdrawalAutoApproveInConfig = ref(false)
+const withdrawalAutoApproveDirty = ref(false)
 const defaultRebateModeInConfig = ref(false)
 const defaultRebateModeDirty = ref(false)
 const defaultFreezeDaysInConfig = ref(false)
@@ -2615,6 +2719,7 @@ const selfApplyForm = reactive({
   min_total_recharged: '1000',
   balance_fee: '188',
   min_withdrawal_amount: '10',
+  withdrawal_auto_approve: false,
   default_rebate_mode: 'hybrid' as SubsiteRebateMode,
   default_commission_freeze_days: '7',
 })
@@ -2631,6 +2736,8 @@ function syncSelfApplyState(cfg: AdminSubsiteConfig, options?: { preserveDirtyDe
     : 188
   const hasMinWithdrawal = typeof cfg.min_withdrawal_amount === 'number' && Number.isFinite(cfg.min_withdrawal_amount)
   const minWithdrawal = hasMinWithdrawal ? cfg.min_withdrawal_amount! : 10
+  const hasWithdrawalAutoApprove = typeof cfg.withdrawal_auto_approve === 'boolean'
+  const withdrawalAutoApprove = hasWithdrawalAutoApprove ? Boolean(cfg.withdrawal_auto_approve) : false
   const hasDefaultRebateMode =
     cfg.default_rebate_mode === 'spread_only' || cfg.default_rebate_mode === 'hybrid'
   const defaultRebateMode: SubsiteRebateMode = hasDefaultRebateMode ? cfg.default_rebate_mode! : 'hybrid'
@@ -2642,6 +2749,10 @@ function syncSelfApplyState(cfg: AdminSubsiteConfig, options?: { preserveDirtyDe
   const defaultFreezeDays = hasDefaultFreezeDays ? cfg.default_commission_freeze_days! : 7
   minWithdrawalInConfig.value = hasMinWithdrawal
   minWithdrawalDirty.value = false
+  withdrawalAutoApproveInConfig.value = hasWithdrawalAutoApprove
+  if (!preserveDirtyDefaults) {
+    withdrawalAutoApproveDirty.value = false
+  }
   defaultRebateModeInConfig.value = hasDefaultRebateMode
   if (!preserveDirtyDefaults) {
     defaultRebateModeDirty.value = false
@@ -2655,6 +2766,7 @@ function syncSelfApplyState(cfg: AdminSubsiteConfig, options?: { preserveDirtyDe
   cnameConfig.min_total_recharged = minRecharged
   cnameConfig.balance_fee = fee
   cnameConfig.min_withdrawal_amount = minWithdrawal
+  cnameConfig.withdrawal_auto_approve = withdrawalAutoApprove
   cnameConfig.default_rebate_mode = defaultRebateMode
   cnameConfig.default_commission_freeze_days = defaultFreezeDays
   selfApplyForm.self_apply_enabled = enabled
@@ -2662,6 +2774,9 @@ function syncSelfApplyState(cfg: AdminSubsiteConfig, options?: { preserveDirtyDe
   selfApplyForm.min_total_recharged = String(minRecharged)
   selfApplyForm.balance_fee = String(fee)
   selfApplyForm.min_withdrawal_amount = String(minWithdrawal)
+  if (!preserveDirtyDefaults || !withdrawalAutoApproveDirty.value) {
+    selfApplyForm.withdrawal_auto_approve = withdrawalAutoApprove
+  }
   if (!preserveDirtyDefaults || !defaultRebateModeDirty.value) {
     selfApplyForm.default_rebate_mode = defaultRebateMode
   }
@@ -2678,10 +2793,49 @@ function syncWildcardConfigState(cfg: AdminSubsiteConfig) {
     typeof cfg.wildcard_max_per_subsite === 'number' && Number.isFinite(cfg.wildcard_max_per_subsite) && cfg.wildcard_max_per_subsite >= 1
       ? Math.trunc(cfg.wildcard_max_per_subsite)
       : 1
+  const reservedMap: Record<string, string[]> = {}
+  if (cfg.wildcard_reserved_prefixes && typeof cfg.wildcard_reserved_prefixes === 'object') {
+    for (const [rawBase, prefixes] of Object.entries(cfg.wildcard_reserved_prefixes)) {
+      const base = rawBase.trim().toLowerCase()
+      if (!base || !Array.isArray(prefixes)) continue
+      reservedMap[base] = prefixes.map((p) => String(p).trim().toLowerCase()).filter(Boolean)
+    }
+  }
   cnameConfig.wildcard_base_domains = list
   cnameConfig.wildcard_max_per_subsite = maxPer
+  cnameConfig.wildcard_reserved_prefixes = reservedMap
+  cnameConfig.wildcard_reserved_conflicts = Array.isArray(cfg.wildcard_reserved_conflicts)
+    ? cfg.wildcard_reserved_conflicts
+    : []
   wildcardBaseDomainsInput.value = list.join('\n')
   wildcardMaxPerSubsiteInput.value = String(maxPer)
+  for (const key of Object.keys(wildcardReservedPrefixInputs)) {
+    if (!list.includes(key)) {
+      delete wildcardReservedPrefixInputs[key]
+    }
+  }
+  for (const base of list) {
+    wildcardReservedPrefixInputs[base] = (reservedMap[base] ?? []).join('\n')
+  }
+}
+
+async function handleOpenConflictSubsiteDomains(subsiteId: number) {
+  const existing = subsites.value.find((s) => s.id === subsiteId)
+  if (existing) {
+    openDomainsDialog(existing)
+    return
+  }
+  if (typeof subsitesAPI.getById === 'function') {
+    try {
+      const fetched = await subsitesAPI.getById(subsiteId)
+      if (fetched) {
+        openDomainsDialog(fetched)
+      }
+    } catch (error) {
+      if (isStepUpCancelled(error)) return
+      appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+    }
+  }
 }
 
 async function handleSaveWildcardConfig() {
@@ -2708,12 +2862,38 @@ async function handleSaveWildcardConfig() {
     appStore.showError(t('admin.subsites.wildcardConfig.invalidMaxPerSubsite'))
     return
   }
+  const reservedPrefixes: Record<string, string[]> = {}
+  for (const base of normalized) {
+    const lines = String(wildcardReservedPrefixInputs[base] ?? '')
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const cleanPrefixes: string[] = []
+    const prefixSeen = new Set<string>()
+    for (const line of lines) {
+      const lower = line.toLowerCase()
+      if (!WILDCARD_RESERVED_LABEL_RE.test(lower)) {
+        appStore.showError(
+          t('admin.subsites.wildcardConfig.invalidReservedPrefix', { domain: base, prefix: line }),
+        )
+        return
+      }
+      if (!prefixSeen.has(lower)) {
+        prefixSeen.add(lower)
+        cleanPrefixes.push(lower)
+      }
+    }
+    if (cleanPrefixes.length > 0) {
+      reservedPrefixes[base] = cleanPrefixes
+    }
+  }
 
   savingWildcardConfig.value = true
   try {
     const cfg = await subsitesAPI.updateConfig({
       wildcard_base_domains: normalized,
       wildcard_max_per_subsite: parsedMax,
+      wildcard_reserved_prefixes: reservedPrefixes,
     })
     syncWildcardConfigState(cfg)
     appStore.showSuccess(t('admin.subsites.wildcardConfig.saveSuccess'))
@@ -2835,12 +3015,17 @@ async function handleSaveSelfApplyConfig() {
   }
   savingSelfApplyConfig.value = true
   try {
+    const includeWithdrawalAutoApprove =
+      withdrawalAutoApproveInConfig.value || withdrawalAutoApproveDirty.value
     const payload: UpdateAdminSubsiteConfigRequest = {
       self_apply_enabled: selfApplyForm.self_apply_enabled,
       auto_approve: selfApplyForm.auto_approve,
       min_total_recharged: minRecharged,
       balance_fee: fee,
       ...(minWithdrawal !== undefined ? { min_withdrawal_amount: minWithdrawal } : {}),
+      ...(includeWithdrawalAutoApprove
+        ? { withdrawal_auto_approve: Boolean(selfApplyForm.withdrawal_auto_approve) }
+        : {}),
       ...(defaultRebateMode !== undefined ? { default_rebate_mode: defaultRebateMode } : {}),
       ...(defaultFreezeDays !== undefined ? { default_commission_freeze_days: defaultFreezeDays } : {}),
     }
@@ -3004,7 +3189,6 @@ const createForm = reactive({
   site_name: '',
   initial_domain: '',
   rebate_mode: 'hybrid' as SubsiteRebateMode,
-  max_markup_ratio: 3,
   commission_freeze_days: 7,
 })
 
@@ -3114,7 +3298,6 @@ function openCreateDialog() {
     cnameConfig.default_rebate_mode === 'spread_only' || cnameConfig.default_rebate_mode === 'hybrid'
       ? cnameConfig.default_rebate_mode
       : 'hybrid'
-  createForm.max_markup_ratio = 3
   createForm.commission_freeze_days =
     typeof cnameConfig.default_commission_freeze_days === 'number' &&
     Number.isInteger(cnameConfig.default_commission_freeze_days) &&
@@ -3127,7 +3310,6 @@ function openCreateDialog() {
 
 async function handleCreateSubsite() {
   const ownerId = Number(createForm.owner_user_id)
-  const maxMarkup = Number(createForm.max_markup_ratio)
   const includeCreateRebateMode = cnameConfigLoaded.value || createRebateModeDirty.value
   const includeCreateFreezeDays = cnameConfigLoaded.value || createFreezeDaysDirty.value
   const freezeDays = Number(createForm.commission_freeze_days)
@@ -3135,9 +3317,6 @@ async function handleCreateSubsite() {
     !Number.isSafeInteger(ownerId) ||
     ownerId <= 0 ||
     !createForm.site_name.trim() ||
-    !Number.isFinite(maxMarkup) ||
-    maxMarkup < 1 ||
-    maxMarkup > 20 ||
     (includeCreateFreezeDays && (!Number.isInteger(freezeDays) || freezeDays < 0 || freezeDays > 365))
   ) {
     appStore.showError(t('admin.subsites.createDialog.validationError'))
@@ -3160,7 +3339,6 @@ async function handleCreateSubsite() {
       site_name: createForm.site_name.trim(),
       ...(normalizedDomain ? { initial_domain: normalizedDomain } : {}),
       ...(includeCreateRebateMode ? { rebate_mode: createForm.rebate_mode } : {}),
-      max_markup_ratio: maxMarkup,
       ...(includeCreateFreezeDays ? { commission_freeze_days: freezeDays } : {}),
     })
     closeCreateDialog()
@@ -3195,7 +3373,6 @@ const policyForm = reactive({
   site_name: '',
   rebate_mode: 'hybrid' as SubsiteRebateMode,
   main_site_aff_policy: 'keep_main_site' as SubsiteMainSiteAffPolicy,
-  max_markup_ratio: 3,
   commission_freeze_days: 7,
   allow_online_balance_clawback: false,
 })
@@ -3206,7 +3383,6 @@ function openPolicyDialog(item: AdminSubsiteItem) {
   policyForm.rebate_mode = item.rebate_mode || 'hybrid'
   policyForm.main_site_aff_policy =
     item.main_site_aff_policy === 'auto_bind_subsite' ? 'auto_bind_subsite' : 'keep_main_site'
-  policyForm.max_markup_ratio = item.max_markup_ratio || 3
   policyForm.commission_freeze_days = item.commission_freeze_days ?? 7
   policyForm.allow_online_balance_clawback = Boolean(item.allow_online_balance_clawback)
 }
@@ -3220,13 +3396,9 @@ function openMigrationDialog(item: AdminSubsiteItem) {
 async function handleSavePolicy() {
   if (!policyTarget.value) return
   const siteName = policyForm.site_name.trim()
-  const maxMarkup = Number(policyForm.max_markup_ratio)
   const freezeDays = Number(policyForm.commission_freeze_days)
   if (
     !siteName ||
-    !Number.isFinite(maxMarkup) ||
-    maxMarkup < 1 ||
-    maxMarkup > 20 ||
     !Number.isInteger(freezeDays) ||
     freezeDays < 0 ||
     freezeDays > 365
@@ -3240,7 +3412,6 @@ async function handleSavePolicy() {
       site_name: siteName,
       rebate_mode: policyForm.rebate_mode,
       main_site_aff_policy: policyForm.main_site_aff_policy,
-      max_markup_ratio: maxMarkup,
       commission_freeze_days: freezeDays,
       allow_online_balance_clawback: Boolean(policyForm.allow_online_balance_clawback),
     })

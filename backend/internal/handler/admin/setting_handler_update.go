@@ -320,6 +320,9 @@ type UpdateSettingsRequest struct {
 	BalanceLowNotifyEnabled         *bool                   `json:"balance_low_notify_enabled"`
 	BalanceLowNotifyThreshold       *float64                `json:"balance_low_notify_threshold"`
 	BalanceLowNotifyRechargeURL     *string                 `json:"balance_low_notify_recharge_url"`
+	BalanceLowNotifyCooldownMinutes *int                    `json:"balance_low_notify_cooldown_minutes"`
+	BalanceLowNotifyRunwayEnabled   *bool                   `json:"balance_low_notify_runway_enabled"`
+	BalanceLowNotifyRunwayTiers     *string                 `json:"balance_low_notify_runway_tiers"`
 	SubscriptionExpiryNotifyEnabled *bool                   `json:"subscription_expiry_notify_enabled"`
 	AccountQuotaNotifyEnabled       *bool                   `json:"account_quota_notify_enabled"`
 	AccountQuotaNotifyEmails        *[]dto.NotifyEmailEntry `json:"account_quota_notify_emails"`
@@ -354,17 +357,22 @@ type UpdateSettingsRequest struct {
 	PaymentAlipayForceQRCode *bool `json:"payment_alipay_force_qrcode"`
 	// Use Alipay face-to-face precreate and an app deep link on mobile clients.
 	PaymentAlipayMobilePrecreateDeepLink *bool `json:"payment_alipay_mobile_precreate_deep_link"`
+	// Admin-controlled automatic refund switch and optional per-order cap (0 = no cap).
+	PaymentAutoRefundEnabled   *bool    `json:"payment_auto_refund_enabled"`
+	PaymentAutoRefundMaxAmount *float64 `json:"payment_auto_refund_max_amount"`
 
 	// Invoice integration configuration (default disabled; main-site only).
-	InvoiceEnabled             *bool    `json:"invoice_enabled"`
-	InvoiceAPIBaseURL          *string  `json:"invoice_api_base_url"`
-	InvoiceAPIKey              *string  `json:"invoice_api_key"`
-	InvoiceClearAPIKey         *bool    `json:"invoice_clear_api_key"`
-	InvoiceFeeSurchargePercent *float64 `json:"invoice_fee_surcharge_percent"`
-	InvoiceCNYToBalanceRate    *float64 `json:"invoice_cny_to_balance_rate"`
-	InvoiceDefaultItem         *string  `json:"invoice_default_item"`
-	InvoiceMinAmountCNY        *float64 `json:"invoice_min_amount_cny"`
-	InvoiceWebhookSecret       *string  `json:"invoice_webhook_secret"`
+	InvoiceEnabled                 *bool    `json:"invoice_enabled"`
+	InvoiceAPIBaseURL              *string  `json:"invoice_api_base_url"`
+	InvoiceAPIKey                  *string  `json:"invoice_api_key"`
+	InvoiceClearAPIKey             *bool    `json:"invoice_clear_api_key"`
+	InvoiceFeeSurchargePercent     *float64 `json:"invoice_fee_surcharge_percent"`
+	InvoiceCNYToBalanceRate        *float64 `json:"invoice_cny_to_balance_rate"`
+	InvoiceDefaultItem             *string  `json:"invoice_default_item"`
+	InvoiceMinAmountCNY            *float64 `json:"invoice_min_amount_cny"`
+	InvoiceAutoApproveEnabled      *bool    `json:"invoice_auto_approve_enabled"`
+	InvoiceAutoApproveMaxAmountCNY *float64 `json:"invoice_auto_approve_max_amount_cny"`
+	InvoiceWebhookSecret           *string  `json:"invoice_webhook_secret"`
 
 	// Channel Monitor feature switch
 	ChannelMonitorEnabled         *bool `json:"channel_monitor_enabled"`
@@ -385,9 +393,10 @@ type UpdateSettingsRequest struct {
 	ModelPlazaDescription *string `json:"model_plaza_description"`
 
 	// Affiliate (邀请返利) feature switch & withdrawal config
-	AffiliateEnabled             *bool    `json:"affiliate_enabled"`
-	AffiliateWithdrawalEnabled   *bool    `json:"affiliate_withdrawal_enabled"`
-	AffiliateMinWithdrawalAmount *float64 `json:"affiliate_min_withdrawal_amount"`
+	AffiliateEnabled               *bool    `json:"affiliate_enabled"`
+	AffiliateWithdrawalEnabled     *bool    `json:"affiliate_withdrawal_enabled"`
+	AffiliateWithdrawalAutoApprove *bool    `json:"affiliate_withdrawal_auto_approve"`
+	AffiliateMinWithdrawalAmount   *float64 `json:"affiliate_min_withdrawal_amount"`
 
 	// 风控中心功能开关
 	RiskControlEnabled *bool `json:"risk_control_enabled"`
@@ -531,6 +540,9 @@ func omittedSettingKeys(sentFields map[string]json.RawMessage) service.OmittedSe
 	// silently revert a concurrent shutdown or minimum-threshold change.
 	if _, sent := sentFields[service.SettingKeyAffiliateWithdrawalEnabled]; !sent {
 		omitted[service.SettingKeyAffiliateWithdrawalEnabled] = struct{}{}
+	}
+	if _, sent := sentFields[service.SettingKeyAffiliateWithdrawalAutoApprove]; !sent {
+		omitted[service.SettingKeyAffiliateWithdrawalAutoApprove] = struct{}{}
 	}
 	if _, sent := sentFields[service.SettingKeyAffiliateMinWithdrawalAmount]; !sent {
 		omitted[service.SettingKeyAffiliateMinWithdrawalAmount] = struct{}{}
@@ -705,6 +717,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	// unrelated PUT /api/v1/admin/settings payload omits these pointer fields.
 	if req.AffiliateWithdrawalEnabled == nil {
 		omitted[service.SettingKeyAffiliateWithdrawalEnabled] = struct{}{}
+	}
+	if req.AffiliateWithdrawalAutoApprove == nil {
+		omitted[service.SettingKeyAffiliateWithdrawalAutoApprove] = struct{}{}
 	}
 	if req.AffiliateMinWithdrawalAmount == nil {
 		omitted[service.SettingKeyAffiliateMinWithdrawalAmount] = struct{}{}
@@ -1981,6 +1996,31 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}
 	}
 
+	if req.BalanceLowNotifyThreshold != nil {
+		if err := service.ValidateBalanceLowNotifyThreshold(*req.BalanceLowNotifyThreshold); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyRechargeURL != nil {
+		if err := service.ValidateBalanceLowNotifyRechargeURL(*req.BalanceLowNotifyRechargeURL); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyCooldownMinutes != nil {
+		if err := service.ValidateBalanceLowNotifyCooldownMinutes(*req.BalanceLowNotifyCooldownMinutes); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+	if req.BalanceLowNotifyRunwayTiers != nil {
+		if _, err := service.ValidateAndNormalizeRunwayTiersCSV(*req.BalanceLowNotifyRunwayTiers); err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+	}
+
 	settings := &service.SystemSettings{
 		// 系统全局 platform quota 默认值（整体替换语义）
 		DefaultPlatformQuotas:       req.DefaultPlatformQuotas,
@@ -2501,9 +2541,29 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		}(),
 		BalanceLowNotifyRechargeURL: func() string {
 			if req.BalanceLowNotifyRechargeURL != nil {
-				return *req.BalanceLowNotifyRechargeURL
+				return strings.TrimSpace(*req.BalanceLowNotifyRechargeURL)
 			}
 			return previousSettings.BalanceLowNotifyRechargeURL
+		}(),
+		BalanceLowNotifyCooldownMinutes: func() int {
+			if req.BalanceLowNotifyCooldownMinutes != nil {
+				return *req.BalanceLowNotifyCooldownMinutes
+			}
+			return service.ClampBalanceLowCooldownMinutes(previousSettings.BalanceLowNotifyCooldownMinutes)
+		}(),
+		BalanceLowNotifyRunwayEnabled: func() bool {
+			if req.BalanceLowNotifyRunwayEnabled != nil {
+				return *req.BalanceLowNotifyRunwayEnabled
+			}
+			return previousSettings.BalanceLowNotifyRunwayEnabled
+		}(),
+		BalanceLowNotifyRunwayTiers: func() string {
+			if req.BalanceLowNotifyRunwayTiers != nil {
+				if normalized, err := service.ValidateAndNormalizeRunwayTiersCSV(*req.BalanceLowNotifyRunwayTiers); err == nil {
+					return normalized
+				}
+			}
+			return service.FormatRunwayTiersCSV(service.ParseRunwayTiersCSV(previousSettings.BalanceLowNotifyRunwayTiers))
 		}(),
 		SubscriptionExpiryNotifyEnabled: func() bool {
 			if req.SubscriptionExpiryNotifyEnabled != nil {
@@ -2594,6 +2654,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				return *req.AffiliateWithdrawalEnabled
 			}
 			return previousSettings.AffiliateWithdrawalEnabled
+		}(),
+		AffiliateWithdrawalAutoApprove: func() bool {
+			if req.AffiliateWithdrawalAutoApprove != nil {
+				return *req.AffiliateWithdrawalAutoApprove
+			}
+			return previousSettings.AffiliateWithdrawalAutoApprove
 		}(),
 		AffiliateMinWithdrawalAmount: func() float64 {
 			if req.AffiliateMinWithdrawalAmount != nil {
@@ -2690,15 +2756,17 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	)
 	if hasInvoicePatch {
 		invoicePatchReq = invoice.UpdateInvoiceConfigRequest{
-			Enabled:             req.InvoiceEnabled,
-			APIBaseURL:          req.InvoiceAPIBaseURL,
-			APIKey:              req.InvoiceAPIKey,
-			ClearAPIKey:         req.InvoiceClearAPIKey,
-			FeeSurchargePercent: req.InvoiceFeeSurchargePercent,
-			CNYToBalanceRate:    req.InvoiceCNYToBalanceRate,
-			DefaultItem:         req.InvoiceDefaultItem,
-			MinAmountCNY:        req.InvoiceMinAmountCNY,
-			WebhookSecret:       req.InvoiceWebhookSecret,
+			Enabled:                 req.InvoiceEnabled,
+			APIBaseURL:              req.InvoiceAPIBaseURL,
+			APIKey:                  req.InvoiceAPIKey,
+			ClearAPIKey:             req.InvoiceClearAPIKey,
+			FeeSurchargePercent:     req.InvoiceFeeSurchargePercent,
+			CNYToBalanceRate:        req.InvoiceCNYToBalanceRate,
+			DefaultItem:             req.InvoiceDefaultItem,
+			MinAmountCNY:            req.InvoiceMinAmountCNY,
+			AutoApproveEnabled:      req.InvoiceAutoApproveEnabled,
+			AutoApproveMaxAmountCNY: req.InvoiceAutoApproveMaxAmountCNY,
+			WebhookSecret:           req.InvoiceWebhookSecret,
 		}
 		if valErr := h.invoiceService.ValidateConfigUpdate(c.Request.Context(), invoicePatchReq); valErr != nil {
 			response.ErrorFrom(c, valErr)
@@ -2753,6 +2821,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			CancelRateLimitMode:           req.PaymentCancelRateLimitMode,
 			AlipayForceQRCode:             req.PaymentAlipayForceQRCode,
 			AlipayMobilePrecreateDeepLink: req.PaymentAlipayMobilePrecreateDeepLink,
+			AutoRefundEnabled:             req.PaymentAutoRefundEnabled,
+			AutoRefundMaxAmount:           req.PaymentAutoRefundMaxAmount,
 		}
 		if err := h.paymentConfigService.UpdatePaymentConfig(c.Request.Context(), paymentReq); err != nil {
 			response.ErrorFrom(c, err)
@@ -3054,6 +3124,9 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		BalanceLowNotifyEnabled:                                updatedSettings.BalanceLowNotifyEnabled,
 		BalanceLowNotifyThreshold:                              updatedSettings.BalanceLowNotifyThreshold,
 		BalanceLowNotifyRechargeURL:                            updatedSettings.BalanceLowNotifyRechargeURL,
+		BalanceLowNotifyCooldownMinutes:                        updatedSettings.BalanceLowNotifyCooldownMinutes,
+		BalanceLowNotifyRunwayEnabled:                          updatedSettings.BalanceLowNotifyRunwayEnabled,
+		BalanceLowNotifyRunwayTiers:                            updatedSettings.BalanceLowNotifyRunwayTiers,
 		SubscriptionExpiryNotifyEnabled:                        updatedSettings.SubscriptionExpiryNotifyEnabled,
 		AccountQuotaNotifyEnabled:                              updatedSettings.AccountQuotaNotifyEnabled,
 		AccountQuotaNotifyEmails:                               dto.NotifyEmailEntriesFromService(updatedSettings.AccountQuotaNotifyEmails),
@@ -3081,6 +3154,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PaymentCancelRateLimitMode:                             updatedPaymentCfg.CancelRateLimitMode,
 		PaymentAlipayForceQRCode:                               updatedPaymentCfg.AlipayForceQRCode,
 		PaymentAlipayMobilePrecreateDeepLink:                   updatedPaymentCfg.AlipayMobilePrecreateDeepLink,
+		PaymentAutoRefundEnabled:                               updatedPaymentCfg.AutoRefundEnabled,
+		PaymentAutoRefundMaxAmount:                             updatedPaymentCfg.AutoRefundMaxAmount,
 		InvoiceEnabled:                                         updatedInvoiceCfg.Enabled,
 		InvoiceAPIBaseURL:                                      updatedInvoiceCfg.APIBaseURL,
 		InvoiceAPIKeyConfigured:                                updatedInvoiceCfg.APIKeyConfigured,
@@ -3088,6 +3163,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		InvoiceCNYToBalanceRate:                                updatedInvoiceCfg.CNYToBalanceRate,
 		InvoiceDefaultItem:                                     updatedInvoiceCfg.DefaultItem,
 		InvoiceMinAmountCNY:                                    updatedInvoiceCfg.MinAmountCNY,
+		InvoiceAutoApproveEnabled:                              updatedInvoiceCfg.AutoApproveEnabled,
+		InvoiceAutoApproveMaxAmountCNY:                         updatedInvoiceCfg.AutoApproveMaxAmountCNY,
 		InvoiceWebhookURL:                                      updatedInvoiceCfg.WebhookURL,
 		InvoiceWebhookSecretConfigured:                         updatedInvoiceCfg.WebhookSecretConfigured,
 
@@ -3105,9 +3182,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		ModelPlazaRequireAuth: updatedSettings.ModelPlazaRequireAuth,
 		ModelPlazaDescription: updatedSettings.ModelPlazaDescription,
 
-		AffiliateEnabled:             updatedSettings.AffiliateEnabled,
-		AffiliateWithdrawalEnabled:   updatedSettings.AffiliateWithdrawalEnabled,
-		AffiliateMinWithdrawalAmount: updatedSettings.AffiliateMinWithdrawalAmount,
+		AffiliateEnabled:               updatedSettings.AffiliateEnabled,
+		AffiliateWithdrawalEnabled:     updatedSettings.AffiliateWithdrawalEnabled,
+		AffiliateWithdrawalAutoApprove: updatedSettings.AffiliateWithdrawalAutoApprove,
+		AffiliateMinWithdrawalAmount:   updatedSettings.AffiliateMinWithdrawalAmount,
 
 		RiskControlEnabled:              updatedSettings.RiskControlEnabled,
 		CyberSessionBlockEnabled:        updatedSettings.CyberSessionBlockEnabled,
@@ -3173,14 +3251,16 @@ func hasPaymentFields(req UpdateSettingsRequest) bool {
 		req.PaymentHelpText != nil || req.PaymentCancelRateLimitEnabled != nil ||
 		req.PaymentCancelRateLimitMax != nil || req.PaymentCancelRateLimitWindow != nil ||
 		req.PaymentCancelRateLimitUnit != nil || req.PaymentCancelRateLimitMode != nil ||
-		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil
+		req.PaymentAlipayForceQRCode != nil || req.PaymentAlipayMobilePrecreateDeepLink != nil ||
+		req.PaymentAutoRefundEnabled != nil || req.PaymentAutoRefundMaxAmount != nil
 }
 
 func hasInvoiceFields(req UpdateSettingsRequest) bool {
 	return req.InvoiceEnabled != nil || req.InvoiceAPIBaseURL != nil || req.InvoiceAPIKey != nil ||
 		req.InvoiceClearAPIKey != nil || req.InvoiceFeeSurchargePercent != nil ||
 		req.InvoiceCNYToBalanceRate != nil || req.InvoiceDefaultItem != nil ||
-		req.InvoiceMinAmountCNY != nil || req.InvoiceWebhookSecret != nil
+		req.InvoiceMinAmountCNY != nil || req.InvoiceAutoApproveEnabled != nil ||
+		req.InvoiceAutoApproveMaxAmountCNY != nil || req.InvoiceWebhookSecret != nil
 }
 
 // ensureDingTalkSyncAttributes 在保存 settings 后，按 admin 配置的 (attr key, attr name)

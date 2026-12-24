@@ -59,6 +59,12 @@ func (h *SettingHandler) auditInvoiceSettingsUpdate(c *gin.Context, before, afte
 	if before.MinAmountCNY != after.MinAmountCNY {
 		changed = append(changed, "invoice_min_amount_cny")
 	}
+	if before.AutoApproveEnabled != after.AutoApproveEnabled {
+		changed = append(changed, "invoice_auto_approve_enabled")
+	}
+	if before.AutoApproveMaxAmountCNY != after.AutoApproveMaxAmountCNY {
+		changed = append(changed, "invoice_auto_approve_max_amount_cny")
+	}
 	if (req.InvoiceWebhookSecret != nil && strings.TrimSpace(*req.InvoiceWebhookSecret) != "") || before.WebhookSecretConfigured != after.WebhookSecretConfigured {
 		changed = append(changed, "invoice_webhook_secret")
 	}
@@ -651,6 +657,15 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.BalanceLowNotifyRechargeURL != after.BalanceLowNotifyRechargeURL {
 		changed = append(changed, "balance_low_notify_recharge_url")
 	}
+	if before.BalanceLowNotifyCooldownMinutes != after.BalanceLowNotifyCooldownMinutes {
+		changed = append(changed, "balance_low_notify_cooldown_minutes")
+	}
+	if before.BalanceLowNotifyRunwayEnabled != after.BalanceLowNotifyRunwayEnabled {
+		changed = append(changed, "balance_low_notify_runway_enabled")
+	}
+	if before.BalanceLowNotifyRunwayTiers != after.BalanceLowNotifyRunwayTiers {
+		changed = append(changed, "balance_low_notify_runway_tiers")
+	}
 	if before.SubscriptionExpiryNotifyEnabled != after.SubscriptionExpiryNotifyEnabled {
 		changed = append(changed, "subscription_expiry_notify_enabled")
 	}
@@ -680,6 +695,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	}
 	if before.AffiliateWithdrawalEnabled != after.AffiliateWithdrawalEnabled {
 		changed = append(changed, "affiliate_withdrawal_enabled")
+	}
+	if before.AffiliateWithdrawalAutoApprove != after.AffiliateWithdrawalAutoApprove {
+		changed = append(changed, "affiliate_withdrawal_auto_approve")
 	}
 	if before.AffiliateMinWithdrawalAmount != after.AffiliateMinWithdrawalAmount {
 		changed = append(changed, "affiliate_min_withdrawal_amount")

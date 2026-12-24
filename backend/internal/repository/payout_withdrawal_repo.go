@@ -381,7 +381,10 @@ func sumSubsiteWalletsDebtShareTx(ctx context.Context, tx *sql.Tx, subsiteIDs []
 }
 
 func buildAffiliateWalletSnapshot(frozen, avail, pending, history, withdrawn, debt decimal.Decimal, updatedAt time.Time) *service.SubsiteWallet {
-	return buildWalletSnapshot(0, frozen, avail, pending, history, withdrawn, debt, updatedAt)
+	w := buildWalletSnapshot(0, frozen, avail, pending, history, withdrawn, debt, updatedAt)
+	w.PaidWithdrawn = w.TotalWithdrawn
+	w.ClawbackDeducted = 0
+	return w
 }
 
 func (r *subsiteRepository) FindAffiliateWithdrawalByIdempotencyKey(ctx context.Context, ownerUserID int64, idempotencyKey string) (*service.SubsiteWithdrawalRequest, error) {
@@ -908,16 +911,28 @@ func (r *subsiteRepository) CreateAffiliateWithdrawalRequestAtomic(
 		snapAlipayDataArg = snapAlipayData
 	}
 
-	var withdrawalID int64
-	if err := tx.QueryRowContext(ctx,
-		`INSERT INTO subsite_withdrawal_requests (
+	insertSQL := `INSERT INTO subsite_withdrawal_requests (
 			request_no, source_type, subsite_id, owner_user_id, idempotency_key, amount, payout_method,
 			snapshot_usdt_network, snapshot_usdt_address, snapshot_usdt_label,
 			snapshot_alipay_account_name, snapshot_alipay_qr_data, snapshot_alipay_qr_mime,
 			snapshot_alipay_qr_sha256, snapshot_alipay_qr_width, snapshot_alipay_qr_height,
 			owner_note, status
 		) VALUES ($1, 'affiliate', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'pending')
-		RETURNING id`,
+		RETURNING id`
+	if input.AutoApprove {
+		insertSQL = `INSERT INTO subsite_withdrawal_requests (
+			request_no, source_type, subsite_id, owner_user_id, idempotency_key, amount, payout_method,
+			snapshot_usdt_network, snapshot_usdt_address, snapshot_usdt_label,
+			snapshot_alipay_account_name, snapshot_alipay_qr_data, snapshot_alipay_qr_mime,
+			snapshot_alipay_qr_sha256, snapshot_alipay_qr_width, snapshot_alipay_qr_height,
+			owner_note, status, reviewed_by, reviewed_at
+		) VALUES ($1, 'affiliate', NULL, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'approved', NULL, NOW())
+		RETURNING id`
+	}
+
+	var withdrawalID int64
+	if err := tx.QueryRowContext(ctx,
+		insertSQL,
 		input.RequestNo,
 		input.OwnerUserID,
 		input.IdempotencyKey,
@@ -1156,7 +1171,10 @@ func (r *subsiteRepository) refundAffiliateWithdrawalTx(
 		switch status {
 		case service.SubsiteWithdrawalStatusPending:
 		case service.SubsiteWithdrawalStatusApproved:
-			if !reviewedBy.Valid || reviewedBy.Int64 <= 0 || reviewedBy.Int64 != params.adminUserID {
+			// Allow any valid super-admin when reviewed_by IS NULL (system auto-approved
+			// or original reviewer deleted via ON DELETE SET NULL); keep 409 lock when
+			// explicitly claimed by another admin.
+			if reviewedBy.Valid && reviewedBy.Int64 != params.adminUserID {
 				return nil, service.ErrSubsiteWithdrawalClaimedByOther
 			}
 		default:
@@ -1599,6 +1617,13 @@ func (r *subsiteRepository) GetAffiliateWithdrawalSummary(
 		        COALESCE(ua.aff_frozen_quota, 0)::double precision,
 		        COALESCE(ua.aff_pending_withdrawal, 0)::double precision,
 		        COALESCE(ua.aff_total_withdrawn, 0)::double precision,
+		        COALESCE((
+		            SELECT SUM(amount)
+		              FROM subsite_withdrawal_requests
+		             WHERE owner_user_id = $1
+		               AND source_type = 'affiliate'
+		               AND status = 'paid'
+		        ), 0)::double precision,
 		        (
 		            GREATEST(-COALESCE(u.balance, 0), 0)
 		            + COALESCE((
@@ -1626,11 +1651,13 @@ func (r *subsiteRepository) GetAffiliateWithdrawalSummary(
 		&out.FrozenCommission,
 		&out.PendingWithdrawal,
 		&out.TotalWithdrawn,
+		&out.PaidWithdrawn,
 		&out.DebtBalance,
 		&out.PendingCount,
 	); err != nil {
 		return nil, err
 	}
+	out.ClawbackDeducted = 0
 	return out, nil
 }
 
@@ -1656,6 +1683,13 @@ func (r *subsiteRepository) GetAffiliateWithdrawalSnapshot(
 		               AND source_type = 'affiliate'
 		               AND status IN ('pending', 'approved')
 		        ), 0),
+		        COALESCE((
+		            SELECT SUM(amount)
+		              FROM subsite_withdrawal_requests
+		             WHERE owner_user_id = $1
+		               AND source_type = 'affiliate'
+		               AND status = 'paid'
+		        ), 0)::double precision,
 		        (
 		            GREATEST(-COALESCE((SELECT balance FROM users WHERE id = $1), 0), 0)
 		            + COALESCE((
@@ -1671,10 +1705,12 @@ func (r *subsiteRepository) GetAffiliateWithdrawalSnapshot(
 	).Scan(
 		&snap.HasWithdrawalHistory,
 		&snap.LegacyPendingWithdrawalCount,
+		&snap.PaidWithdrawn,
 		&snap.DebtBalance,
 	); err != nil {
 		return nil, err
 	}
+	snap.ClawbackDeducted = 0
 
 	if unifiedSubsiteID > 0 {
 		w, err := r.GetWalletBySubsiteID(ctx, unifiedSubsiteID)
@@ -1688,6 +1724,9 @@ func (r *subsiteRepository) GetAffiliateWithdrawalSnapshot(
 			AvailableCommission: w.AvailableCommission,
 			FrozenCommission:    w.FrozenCommission,
 			PendingWithdrawal:   w.PendingWithdrawal,
+			TotalWithdrawn:      w.TotalWithdrawn,
+			PaidWithdrawn:       w.PaidWithdrawn,
+			ClawbackDeducted:    w.ClawbackDeducted,
 			DebtBalance:         w.DebtBalance,
 		}
 	}

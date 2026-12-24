@@ -41,6 +41,7 @@ type subsiteSelfOperatedGroupDTO struct {
 	MaxConcurrency            *int                                  `json:"max_concurrency,omitempty"`
 	QualityCheckEnabled       *bool                                 `json:"quality_check_enabled,omitempty"`
 	AutoPriorityByRateEnabled bool                                  `json:"auto_priority_by_rate_enabled"`
+	SortOrder                 int                                   `json:"sort_order"`
 	BoundAccounts             *[]subsiteSelfOperatedBoundAccountDTO `json:"bound_accounts,omitempty"`
 }
 
@@ -55,6 +56,7 @@ func toSubsiteSelfOperatedGroupDTO(
 		AccountCount:              g.AccountCount,
 		ActiveAccountCount:        g.ActiveAccountCount,
 		AutoPriorityByRateEnabled: g.AutoPriorityByRateEnabled,
+		SortOrder:                 g.SortOrder,
 	}
 	if len(concurrencyMap) > 0 && concurrencyMap[0] != nil && g != nil {
 		if stat, ok := concurrencyMap[0][g.ID]; ok {
@@ -569,6 +571,7 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedGroup(c *gin.Context) {
 		AutoPriorityByRateEnabled      bool                          `json:"auto_priority_by_rate_enabled"`
 		CrossProtocolConversionEnabled bool                          `json:"cross_protocol_conversion_enabled"`
 		AllowMessagesDispatch          bool                          `json:"allow_messages_dispatch"`
+		CCSPreferredModel              string                        `json:"ccs_preferred_model"`
 		SortOrder                      *int                          `json:"sort_order"`
 		AccountIDs                     []int64                       `json:"account_ids"`
 	}
@@ -606,6 +609,7 @@ func (h *SubsiteAdminHandler) CreateSelfOperatedGroup(c *gin.Context) {
 		AutoPriorityByRateEnabled:      req.AutoPriorityByRateEnabled,
 		CrossProtocolConversionEnabled: req.CrossProtocolConversionEnabled,
 		AllowMessagesDispatch:          req.AllowMessagesDispatch,
+		CCSPreferredModel:              req.CCSPreferredModel,
 		SortOrder:                      req.SortOrder,
 		AccountIDs:                     req.AccountIDs,
 	})
@@ -661,6 +665,7 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 		AutoPriorityByRateEnabled      *bool                         `json:"auto_priority_by_rate_enabled"`
 		CrossProtocolConversionEnabled *bool                         `json:"cross_protocol_conversion_enabled"`
 		AllowMessagesDispatch          *bool                         `json:"allow_messages_dispatch"`
+		CCSPreferredModel              optionalNullableString        `json:"ccs_preferred_model"`
 		SortOrder                      *int                          `json:"sort_order"`
 		FallbackGroupID                *int64                        `json:"fallback_group_id"`
 		FallbackGroupIDOnInvalidReq    *int64                        `json:"fallback_group_id_on_invalid_request"`
@@ -680,6 +685,11 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 	if req.Description.Set {
 		desc := req.Description.Value
 		descriptionPtr = &desc
+	}
+	var ccsPreferredModelPtr *string
+	if req.CCSPreferredModel.Set {
+		model := req.CCSPreferredModel.Value
+		ccsPreferredModelPtr = &model
 	}
 	grp, err := h.consoleSvc.UpdateOwnerSelfOperatedGroup(c.Request.Context(), subsite, groupID, service.SubsiteSelfOperatedGroupUpdateInput{
 		Name:                           req.Name,
@@ -714,6 +724,7 @@ func (h *SubsiteAdminHandler) UpdateSelfOperatedGroup(c *gin.Context) {
 		AutoPriorityByRateEnabled:      req.AutoPriorityByRateEnabled,
 		CrossProtocolConversionEnabled: req.CrossProtocolConversionEnabled,
 		AllowMessagesDispatch:          req.AllowMessagesDispatch,
+		CCSPreferredModel:              ccsPreferredModelPtr,
 		SortOrder:                      req.SortOrder,
 		FallbackGroupID:                req.FallbackGroupID,
 		FallbackGroupIDOnInvalidReq:    req.FallbackGroupIDOnInvalidReq,

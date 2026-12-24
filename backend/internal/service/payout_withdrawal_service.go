@@ -29,6 +29,9 @@ type AffiliateUnifiedWalletSummary struct {
 	AvailableCommission float64 `json:"available_commission"`
 	FrozenCommission    float64 `json:"frozen_commission"`
 	PendingWithdrawal   float64 `json:"pending_withdrawal"`
+	TotalWithdrawn      float64 `json:"total_withdrawn"`
+	PaidWithdrawn       float64 `json:"paid_withdrawn"`
+	ClawbackDeducted    float64 `json:"clawback_deducted"`
 	DebtBalance         float64 `json:"debt_balance"`
 }
 
@@ -37,6 +40,8 @@ type AffiliateUnifiedWalletSummary struct {
 type AffiliateWithdrawalUserSnapshot struct {
 	HasWithdrawalHistory         bool
 	DebtBalance                  float64
+	PaidWithdrawn                float64
+	ClawbackDeducted             float64
 	LegacyPendingWithdrawalCount int64
 	UnifiedWalletSummary         *AffiliateUnifiedWalletSummary
 }
@@ -72,6 +77,7 @@ type CreateAffiliateWithdrawalAtomicInput struct {
 	PayoutMethod          string
 	OwnerNote             string
 	ExpectedPayoutVersion string
+	AutoApprove           bool
 }
 
 // CreateAffiliateWithdrawalAtomicResult holds the committed affiliate withdrawal
@@ -103,16 +109,20 @@ type RejectWithdrawalAtomicResult struct {
 
 // AdminWithdrawalConfig holds super-admin withdrawal thresholds and toggles.
 type AdminWithdrawalConfig struct {
-	AffiliateWithdrawalEnabled   bool    `json:"affiliate_withdrawal_enabled"`
-	AffiliateMinWithdrawalAmount float64 `json:"affiliate_min_withdrawal_amount"`
-	SubsiteMinWithdrawalAmount   float64 `json:"subsite_min_withdrawal_amount"`
+	AffiliateWithdrawalEnabled     bool    `json:"affiliate_withdrawal_enabled"`
+	AffiliateWithdrawalAutoApprove bool    `json:"affiliate_withdrawal_auto_approve"`
+	AffiliateMinWithdrawalAmount   float64 `json:"affiliate_min_withdrawal_amount"`
+	SubsiteWithdrawalAutoApprove   bool    `json:"subsite_withdrawal_auto_approve"`
+	SubsiteMinWithdrawalAmount     float64 `json:"subsite_min_withdrawal_amount"`
 }
 
 // AdminWithdrawalConfigUpdate carries partial updates for PUT /api/v1/admin/withdrawals/config.
 type AdminWithdrawalConfigUpdate struct {
-	AffiliateWithdrawalEnabled   *bool
-	AffiliateMinWithdrawalAmount *float64
-	SubsiteMinWithdrawalAmount   *float64
+	AffiliateWithdrawalEnabled     *bool
+	AffiliateWithdrawalAutoApprove *bool
+	AffiliateMinWithdrawalAmount   *float64
+	SubsiteWithdrawalAutoApprove   *bool
+	SubsiteMinWithdrawalAmount     *float64
 }
 
 // PayoutWithdrawalRepository is the unified payout/withdrawal repository
@@ -206,6 +216,8 @@ func mapPayoutErrorToNeutral(err error) error {
 		return ErrUSDTAddressInvalid
 	case errors.Is(err, ErrSubsiteAlipayQRTooLarge):
 		return ErrAlipayQRTooLarge
+	case errors.Is(err, ErrSubsiteAlipayQRDimensionsTooLarge):
+		return ErrAlipayQRDimensionsTooLarge
 	case errors.Is(err, ErrSubsiteAlipayQRUnsupported):
 		return ErrAlipayQRUnsupported
 	case errors.Is(err, ErrSubsiteAlipayQRInvalid):
@@ -556,6 +568,13 @@ func (s *SubsiteConsoleService) resolveAffiliateWithdrawalEnabled(ctx context.Co
 	return s.settingService.IsAffiliateWithdrawalEnabled(ctx)
 }
 
+func (s *SubsiteConsoleService) resolveAffiliateWithdrawalAutoApprove(ctx context.Context) bool {
+	if s == nil || s.settingService == nil {
+		return AffiliateWithdrawalAutoApproveDefault
+	}
+	return s.settingService.IsAffiliateWithdrawalAutoApprove(ctx)
+}
+
 func (s *SubsiteConsoleService) resolveAffiliateMinWithdrawalAmount(ctx context.Context) float64 {
 	if s == nil || s.settingService == nil {
 		return AffiliateMinWithdrawalAmountDefault
@@ -669,6 +688,8 @@ func (s *SubsiteConsoleService) buildAffiliateReplayResult(
 			FrozenCommission:    summary.FrozenCommission,
 			PendingWithdrawal:   summary.PendingWithdrawal,
 			TotalWithdrawn:      summary.TotalWithdrawn,
+			PaidWithdrawn:       summary.PaidWithdrawn,
+			ClawbackDeducted:    summary.ClawbackDeducted,
 			DebtBalance:         summary.DebtBalance,
 		}
 	}
@@ -893,6 +914,7 @@ func (s *SubsiteConsoleService) CreateAffiliateWithdrawal(
 		PayoutMethod:          method,
 		OwnerNote:             ownerNote,
 		ExpectedPayoutVersion: expectedVersion,
+		AutoApprove:           s.resolveAffiliateWithdrawalAutoApprove(ctx),
 	})
 	if err != nil {
 		return nil, mapPayoutErrorToNeutral(err)
@@ -979,10 +1001,16 @@ func (s *SubsiteConsoleService) AdminGetWithdrawalConfig(ctx context.Context) (*
 	if err != nil {
 		return nil, err
 	}
+	subsiteAutoApprove, err := s.subsiteService.ResolveWithdrawalAutoApproveStrict(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &AdminWithdrawalConfig{
-		AffiliateWithdrawalEnabled:   s.resolveAffiliateWithdrawalEnabled(ctx),
-		AffiliateMinWithdrawalAmount: s.resolveAffiliateMinWithdrawalAmount(ctx),
-		SubsiteMinWithdrawalAmount:   subsiteMin,
+		AffiliateWithdrawalEnabled:     s.resolveAffiliateWithdrawalEnabled(ctx),
+		AffiliateWithdrawalAutoApprove: s.resolveAffiliateWithdrawalAutoApprove(ctx),
+		AffiliateMinWithdrawalAmount:   s.resolveAffiliateMinWithdrawalAmount(ctx),
+		SubsiteWithdrawalAutoApprove:   subsiteAutoApprove,
+		SubsiteMinWithdrawalAmount:     subsiteMin,
 	}, nil
 }
 
@@ -1023,14 +1051,19 @@ func (s *SubsiteConsoleService) AdminUpdateWithdrawalConfig(
 		return nil, ErrServiceUnavailable
 	}
 	if update.AffiliateWithdrawalEnabled == nil &&
+		update.AffiliateWithdrawalAutoApprove == nil &&
 		update.AffiliateMinWithdrawalAmount == nil &&
+		update.SubsiteWithdrawalAutoApprove == nil &&
 		update.SubsiteMinWithdrawalAmount == nil {
 		return nil, infraerrors.BadRequest("INVALID_REQUEST", "at least one withdrawal config field is required")
 	}
 
-	rawUpdates := make(map[string]string, 3)
+	rawUpdates := make(map[string]string, 5)
 	if update.AffiliateWithdrawalEnabled != nil {
 		rawUpdates[SettingKeyAffiliateWithdrawalEnabled] = strconv.FormatBool(*update.AffiliateWithdrawalEnabled)
+	}
+	if update.AffiliateWithdrawalAutoApprove != nil {
+		rawUpdates[SettingKeyAffiliateWithdrawalAutoApprove] = strconv.FormatBool(*update.AffiliateWithdrawalAutoApprove)
 	}
 	if update.AffiliateMinWithdrawalAmount != nil {
 		dec, err := validateMinWithdrawalThreshold(*update.AffiliateMinWithdrawalAmount, "affiliate_min_withdrawal_amount")
@@ -1038,6 +1071,9 @@ func (s *SubsiteConsoleService) AdminUpdateWithdrawalConfig(
 			return nil, err
 		}
 		rawUpdates[SettingKeyAffiliateMinWithdrawalAmount] = dec.String()
+	}
+	if update.SubsiteWithdrawalAutoApprove != nil {
+		rawUpdates[SettingKeySubsiteWithdrawalAutoApprove] = strconv.FormatBool(*update.SubsiteWithdrawalAutoApprove)
 	}
 	if update.SubsiteMinWithdrawalAmount != nil {
 		dec, err := validateMinWithdrawalThreshold(*update.SubsiteMinWithdrawalAmount, "subsite_min_withdrawal_amount")

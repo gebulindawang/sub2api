@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -364,4 +365,63 @@ func TestUsageBillingRepositoryApply_DeduplicatesAgainstArchivedKey(t *testing.T
 	var balance float64
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT balance FROM users WHERE id = $1", user.ID).Scan(&balance))
 	require.InDelta(t, 98.75, balance, 0.000001)
+}
+
+func TestDashboardAggregationRepositoryCleanupDedupArchiveBoundedPostgres(t *testing.T) {
+	ctx := context.Background()
+	repo := newDashboardAggregationRepositoryWithSQL(integrationDB)
+	prefix := "archive-cleanup-" + uuid.NewString() + "-"
+	cutoff := time.Now().UTC().AddDate(0, 0, -90).Truncate(time.Microsecond)
+
+	_, err := integrationDB.ExecContext(ctx, `
+		INSERT INTO usage_billing_dedup_archive (request_id, api_key_id, request_fingerprint, created_at)
+		SELECT $1 || n::text, 10000000 + n, repeat('a', 64), $2
+		FROM generate_series(1, 12001) AS n
+	`, prefix, cutoff.Add(-time.Second))
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `
+		INSERT INTO usage_billing_dedup_archive (request_id, api_key_id, request_fingerprint, created_at)
+		VALUES ($1, 20000001, repeat('b', 64), $2), ($3, 20000002, repeat('c', 64), $4)
+	`, prefix+"at-cutoff", cutoff, prefix+"recent", cutoff.Add(time.Hour))
+	require.NoError(t, err)
+
+	more, err := repo.CleanupUsageBillingDedupArchiveBounded(ctx, cutoff, 1)
+	require.NoError(t, err)
+	require.True(t, more, "a single bounded 10,000-row pass must report remaining expired records")
+
+	var expiredRemaining int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM usage_billing_dedup_archive
+		WHERE request_id LIKE $1 AND created_at < $2
+	`, prefix+"%", cutoff).Scan(&expiredRemaining))
+	require.Greater(t, expiredRemaining, 0)
+	require.Less(t, expiredRemaining, 12001)
+
+	var wait sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			_, cleanupErr := repo.CleanupUsageBillingDedupArchiveBounded(ctx, cutoff, 2)
+			errs <- cleanupErr
+		}()
+	}
+	wait.Wait()
+	close(errs)
+	for cleanupErr := range errs {
+		require.NoError(t, cleanupErr)
+	}
+
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM usage_billing_dedup_archive
+		WHERE request_id LIKE $1 AND created_at < $2
+	`, prefix+"%", cutoff).Scan(&expiredRemaining))
+	require.Zero(t, expiredRemaining)
+	var keptBoundaryRows int
+	require.NoError(t, integrationDB.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM usage_billing_dedup_archive
+		WHERE request_id IN ($1, $2)
+	`, prefix+"at-cutoff", prefix+"recent").Scan(&keptBoundaryRows))
+	require.Equal(t, 2, keptBoundaryRows)
 }

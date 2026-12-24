@@ -747,7 +747,7 @@
                   min="5"
                   max="1440"
                   step="1"
-                  :placeholder="t('admin.accounts.upstreamBilling.followGlobalDefault')"
+                  :placeholder="probeRateIntervalPlaceholder"
                   class="w-full"
                 />
               </UFormField>
@@ -761,7 +761,7 @@
                   min="5"
                   max="1440"
                   step="1"
-                  :placeholder="t('admin.accounts.upstreamBilling.followGlobalDefault')"
+                  :placeholder="probeBalanceIntervalPlaceholder"
                   class="w-full"
                 />
               </UFormField>
@@ -941,7 +941,7 @@
                   min="5"
                   max="1440"
                   step="1"
-                  :placeholder="t('admin.accounts.upstreamBilling.followGlobalDefault')"
+                  :placeholder="probeRateIntervalPlaceholder"
                   data-testid="create-upstream-billing-probe-interval-input"
                   class="w-full"
                 />
@@ -956,7 +956,7 @@
                   min="5"
                   max="1440"
                   step="1"
-                  :placeholder="t('admin.accounts.upstreamBilling.followGlobalDefault')"
+                  :placeholder="probeBalanceIntervalPlaceholder"
                   data-testid="create-upstream-billing-probe-balance-interval-input"
                   class="w-full"
                 />
@@ -1167,7 +1167,21 @@
             @add-mapping="addModelMapping"
             @remove-mapping="removeModelMapping"
             @add-preset-mapping="addPresetMapping"
-          />
+          >
+            <template #whitelist-after>
+              <ModelWhitelistAutoSyncPanel
+                v-if="form.type === 'apikey' && formCaps.allowModelWhitelistAutoSync"
+                :enabled="modelAutoSyncEnabled"
+                :interval-hours="modelAutoSyncIntervalHours"
+                account-type="apikey"
+                :global-settings="globalModelAutoSyncSettings"
+                :has-custom-mapping="modelMappings.length > 0"
+                :persisted-enabled="false"
+                @update:enabled="handleCreateModelAutoSyncEnabledChange"
+                @update:interval-hours="handleCreateModelAutoSyncIntervalChange"
+              />
+            </template>
+          </AccountModelRestrictionSection>
         </div>
 
         <div v-if="form.platform === 'anthropic' && accountCategory === 'bedrock'" class="space-y-4">
@@ -1419,6 +1433,16 @@
             </template>
           </SettingRow>
   
+          <SettingRow
+            :label="t('admin.accounts.circuitBreakerEnabled')"
+            :hint="t('admin.accounts.circuitBreakerEnabledDesc')"
+            :on="circuitBreakerEnabled"
+          >
+            <template #control>
+              <Toggle v-model="circuitBreakerEnabled" data-testid="create-account-circuit-breaker-enabled" />
+            </template>
+          </SettingRow>
+
               <AccountTempUnschedSection
                 v-model:enabled="tempUnschedEnabled"
                 :rules="tempUnschedRules"
@@ -1445,6 +1469,7 @@
                 :show-codex-c-l-i-only="form.platform === 'openai' && accountCategory === 'oauth-based'"
                 :show-codex-request-compression="form.platform === 'openai' && accountCategory === 'oauth-based'"
                 :show-codex-fingerprint-mode="form.platform === 'openai' && accountCategory === 'oauth-based'"
+                :show-codex-video-read-bridge="form.platform === 'openai' && (form.type === 'oauth' || accountCategory === 'apikey')"
                 :show-open-a-i-compact="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
                 :show-open-a-i-multimodal="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
                 :open-a-i-endpoint-capabilities="openAIEndpointCapabilities"
@@ -1466,6 +1491,7 @@
                 v-model:codex-c-l-i-only-app-server-enabled="codexCLIOnlyAppServerEnabled"
                 v-model:codex-request-compression-enabled="codexRequestCompressionEnabled"
                 v-model:codex-fingerprint-mode="codexFingerprintMode"
+                v-model:codex-video-read-bridge-mode="codexVideoReadBridgeMode"
                 v-model:open-a-i-compact-mode="openAICompactMode"
                 v-model:open-a-i-multimodal-mode="openAIMultimodalMode"
                 v-model:open-a-i-multimodal-auto-probe-enabled="openAIMultimodalAutoProbeEnabled"
@@ -1873,6 +1899,12 @@ import AccountModelRestrictionSection from '@/components/account/sections/Accoun
 import AccountQuotaControlSection from '@/components/account/sections/AccountQuotaControlSection.vue'
 import AccountSchedulingFields from '@/components/account/sections/AccountSchedulingFields.vue'
 import AccountTempUnschedSection from '@/components/account/sections/AccountTempUnschedSection.vue'
+import ModelWhitelistAutoSyncPanel from '@/components/account/ModelWhitelistAutoSyncPanel.vue'
+import {
+  balanceAlertConfigFromCreateDefaults,
+  defaultAPIKeyAccountCreateDefaults,
+  rateGuardConfigFromCreateDefaults
+} from '@/components/account/upstreamBillingDefaults'
 import {
   DEFAULT_POOL_MODE_RETRY_COUNT,
   applyAccountQuotaLimitsExtra,
@@ -1914,8 +1946,12 @@ import { useGeminiOAuth } from '@/composables/useGeminiOAuth'
 import { useAntigravityOAuth } from '@/composables/useAntigravityOAuth'
 import { useGrokOAuth } from '@/composables/useGrokOAuth'
 import type {
+  APIKeyAccountCreateDefaults,
   Account,
+  ModelWhitelistAutoSyncSettings,
   Proxy,
+  UpstreamBillingProbeSettings,
+  UpstreamRateGuardConfig,
   AdminGroup,
   Group,
   AccountPlatform,
@@ -1924,6 +1960,7 @@ import type {
   CodexSessionImportMessage,
   OpenAICompactMode,
   OpenAIMultimodalMode,
+  OpenAIVideoReadBridgeMode,
   OpenAIResponsesMode,
   OpenAIEndpointCapability,
   UpstreamBalanceAlertConfig
@@ -2048,6 +2085,7 @@ const oauthStepTitle = computed(() => {
 // Platform-specific hints for API Key type
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
+const circuitBreakerEnabled = ref(true)
 const zeroOutputClientCancelPolicy = ref<ZeroOutputClientCancelPolicy>('')
 const relayKeepaliveEvents = ref<string[]>([])
 const upstreamVendorFingerprint = ref('')
@@ -2056,12 +2094,14 @@ const withUpstreamRequestIdHeader = <T extends Record<string, unknown> | undefin
   const policy = normalizeZeroOutputClientCancelPolicy(zeroOutputClientCancelPolicy.value)
   const keepalive = normalizeRelayKeepaliveEvents(relayKeepaliveEvents.value)
   const vendor = normalizeVendorFingerprint(upstreamVendorFingerprint.value)
-  if (!name && !policy && keepalive.length === 0 && !vendor) return extra
+  const circuitBreakerDisabled = !circuitBreakerEnabled.value
+  if (!name && !policy && keepalive.length === 0 && !vendor && !circuitBreakerDisabled) return extra
   const next: Record<string, unknown> = { ...(extra || {}) }
   if (name) next.upstream_request_id_header = name
   if (policy) next.zero_output_client_cancel_policy = policy
   if (keepalive.length > 0) next.relay_keepalive_events = keepalive
   if (vendor) next.upstream_vendor_fingerprint = vendor
+  if (circuitBreakerDisabled) next.circuit_breaker_enabled = false
   return next
 }
 
@@ -2213,10 +2253,93 @@ const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-
 const apiKeyBaseUrl = ref('https://api.anthropic.com')
 const apiKeyValue = ref('')
 const cloudflareAccountID = ref('')
+const globalCreateDefaults = ref<APIKeyAccountCreateDefaults>(defaultAPIKeyAccountCreateDefaults())
+const globalProbeSettings = ref<UpstreamBillingProbeSettings | null>(null)
+const globalModelAutoSyncSettings = ref<ModelWhitelistAutoSyncSettings | null>(null)
+const createDefaultsTouched = reactive({
+  pool: false,
+  probe: false,
+  rateSync: false,
+  balanceAlert: false,
+  modelAutoSync: false
+})
 const upstreamBillingAutoProbeEnabled = ref(true)
 const upstreamBillingRateSyncEnabled = ref(true)
 const upstreamBillingProbeIntervalInput = ref('')
 const upstreamBillingProbeBalanceIntervalInput = ref('')
+const modelAutoSyncEnabled = ref(true)
+const modelAutoSyncIntervalHours = ref<number | null>(null)
+const upstreamRateGuardConfig = ref<UpstreamRateGuardConfig>(rateGuardConfigFromCreateDefaults())
+
+const probeRateIntervalPlaceholder = computed(() => {
+  const mins = globalProbeSettings.value?.interval_minutes
+  return typeof mins === 'number' && mins >= 5
+    ? t('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes', { minutes: mins })
+    : t('admin.accounts.upstreamBilling.followGlobalDefault')
+})
+const probeBalanceIntervalPlaceholder = computed(() => {
+  const mins = globalProbeSettings.value?.balance_interval_minutes ?? globalProbeSettings.value?.interval_minutes
+  return typeof mins === 'number' && mins >= 5
+    ? t('admin.accounts.upstreamBilling.followGlobalDefaultWithMinutes', { minutes: mins })
+    : t('admin.accounts.upstreamBilling.followGlobalDefault')
+})
+
+const handleCreateModelAutoSyncEnabledChange = (val: boolean) => {
+  createDefaultsTouched.modelAutoSync = true
+  modelAutoSyncEnabled.value = val
+}
+const handleCreateModelAutoSyncIntervalChange = (val: number | null) => {
+  createDefaultsTouched.modelAutoSync = true
+  modelAutoSyncIntervalHours.value = val
+}
+
+const applyLoadedCreateDefaults = (defaults: APIKeyAccountCreateDefaults) => {
+  if (!createDefaultsTouched.pool) {
+    if (form.type === 'apikey') {
+      poolModeEnabled.value = defaults.pool_mode_enabled
+    }
+    poolModeRetryCount.value = defaults.pool_mode_retry_count
+  }
+  if (!createDefaultsTouched.probe) {
+    upstreamBillingAutoProbeEnabled.value = defaults.upstream_billing_probe_enabled
+  }
+  if (!createDefaultsTouched.rateSync) {
+    upstreamBillingRateSyncEnabled.value =
+      upstreamBillingAutoProbeEnabled.value && defaults.upstream_billing_rate_sync_enabled
+  }
+  if (!createDefaultsTouched.balanceAlert) {
+    upstreamBalanceAlertConfig.value = balanceAlertConfigFromCreateDefaults(defaults)
+  }
+  upstreamRateGuardConfig.value = rateGuardConfigFromCreateDefaults(defaults)
+}
+
+const hydrateGlobalCreateDefaults = async () => {
+  if (!formCaps.value.allowModelWhitelistAutoSync) return
+  if (typeof adminAPI.accounts.getAPIKeyAccountCreateDefaults === 'function') {
+    void Promise.resolve(adminAPI.accounts.getAPIKeyAccountCreateDefaults()).then((loaded) => {
+      if (!loaded) return
+      const merged = { ...defaultAPIKeyAccountCreateDefaults(), ...loaded }
+      globalCreateDefaults.value = merged
+      applyLoadedCreateDefaults(merged)
+    }).catch(() => {
+      // Keep built-in defaults on error.
+    })
+  }
+  if (typeof adminAPI.accounts.getUpstreamBillingProbeSettings === 'function') {
+    void Promise.resolve(adminAPI.accounts.getUpstreamBillingProbeSettings()).then((loaded) => {
+      if (loaded) globalProbeSettings.value = loaded
+    }).catch(() => {})
+  }
+  if (typeof adminAPI.accounts.getModelWhitelistAutoSyncSettings === 'function') {
+    void Promise.resolve(adminAPI.accounts.getModelWhitelistAutoSyncSettings()).then((loaded) => {
+      if (!loaded) return
+      globalModelAutoSyncSettings.value = loaded
+      if (!createDefaultsTouched.modelAutoSync) {
+        modelAutoSyncEnabled.value = loaded.default_enabled !== false
+      }
+    }).catch(() => {})
+  }
+}
 
 const parseOptionalProbeIntervalMinutes = (raw: string | number | null | undefined): { valid: boolean; value: number | null } => {
   const s = String(raw ?? '').trim()
@@ -2231,25 +2354,31 @@ const upstreamBalanceAlertConfig = ref<UpstreamBalanceAlertConfig>(defaultCreate
 const schedulingFieldsRef = ref<InstanceType<typeof AccountSchedulingFields> | null>(null)
 
 const handleUpstreamBillingRateSyncChange = (enabled: boolean) => {
+  createDefaultsTouched.rateSync = true
   upstreamBillingRateSyncEnabled.value = enabled
   if (enabled) {
+    createDefaultsTouched.probe = true
     upstreamBillingAutoProbeEnabled.value = true
   }
 }
 
 const handleUpstreamBillingAutoProbeChange = (enabled: boolean) => {
+  createDefaultsTouched.probe = true
   upstreamBillingAutoProbeEnabled.value = enabled
   if (!enabled) {
+    createDefaultsTouched.rateSync = true
     upstreamBillingRateSyncEnabled.value = false
   }
 }
 
 const handleUpstreamBalanceAlertConfigChange = (next: UpstreamBalanceAlertConfig) => {
+  createDefaultsTouched.balanceAlert = true
   const turningOn =
     (!upstreamBalanceAlertConfig.value.enabled && next.enabled) ||
     (!upstreamBalanceAlertConfig.value.auto_pause_enabled && next.auto_pause_enabled)
   upstreamBalanceAlertConfig.value = next
   if (turningOn && !upstreamBillingAutoProbeEnabled.value) {
+    createDefaultsTouched.probe = true
     upstreamBillingAutoProbeEnabled.value = true
   }
 }
@@ -2604,6 +2733,7 @@ const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+const codexVideoReadBridgeMode = ref<OpenAIVideoReadBridgeMode>('auto')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
 const webSearchEmulationMode = ref('default')
@@ -2945,7 +3075,7 @@ watch(
   () => form.type,
   (nextType, prevType) => {
     if (nextType === prevType) return
-    poolModeEnabled.value = nextType === 'apikey'
+    poolModeEnabled.value = nextType === 'apikey' ? globalCreateDefaults.value.pool_mode_enabled : false
   },
   { immediate: true }
 )
@@ -2954,9 +3084,12 @@ watch(
   isUpstreamBillingProbeSupported,
   (supported, prevSupported) => {
     if (supported && prevSupported === false) {
-      upstreamBillingAutoProbeEnabled.value = true
-      upstreamBillingRateSyncEnabled.value = true
-      upstreamBalanceAlertConfig.value = defaultCreateUpstreamBalanceAlertConfig()
+      const defaults = globalCreateDefaults.value
+      upstreamBillingAutoProbeEnabled.value = defaults.upstream_billing_probe_enabled
+      upstreamBillingRateSyncEnabled.value =
+        defaults.upstream_billing_probe_enabled && defaults.upstream_billing_rate_sync_enabled
+      upstreamBalanceAlertConfig.value = balanceAlertConfigFromCreateDefaults(defaults)
+      upstreamRateGuardConfig.value = rateGuardConfigFromCreateDefaults(defaults)
     }
   }
 )
@@ -3363,8 +3496,14 @@ const resetForm = () => {
   antigravityModelRestrictionMode.value = 'mapping'
   antigravityWhitelistModels.value = []
   loadAntigravityDefaultMappingsForForm()
-  poolModeEnabled.value = !formCaps.value.allowInteractiveOAuth
-  poolModeRetryCount.value = DEFAULT_POOL_MODE_RETRY_COUNT
+  const defaults = globalCreateDefaults.value
+  createDefaultsTouched.pool = false
+  createDefaultsTouched.probe = false
+  createDefaultsTouched.rateSync = false
+  createDefaultsTouched.balanceAlert = false
+  createDefaultsTouched.modelAutoSync = false
+  poolModeEnabled.value = !formCaps.value.allowInteractiveOAuth ? defaults.pool_mode_enabled : false
+  poolModeRetryCount.value = defaults.pool_mode_retry_count
   poolModeRetryStatusCodesInput.value = ''
   customErrorCodesEnabled.value = false
   selectedErrorCodes.value = []
@@ -3377,16 +3516,21 @@ const resetForm = () => {
   grokOAuthBaseUrl.value = ''
   interceptWarmupRequests.value = false
   autoPauseOnExpired.value = true
+  circuitBreakerEnabled.value = true
   openaiPassthroughEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
   openAILongContextBillingEnabled.value = false
   openAILongContextBillingTouched.value = false
   openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
-  upstreamBillingAutoProbeEnabled.value = true
-  upstreamBillingRateSyncEnabled.value = true
+  upstreamBillingAutoProbeEnabled.value = defaults.upstream_billing_probe_enabled
+  upstreamBillingRateSyncEnabled.value =
+    defaults.upstream_billing_probe_enabled && defaults.upstream_billing_rate_sync_enabled
   upstreamBillingProbeIntervalInput.value = ''
   upstreamBillingProbeBalanceIntervalInput.value = ''
-  upstreamBalanceAlertConfig.value = defaultCreateUpstreamBalanceAlertConfig()
+  upstreamBalanceAlertConfig.value = balanceAlertConfigFromCreateDefaults(defaults)
+  upstreamRateGuardConfig.value = rateGuardConfigFromCreateDefaults(defaults)
+  modelAutoSyncEnabled.value = globalModelAutoSyncSettings.value?.default_enabled !== false
+  modelAutoSyncIntervalHours.value = null
   openAICompactMode.value = 'auto'
   openAIMultimodalMode.value = 'auto'
   openAIMultimodalAutoProbeEnabled.value = true
@@ -3398,6 +3542,7 @@ const resetForm = () => {
   codexCLIOnlyAppServerEnabled.value = false
   codexRequestCompressionEnabled.value = false
   codexFingerprintMode.value = 'off'
+  codexVideoReadBridgeMode.value = 'auto'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
   webSearchEmulationMode.value = 'default'
@@ -3503,6 +3648,11 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
     extra.openai_multimodal_mode = openAIMultimodalMode.value
   } else {
     delete extra.openai_multimodal_mode
+  }
+  if (codexVideoReadBridgeMode.value !== 'auto') {
+    extra.codex_video_read_bridge = codexVideoReadBridgeMode.value
+  } else {
+    delete extra.codex_video_read_bridge
   }
   if (openAIMultimodalMode.value === 'auto' && !openAIMultimodalAutoProbeEnabled.value) {
     extra.openai_multimodal_auto_probe = false
@@ -3674,7 +3824,52 @@ const applyOptionalUpstreamBillingExtra = (
   nextExtra.upstream_balance_alert = validated.payload
   mutated = true
 
+  if (upstreamRateGuardConfig.value.enabled) {
+    const guardPayload: Record<string, unknown> = {
+      enabled: true,
+      mode: upstreamRateGuardConfig.value.mode,
+      auto_resume: upstreamRateGuardConfig.value.auto_resume !== false
+    }
+    if (
+      upstreamRateGuardConfig.value.max_rate_multiplier != null &&
+      Number.isFinite(upstreamRateGuardConfig.value.max_rate_multiplier) &&
+      upstreamRateGuardConfig.value.max_rate_multiplier >= 0
+    ) {
+      guardPayload.max_rate_multiplier = upstreamRateGuardConfig.value.max_rate_multiplier
+    }
+    nextExtra.upstream_rate_guard = guardPayload
+    mutated = true
+  }
+
   return { ok: true, extra: mutated ? nextExtra : extra }
+}
+
+const applyOptionalModelAutoSyncExtra = (
+  extra: Record<string, unknown> | undefined,
+  accountType: AccountType
+): Record<string, unknown> | undefined => {
+  if (accountType !== 'apikey' || !formCaps.value.allowModelWhitelistAutoSync) {
+    return extra
+  }
+  const defaultEnabled = globalModelAutoSyncSettings.value?.default_enabled !== false
+  if (modelAutoSyncEnabled.value === defaultEnabled && modelAutoSyncIntervalHours.value === null) {
+    return extra
+  }
+  const nextExtra: Record<string, unknown> = extra ? { ...extra } : {}
+  if (modelAutoSyncIntervalHours.value === null) {
+    nextExtra.model_whitelist_auto_sync = {
+      enabled: modelAutoSyncEnabled.value,
+      use_global_default_interval: true,
+      mode: 'whitelist'
+    }
+  } else {
+    nextExtra.model_whitelist_auto_sync = {
+      enabled: modelAutoSyncEnabled.value,
+      interval_hours: Math.max(1, Math.min(720, Math.trunc(modelAutoSyncIntervalHours.value))),
+      mode: 'whitelist'
+    }
+  }
+  return nextExtra
 }
 
 const handleSubmit = async () => {
@@ -3967,7 +4162,10 @@ const handleSubmit = async () => {
   form.credentials = credentials
   const extra = buildAnthropicExtra(buildOpenAIExtra())
   const billingExtraResult = applyOptionalUpstreamBillingExtra(
-    applyAPIKeyQuotaExtra(withUpstreamRequestIdHeader(extra), form.type),
+    applyOptionalModelAutoSyncExtra(
+      applyAPIKeyQuotaExtra(withUpstreamRequestIdHeader(extra), form.type),
+      form.type
+    ),
     form.platform,
     form.type
   )
@@ -4068,6 +4266,7 @@ const createAccountAndFinish = async (
   // Inject quota limits for apikey/bedrock accounts
   let finalExtra = withUpstreamRequestIdHeader(extra)
   finalExtra = applyAPIKeyQuotaExtra(finalExtra, type)
+  finalExtra = applyOptionalModelAutoSyncExtra(finalExtra, type)
   const billingExtraResult = applyOptionalUpstreamBillingExtra(finalExtra, platform, type)
   if (!billingExtraResult.ok) {
     return
@@ -5329,6 +5528,12 @@ watch(
 watch(createFormRef, (el) => { if (el) nextTick(refreshWizardSteps) })
 watch(
   () => props.show,
-  (open) => { if (open) wizardStep.value = 0 }
+  (open) => {
+    if (open) {
+      wizardStep.value = 0
+      void hydrateGlobalCreateDefaults()
+    }
+  },
+  { immediate: true }
 )
 </script>

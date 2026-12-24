@@ -1241,10 +1241,11 @@ func stashCompatUpstreamRequestBodyForProtocol(c *gin.Context, account *Account,
 		return
 	}
 	var estimatedInput int
+	reqCtx := openAIRequestContext(c)
 	if protocol == incompleteProtocolOpenAIResponses {
-		estimatedInput, _ = estimateIncompleteResponsesInput(body, models...)
+		estimatedInput, _ = estimateIncompleteResponsesInputForContext(reqCtx, body, models...)
 	} else {
-		estimatedInput = estimateRequestInputTokensForProtocol(body, protocol, models...)
+		estimatedInput = estimateRequestInputTokensForProtocolWithContext(reqCtx, body, protocol, models...)
 	}
 	upstreamModel := ""
 	for _, m := range models {
@@ -1519,6 +1520,8 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	resetTimeout()
 	defer stopTimeout()
 
+	// Leave resp.Body closing to the caller so upstream context cancellation
+	// runs before resp.Body.Close() on return (e.g. ForwardAsChatCompletions).
 	pump := streamengine.StartLinePump(streamengine.LinePumpConfig{
 		Source:     scanner,
 		CopyLines:  true,
@@ -2203,6 +2206,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	// ── With keepalive: goroutine + channel + select ──
 	pump := streamengine.StartLinePump(streamengine.LinePumpConfig{
 		Source:     scanner,
+		Closer:     resp.Body,
 		CopyLines:  true,
 		PanicError: errOpenAISSEPanic,
 		OnPanic: func(recovered any) {
@@ -2284,6 +2288,10 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				zap.String("model", originalModel),
 				zap.Duration("interval", streamInterval),
 			)
+			watch.closeBodyOnce()
+			if s.rateLimitService != nil && account != nil && !clientDisconnected && !watch.Gone() {
+				s.rateLimitService.HandleStreamTimeout(releaseCtx, account, originalModel)
+			}
 			writeInterruptionError(fmt.Errorf("stream data interval timeout"))
 			return finishIncomplete(fmt.Errorf("stream data interval timeout"))
 

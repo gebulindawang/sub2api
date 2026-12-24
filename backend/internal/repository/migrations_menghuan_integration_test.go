@@ -55,6 +55,40 @@ func menghuanMigrationFiles(t *testing.T) fstest.MapFS {
 	return files
 }
 
+func TestMenghuanMigrationPostgresPublished384PrefixHistory(t *testing.T) {
+	database := menghuanMigrationDB(t)
+	require.NoError(t, applyMigrationsFS(t.Context(), database, fstest.MapFS{}))
+
+	files := fstest.MapFS{}
+	for _, name := range []string{
+		"384_announcement_english_content.sql",
+		"384_subsite_default_rebate_mode_hybrid.sql",
+	} {
+		raw, err := migrations.FS.ReadFile(name)
+		require.NoError(t, err)
+		_, checksum, err := readMigrationSQL(migrations.FS, name)
+		require.NoError(t, err)
+		_, err = database.ExecContext(t.Context(), `
+			INSERT INTO schema_migrations(filename, checksum, applied_at)
+			VALUES ($1, $2, '2020-01-01'::timestamptz)
+		`, name, checksum)
+		require.NoError(t, err)
+		files[name] = &fstest.MapFile{Data: raw}
+	}
+
+	// These two historical files cannot execute against this fixture because it
+	// has no announcements or subsites tables. Matching filename and checksum
+	// must let an upgraded database skip both without shadowing either file.
+	require.NoError(t, applyMigrationsFS(t.Context(), database, files))
+	require.NoError(t, checkMigrationsFS(t.Context(), database, files))
+	var count int
+	require.NoError(t, database.QueryRowContext(t.Context(), `
+		SELECT count(*) FROM schema_migrations
+		WHERE filename IN ('384_announcement_english_content.sql', '384_subsite_default_rebate_mode_hybrid.sql')
+	`).Scan(&count))
+	require.Equal(t, 2, count)
+}
+
 func TestMenghuanMigrationPostgresHistoryAliases(t *testing.T) {
 	observer := renamedMigrations["495_explicit_observer_role.sql"].histories()
 	attribution := renamedMigrations["496_user_acquisition_attribution.sql"].histories()

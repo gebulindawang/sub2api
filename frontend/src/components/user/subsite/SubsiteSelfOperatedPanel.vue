@@ -594,6 +594,19 @@
           />
         </UFormField>
 
+        <UFormField
+          :label="t('subsiteAdmin.selfOperated.groups.ccsPreferredModelLabel')"
+          :description="t('subsiteAdmin.selfOperated.groups.ccsPreferredModelHint')"
+        >
+          <UInput
+            v-model="groupForm.ccs_preferred_model"
+            class="w-full font-mono"
+            maxlength="128"
+            data-testid="self-operated-group-ccs-preferred-model-input"
+            :placeholder="t('subsiteAdmin.selfOperated.groups.ccsPreferredModelPlaceholder')"
+          />
+        </UFormField>
+
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <UFormField :label="t('subsiteAdmin.selfOperated.groups.dailyLimitLabel')">
             <UInput v-model="groupForm.daily_limit_usd" type="number" min="0" step="any" class="w-full" placeholder="—" />
@@ -1176,9 +1189,12 @@ function serializeGroupVideoModelPrices(
 const groupDialogOpen = ref(false)
 const sortModalOpen = ref(false)
 const editingGroup = ref<SubsiteSelfOperatedGroup | null>(null)
+const editingGroupHasSortOrder = ref(false)
+const initialGroupSortOrderInput = ref('0')
 const groupForm = reactive({
   name: '',
   description: '',
+  ccs_preferred_model: '',
   platform: 'anthropic',
   rate_multiplier_input: '1',
   sort_order_input: '0',
@@ -1585,6 +1601,7 @@ function openCreateGroupDialog() {
   editingGroup.value = null
   groupForm.name = ''
   groupForm.description = ''
+  groupForm.ccs_preferred_model = ''
   groupForm.platform = 'anthropic'
   groupForm.rate_multiplier_input = '1'
   groupForm.sort_order_input = '0'
@@ -1603,11 +1620,14 @@ function openCreateGroupDialog() {
 
 function openEditGroupDialog(group: SubsiteSelfOperatedGroup) {
   editingGroup.value = group
+  editingGroupHasSortOrder.value = typeof group.sort_order === 'number' && Number.isFinite(group.sort_order)
+  initialGroupSortOrderInput.value = String(group.sort_order ?? 0)
   groupForm.name = group.name
   groupForm.description = group.description || ''
+  groupForm.ccs_preferred_model = group.ccs_preferred_model || ''
   groupForm.platform = group.platform
   groupForm.rate_multiplier_input = String(group.rate_multiplier)
-  groupForm.sort_order_input = String(group.sort_order ?? 0)
+  groupForm.sort_order_input = initialGroupSortOrderInput.value
   groupForm.is_exclusive = false
   groupForm.self_operated_funding_mode = group.self_operated_funding_mode || 'bonus_only'
   groupForm.daily_limit_usd = group.daily_limit_usd != null ? String(group.daily_limit_usd) : ''
@@ -1669,8 +1689,12 @@ async function handleSaveGroup() {
   }
 
   const rawSortStr = String(groupForm.sort_order_input ?? '').trim()
+  const shouldSendSortOrder =
+    !editingGroup.value ||
+    editingGroupHasSortOrder.value ||
+    rawSortStr !== initialGroupSortOrderInput.value
   const parsedSortOrder = rawSortStr === '' ? 0 : Number(rawSortStr)
-  if (!Number.isInteger(parsedSortOrder) || parsedSortOrder < 0 || parsedSortOrder > 1000000) {
+  if (shouldSendSortOrder && (!Number.isInteger(parsedSortOrder) || parsedSortOrder < 0 || parsedSortOrder > 1000000)) {
     appStore.showError(t('subsiteAdmin.pricing.sortOrder.invalidInput'))
     return
   }
@@ -1681,8 +1705,9 @@ async function handleSaveGroup() {
       await subsiteAdminAPI.updateSelfOperatedGroup(editingGroup.value.id, {
         name: groupForm.name.trim(),
         description: groupForm.description.trim(),
+        ccs_preferred_model: groupForm.ccs_preferred_model.trim(),
         rate_multiplier: rateMultiplier,
-        sort_order: parsedSortOrder,
+        ...(shouldSendSortOrder ? { sort_order: parsedSortOrder } : {}),
         is_exclusive: groupForm.is_exclusive,
         self_operated_funding_mode: groupForm.self_operated_funding_mode,
         daily_limit_usd: parseOptionalLimit(groupForm.daily_limit_usd),
@@ -1700,6 +1725,7 @@ async function handleSaveGroup() {
       await subsiteAdminAPI.createSelfOperatedGroup({
         name: groupForm.name.trim(),
         description: groupForm.description.trim(),
+        ccs_preferred_model: groupForm.ccs_preferred_model.trim(),
         platform: groupForm.platform,
         rate_multiplier: rateMultiplier,
         sort_order: parsedSortOrder,

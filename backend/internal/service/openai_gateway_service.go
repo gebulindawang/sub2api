@@ -19,6 +19,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/platform/liveattestation"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/cespare/xxhash/v2"
@@ -251,6 +252,13 @@ type OpenAIUsage struct {
 	// Anthropic passthrough/compat paths so type=6 (claude_refusal) always takes
 	// precedence over type=7 (upstream_zero_output).
 	Refusal bool `json:"-"`
+	// Per-turn service-tier metadata for multi-turn loops (e.g. server-side video_read)
+	// so each turn is priced using its own credential-resolved tier.
+	RequestedServiceTier  string `json:"-"`
+	ObservedServiceTier   string `json:"-"`
+	HasTurnServiceTier    bool   `json:"-"`
+	BillingServiceTier    string `json:"-"`
+	HasBillingServiceTier bool   `json:"-"`
 	// Track locally estimated counts separately so combined results retain the
 	// distinction between estimated and upstream-reported input.
 	estimatedInputTokens     int
@@ -269,7 +277,11 @@ type OpenAIForwardResult struct {
 	// UpstreamHeaders 是直接上游的响应头，用于按账户配置解析上游请求标识。
 	UpstreamHeaders http.Header
 	Usage           OpenAIUsage
-	Model           string // 原始模型（用于响应和日志显示）
+	// TurnUsages preserves per-turn usage slices for server-side multi-turn loops
+	// (such as video_read) so context-tier pricing evaluates each turn individually
+	// while Usage retains the client-facing aggregate totals.
+	TurnUsages []OpenAIUsage
+	Model      string // 原始模型（用于响应和日志显示）
 	// BillingModel is the model used for cost calculation.
 	// When non-empty, CalculateCost uses this instead of Model.
 	// This is set by the Anthropic Messages conversion path where
@@ -562,6 +574,12 @@ type OpenAIGatewayService struct {
 	openaiFilesMemStore                 *memOpenAIFilesCache
 	openaiFilesSpoolBudgetOnce          sync.Once
 	openaiFilesSpoolBudget              *openAIFileSpoolBudget
+	videoStageStore                     OpenAIVideoStageStore
+	videoBridgeExpander                 OpenAIVideoBridgeExpander
+	openaiVideoWorkingPoolOnce          sync.Once
+	openaiVideoWorkingPool              *openaivideo.WorkingPool
+	openaiVideoOptInCache               openAIVideoGroupOptInCache
+	openaiVideoToolSupportCache         openAIVideoToolSupportCache
 	modelAvailabilityDiagCache          modelAvailabilityDiagnosisCache
 	codexQuotaOverdraftOnce             sync.Once
 	codexQuotaOverdraft                 *CodexQuotaOverdraftCoordinator
@@ -733,15 +751,6 @@ func (s *OpenAIGatewayService) IsModelRestricted(ctx context.Context, groupID in
 		return false
 	}
 	return s.channelService.IsModelRestricted(ctx, groupID, model)
-}
-
-// ResolveChannelMappingAndRestrict 解析渠道映射。
-// 模型限制检查已移至调度阶段，restricted 始终返回 false。
-func (s *OpenAIGatewayService) ResolveChannelMappingAndRestrict(ctx context.Context, groupID *int64, model string) (ChannelMappingResult, bool) {
-	if s.channelService == nil {
-		return ChannelMappingResult{MappedModel: model}, false
-	}
-	return s.channelService.ResolveChannelMappingAndRestrict(ctx, groupID, model)
 }
 
 func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.Context, account *Account, apiKey *APIKey) bool {
@@ -1123,6 +1132,11 @@ func (s *OpenAIGatewayService) writeOpenAIWSFallbackErrorResponse(c *gin.Context
 	}
 
 	defer GuardUpstreamFinancialError(c, statusCode, []byte(upstreamMessage))()
+	var fallbackErr *openAIWSFallbackError
+	if errors.As(wsErr, &fallbackErr) && fallbackErr.Reason == "invalid_encrypted_content" &&
+		!IsUpstreamFinancialError(statusCode, []byte(upstreamMessage)) {
+		MarkOpsRequestScopedError(c, openAIUpstreamClientErrorFallbackType)
+	}
 	setOpsUpstreamError(c, statusCode, upstreamMessage, "")
 	if account != nil {
 		proxyID, proxyName := opsUpstreamWSProxyAttribution(account)

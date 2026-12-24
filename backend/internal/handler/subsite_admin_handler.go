@@ -130,6 +130,8 @@ type subsiteWalletDTO struct {
 	PendingWithdrawal   float64 `json:"pending_withdrawal"`
 	TotalEarned         float64 `json:"total_earned"`
 	TotalWithdrawn      float64 `json:"total_withdrawn"`
+	PaidWithdrawn       float64 `json:"paid_withdrawn"`
+	ClawbackDeducted    float64 `json:"clawback_deducted"`
 	DebtBalance         float64 `json:"debt_balance"`
 	OwnerBalance        float64 `json:"owner_balance"`
 }
@@ -259,6 +261,7 @@ type subsiteGroupConfigDTO struct {
 	ImageRateMultiplier            *float64   `json:"image_rate_multiplier"`
 	EffectiveImageRateMultiplier   float64    `json:"effective_image_rate_multiplier"`
 	DisabledModels                 []string   `json:"disabled_models"`
+	CCSPreferredModel              string     `json:"ccs_preferred_model"`
 	UpdatedAt                      *time.Time `json:"updated_at,omitempty"`
 }
 
@@ -552,6 +555,7 @@ func toSubsiteGroupConfigDTO(v service.SubsiteOwnerGroupView) subsiteGroupConfig
 		ImageRateMultiplier:            v.ImageRateMultiplier,
 		EffectiveImageRateMultiplier:   v.EffectiveImageRateMultiplier,
 		DisabledModels:                 disabledModels,
+		CCSPreferredModel:              v.CCSPreferredModel,
 		UpdatedAt:                      v.UpdatedAt,
 	}
 }
@@ -742,7 +746,7 @@ func (h *SubsiteAdminHandler) GetOverview(c *gin.Context) {
 	if !ok {
 		return
 	}
-	res, err := h.consoleSvc.GetOwnerOverview(c.Request.Context(), subsite)
+	res, err := h.consoleSvc.GetOwnerOverview(c.Request.Context(), subsite, c.Query("timezone"))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -766,6 +770,8 @@ func (h *SubsiteAdminHandler) GetOverview(c *gin.Context) {
 			PendingWithdrawal:   res.Wallet.PendingWithdrawal,
 			TotalEarned:         res.Wallet.TotalEarned,
 			TotalWithdrawn:      res.Wallet.TotalWithdrawn,
+			PaidWithdrawn:       res.Wallet.PaidWithdrawn,
+			ClawbackDeducted:    res.Wallet.ClawbackDeducted,
 			DebtBalance:         res.Wallet.DebtBalance,
 			OwnerBalance:        res.OwnerBalance,
 		},
@@ -1264,23 +1270,25 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 		AllowImageGeneration optionalNullableBool    `json:"allow_image_generation"`
 		ImageRateMultiplier  optionalNullableFloat64 `json:"image_rate_multiplier"`
 		DisabledModels       optionalStringSlice     `json:"disabled_models"`
+		CCSPreferredModel    *string                 `json:"ccs_preferred_model"`
 		SortOrder            *int                    `json:"sort_order"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.ErrorWithDetails(c, http.StatusBadRequest, "Invalid request parameters", "INVALID_REQUEST", nil)
 		return
 	}
-	// Display-only inline update (display_name, description, and/or hide_description):
+	// Display-only inline update (display_name, description, hide_description, and/or ccs_preferred_model):
 	// atomically update only the provided metadata columns without touching stored
 	// enabled/rate_multiplier/allow_image_generation/image_rate_multiplier/disabled_models/sort_order (prevents stale overwrites).
-	isDisplayOnly := (req.DisplayName != nil || req.Description != nil || req.HideDescription != nil) &&
+	isDisplayOnly := (req.DisplayName != nil || req.Description != nil || req.HideDescription != nil || req.CCSPreferredModel != nil) &&
 		req.RateMultiplier == nil && req.Enabled == nil && req.SortOrder == nil &&
 		!req.AllowImageGeneration.Set && !req.ImageRateMultiplier.Set && !req.DisabledModels.Set
 	if isDisplayOnly {
 		updated, err := h.consoleSvc.UpdateOwnerGroupDisplay(c.Request.Context(), subsite, groupID, service.SubsiteOwnerGroupDisplayInput{
-			DisplayName:     req.DisplayName,
-			Description:     req.Description,
-			HideDescription: req.HideDescription,
+			DisplayName:       req.DisplayName,
+			Description:       req.Description,
+			HideDescription:   req.HideDescription,
+			CCSPreferredModel: req.CCSPreferredModel,
 		})
 		if err != nil {
 			response.ErrorFrom(c, err)
@@ -1291,8 +1299,9 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 			"display_only":        true,
 			"description_updated": req.Description != nil,
 			"hide_description":    updated.HideDescription,
+			"ccs_preferred_model": updated.CCSPreferredModel,
 		}
-		if req.DisplayName != nil && req.Description == nil && req.HideDescription == nil {
+		if req.DisplayName != nil && req.Description == nil && req.HideDescription == nil && req.CCSPreferredModel == nil {
 			auditMeta["name_only"] = true
 		}
 		h.consoleSvc.RecordAuditLog(c.Request.Context(), subsite.ID, actorID, "subsite.group.update", "group", strconv.FormatInt(groupID, 10), auditMeta, ip.GetClientIP(c))
@@ -1327,6 +1336,7 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 		ImageRateMultiplier:     req.ImageRateMultiplier.Value,
 		DisabledModelsSet:       req.DisabledModels.Set,
 		DisabledModels:          req.DisabledModels.Value,
+		CCSPreferredModel:       req.CCSPreferredModel,
 		SortOrder:               sortOrder,
 	})
 	if err != nil {
@@ -1343,6 +1353,7 @@ func (h *SubsiteAdminHandler) UpdateGroup(c *gin.Context) {
 		"effective_allow_image_generation": updated.EffectiveAllowImageGeneration,
 		"image_rate_multiplier":            updated.ImageRateMultiplier,
 		"disabled_models_count":            len(updated.DisabledModels),
+		"ccs_preferred_model":              updated.CCSPreferredModel,
 	}, ip.GetClientIP(c))
 	response.Success(c, toSubsiteGroupConfigDTO(*updated))
 }
@@ -1364,6 +1375,7 @@ func (h *SubsiteAdminHandler) BatchUpdateGroups(c *gin.Context) {
 			AllowImageGeneration optionalNullableBool    `json:"allow_image_generation"`
 			ImageRateMultiplier  optionalNullableFloat64 `json:"image_rate_multiplier"`
 			DisabledModels       optionalStringSlice     `json:"disabled_models"`
+			CCSPreferredModel    *string                 `json:"ccs_preferred_model"`
 			SortOrder            int                     `json:"sort_order"`
 		} `json:"items" binding:"required"`
 	}
@@ -1387,6 +1399,7 @@ func (h *SubsiteAdminHandler) BatchUpdateGroups(c *gin.Context) {
 			ImageRateMultiplier:     it.ImageRateMultiplier.Value,
 			DisabledModelsSet:       it.DisabledModels.Set,
 			DisabledModels:          it.DisabledModels.Value,
+			CCSPreferredModel:       it.CCSPreferredModel,
 			SortOrder:               it.SortOrder,
 		})
 		groupIDs = append(groupIDs, it.GroupID)

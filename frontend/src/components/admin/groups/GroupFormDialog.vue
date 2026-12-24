@@ -137,6 +137,7 @@
           </div>
           <div
             v-if="
+              (subsiteEnabled || Boolean(editingGroup?.subsite_only) || formState.subsite_only) &&
               formState.subscription_type !== 'subscription' &&
               (mode === 'create' || !editingGroup?.is_self_operated)
             "
@@ -1353,6 +1354,33 @@
                   />
                 </UFormField>
               </div>
+              <div class="space-y-2">
+                <UFormField
+                  :label="t('admin.groups.strictMessagesValidation.label')"
+                  class="flex items-center justify-between gap-4"
+                  :ui="{ container: 'mt-0 shrink-0' }"
+                >
+                  <template #description>
+                    <span :id="`${mode}-strict-messages-validation-hint`">{{
+                      t("admin.groups.strictMessagesValidation.hint")
+                    }}</span>
+                  </template>
+                  <Toggle
+                    :data-testid="`${mode}-strict-messages-validation`"
+                    :aria-label="t('admin.groups.strictMessagesValidation.label')"
+                    :aria-describedby="`${mode}-strict-messages-validation-hint`"
+                    v-model="formState.strict_messages_validation"
+                  />
+                </UFormField>
+                <UAlert
+                  v-if="formState.strict_messages_validation"
+                  color="warning"
+                  variant="subtle"
+                  icon="i-lucide-triangle-alert"
+                  :data-testid="`${mode}-strict-messages-validation-warning`"
+                  :description="t('admin.groups.strictMessagesValidation.warning')"
+                />
+              </div>
               <div>
                 <UFormField
                   :label="t('admin.groups.redactUpstreamErrors.label')"
@@ -1752,6 +1780,7 @@ const props = defineProps<{
   show: boolean;
   submitting: boolean;
   isSimpleMode: boolean;
+  subsiteEnabled?: boolean;
   form: GroupFormState;
   editingGroup?: AdminGroup | null;
   platformOptions: SelectOptionLike[];

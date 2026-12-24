@@ -18,6 +18,7 @@ const api = vi.hoisted(() => ({
   popups: vi.fn(),
   getById: vi.fn(),
   markRead: vi.fn(),
+  markAllRead: vi.fn(),
 }))
 const groupWatchApi = vi.hoisted(() => ({
   getNotificationSummary: vi.fn(),

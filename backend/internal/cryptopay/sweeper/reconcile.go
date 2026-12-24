@@ -148,6 +148,19 @@ func (e *Executor) Reconcile(ctx context.Context, jobID int64) (*ReconcileResult
 		}
 		switch state {
 		case receiptConfirmed:
+			if meta, isForwarder, metaErr := run.resolveForwarderMetaForVerify(ctx, job.Chain, job.DerivationIndex, job.Address, true, job.AddressKind); metaErr != nil {
+				return nil, metaErr
+			} else if isForwarder {
+				sweptAmt, okLogs, reason, logErr := run.verifyForwarderReceiptLogs(ctx, pool, job, meta)
+				if logErr != nil {
+					return nil, logErr
+				}
+				if !okLogs {
+					return run.finishReconcile(ctx, job, out, "manual_review", reason,
+						ReconcileObserved, "confirmed forwarder sweep missing verified transfer to treasury; manual review required")
+				}
+				applyForwarderSweptAmount(job, sweptAmt)
+			}
 			return run.finishReconcile(ctx, job, out, "swept", "",
 				ReconcileConfirmed, "token transfer confirmed on chain")
 		case receiptReverted:
@@ -246,6 +259,25 @@ func (e *Executor) observeReleased(ctx context.Context, pool *rpc.Pool, job *swe
 			return nil, err
 		}
 		if state == receiptConfirmed && job.SweepHash != "" {
+			if !isSolanaChain(job.Chain) {
+				meta, isForwarder, metaErr := e.resolveForwarderMetaForVerify(ctx, job.Chain, job.DerivationIndex, job.Address, true, job.AddressKind)
+				if metaErr != nil {
+					return nil, metaErr
+				}
+				if isForwarder {
+					sweptAmt, okLogs, reason, logErr := e.verifyForwarderReceiptLogs(ctx, pool, job, meta)
+					if logErr != nil {
+						return nil, logErr
+					}
+					if !okLogs {
+						out.Action = ReconcileObserved
+						out.Status = job.Status
+						out.Message = reason
+						return out, nil
+					}
+					applyForwarderSweptAmount(job, sweptAmt)
+				}
+			}
 			res, finErr := e.finishReconcile(ctx, job, out, "swept", "",
 				ReconcileConfirmed, "released token transfer confirmed on chain")
 			if finErr == nil && isSolanaChain(job.Chain) && e.onSolanaSwept != nil && strings.TrimSpace(job.Address) != "" {
@@ -279,9 +311,7 @@ func (e *Executor) reconcileSolanaSweep(ctx context.Context, pool *rpc.Pool, job
 	case receiptConfirmed:
 		return confirmSwept("solana sweep transaction finalized on chain")
 	case receiptReverted:
-		return e.finishReconcile(ctx, job, out, "failed",
-			"stale pending released: solana transaction failed on-chain",
-			ReconcileReleased, "solana sweep transaction failed on chain; address released for a new plan")
+		return e.reconcileSolanaRevertedSweep(ctx, job, out)
 	case receiptWaiting:
 		return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction is not finalized yet")
 	}
@@ -308,9 +338,7 @@ func (e *Executor) reconcileSolanaSweep(ctx context.Context, pool *rpc.Pool, job
 			case receiptConfirmed:
 				return confirmSwept("solana sweep transaction finalized on chain")
 			case receiptReverted:
-				return e.finishReconcile(ctx, job, out, "failed",
-					"stale pending released: solana transaction failed on-chain",
-					ReconcileReleased, "solana sweep transaction failed on chain; address released for a new plan")
+				return e.reconcileSolanaRevertedSweep(ctx, job, out)
 			case receiptWaiting:
 				return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction is not finalized yet")
 			case receiptAbsent:
@@ -321,6 +349,23 @@ func (e *Executor) reconcileSolanaSweep(ctx context.Context, pool *rpc.Pool, job
 		}
 	}
 	return e.retainUnconfirmed(ctx, job, out, false, "solana sweep transaction has no finalized status yet")
+}
+
+func (e *Executor) reconcileSolanaRevertedSweep(ctx context.Context, job *sweepJob, out *ReconcileResult) (*ReconcileResult, error) {
+	entry, err := e.handleSolanaRevertedSweep(ctx, job)
+	if err != nil {
+		return nil, err
+	}
+	if entry.Status == "manual_review" {
+		out.Action = ReconcileObserved
+		out.Status = "manual_review"
+		out.Message = entry.Error
+		return out, nil
+	}
+	out.Action = ReconcileReleased
+	out.Status = entry.Status
+	out.Message = "solana sweep transaction failed on chain; address released for a new plan"
+	return out, nil
 }
 
 // retainUnconfirmed never releases an address merely because one RPC cannot

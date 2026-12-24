@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/addresses"
+	"github.com/Wei-Shaw/sub2api/internal/cryptopay/forwarder"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/ledger"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/nativeprice"
 	"github.com/Wei-Shaw/sub2api/internal/cryptopay/notify"
@@ -326,8 +327,9 @@ type Service struct {
 	// configured endpoint changes, so its 60s cache survives scan passes and
 	// manual confirmations share the same observations.
 	nativePrice *nativeprice.Provider
-	// usdtRate caches the OKX C2C lowest-10 USDT/CNY average for 10 minutes.
-	// Reused across config reloads unless okx_c2c_price_url changes.
+	// usdtRate caches the Binance + OKX C2C USDT/CNY average for 10 minutes.
+	// Reused across config reloads unless okx_c2c_price_url or
+	// binance_c2c_price_url changes.
 	usdtRate *usdtrate.Provider
 
 	// configCancel/configDone own the independent config watcher across reloads.
@@ -336,19 +338,23 @@ type Service struct {
 	closed       bool
 	// maintCancel stops the pool top-up / scheduled sweep loop.
 	maintCancel     context.CancelFunc
+	maintDone       chan struct{}
 	securityCancel  context.CancelFunc
 	discoveryCancel context.CancelFunc
-	// nativeCancel stops the address-based native-coin poller. It is separate
+	discoveryDone   chan struct{}
+	// nativeCancel/nativeDone own the address-based native-coin poller. It is separate
 	// from the block worker loop because its cadence is a per-address polling
 	// interval, not the chain scan interval.
 	nativeCancel context.CancelFunc
+	nativeDone   chan struct{}
 	// hotResolver caches the derived gas-wallet address across reloads so the
 	// hot-wallet poll does not audit a derivation row per tick.
 	hotResolver *hotAddressResolver
 	// nativeGuardAt throttles the disabled-channel native outflow guard.
-	nativeGuardMu  sync.Mutex
-	nativeGuardAt  time.Time
-	securityPaused atomic.Bool
+	nativeGuardMu      sync.Mutex
+	nativeGuardAt      time.Time
+	securityPaused     atomic.Bool
+	forwarderValidator atomic.Pointer[forwarderValidatorSnapshot]
 	// push delivers operator alerts (unmatched deposits). Optional.
 	// Keep notification delivery independent of configuration publication.
 	pushMu sync.RWMutex
@@ -379,6 +385,9 @@ type Service struct {
 	// instant a deposit credits so balance reads never wait for a TTL expiry.
 	onUserCreditedMu sync.RWMutex
 	onUserCredited   func(userID int64)
+	// forwarderSigner holds the optional gas-only CREATE2 operator ECDSA signer
+	// loaded strictly from CRYPTO_FORWARDER_OPERATOR_KEY (independent of Shamir vault).
+	forwarderSigner *forwarder.OperatorSigner
 }
 
 // SetOnUserCredited registers an optional non-blocking hook fired whenever a
@@ -450,9 +459,11 @@ func NewService(
 		s.depositNetworkStatus = newDepositNetworkMonitor(redisNetworkStatusStore{rdb: opt.StatusRedis.WithTimeout(depositNetworkIOTimeout)}, time.Now)
 	}
 	s.wallet.EnableSecurityMonitoring()
+	s.wallet.SetForwarderAddressValidator(s.validateForwarderAddress)
 	s.hotResolver = &hotAddressResolver{svc: s}
 	if addressSvc != nil {
 		addressSvc.SetSecurityGuards(s.checkWalletActivity, s.validateWalletAssignment)
+		addressSvc.SetForwarderProvider(s.forwarderPoolSpec)
 	}
 	s.reload(context.Background())
 	s.startConfigPoller(context.Background(), 15*time.Second)
@@ -574,9 +585,17 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	s.mu.RLock()
 	existingUSDTRate := s.usdtRate
 	s.mu.RUnlock()
+	okxEndpoint := strings.TrimSpace(cfg.OKXC2CPriceURL)
+	if okxEndpoint == "" {
+		okxEndpoint = usdtrate.DefaultOKXC2CURL
+	}
+	binanceEndpoint := strings.TrimSpace(cfg.BinanceC2CPriceURL)
+	if binanceEndpoint == "" {
+		binanceEndpoint = usdtrate.DefaultBinanceC2CURL
+	}
 	usdtRateProvider := existingUSDTRate
-	if usdtRateProvider == nil || usdtRateProvider.Endpoint() != cfg.OKXC2CPriceURL {
-		usdtRateProvider = usdtrate.New(cfg.OKXC2CPriceURL)
+	if usdtRateProvider == nil || usdtRateProvider.Endpoint() != okxEndpoint || usdtRateProvider.BinanceEndpoint() != binanceEndpoint {
+		usdtRateProvider = usdtrate.NewDual(okxEndpoint, binanceEndpoint)
 	}
 	s.mu.Lock()
 	if s.closed {
@@ -596,13 +615,22 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	s.solanaWorker = nil
 	oldAutoGas := s.autoGas
 	s.autoGas = nil
-	discoveryCancel, nativeCancel, maintCancel := s.discoveryCancel, s.nativeCancel, s.maintCancel
-	s.discoveryCancel, s.nativeCancel, s.maintCancel = nil, nil, nil
+	discoveryCancel, discoveryDone := s.discoveryCancel, s.discoveryDone
+	nativeCancel, nativeDone := s.nativeCancel, s.nativeDone
+	maintCancel, maintDone := s.maintCancel, s.maintDone
+	s.discoveryCancel, s.discoveryDone = nil, nil
+	s.nativeCancel, s.nativeDone = nil, nil
+	s.maintCancel, s.maintDone = nil, nil
 	s.reloadFailed = true // An interrupted replacement must retry the same config.
 	s.mu.Unlock()
 	for _, cancel := range []context.CancelFunc{discoveryCancel, nativeCancel, maintCancel} {
 		if cancel != nil {
 			cancel()
+		}
+	}
+	for _, done := range []chan struct{}{discoveryDone, nativeDone, maintDone} {
+		if done != nil {
+			<-done
 		}
 	}
 	if oldWorker != nil {
@@ -625,6 +653,7 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	s.config = cfg
 	s.configFingerprint = fingerprint
 	s.configCheckedAt = time.Now()
+	s.initForwarderSignerLocked(cfg)
 	s.sharedDrainChains = drainChains
 	s.invalidateSharedAddrCache("")
 	// Only a proven security lock suppresses retries; an unavailable or
@@ -862,8 +891,13 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 
 	if cryptoWorkersAllowed() {
 		maintCtx, maintCancel := context.WithCancel(context.Background())
+		maintDone := make(chan struct{})
 		s.maintCancel = maintCancel
-		go s.maintenance(maintCtx)
+		s.maintDone = maintDone
+		go func() {
+			defer close(maintDone)
+			s.maintenance(maintCtx)
+		}()
 	}
 	if !hdEnabled {
 		s.planner = nil
@@ -938,6 +972,9 @@ func (s *Service) applyConfigLocked(ctx context.Context, cfg CryptoConfig, finge
 	s.executor.SetOnSolanaSwept(func(address string) {
 		s.invalidateSolanaAddressSnapshot(address)
 	})
+	fwdRT := s.buildForwarderRuntimeLocked(cfg)
+	s.planner.SetForwarder(fwdRT)
+	s.executor.SetForwarder(fwdRT)
 	if cryptoWorkersAllowed() && cfg.AutoGasOnDepositOn() {
 		disp := newAutoGasDispatcher(s, autoGasWorkerCount)
 		disp.Start(context.Background())
@@ -1113,18 +1150,28 @@ func (s *Service) maintenance(ctx context.Context) {
 func (s *Service) runScheduledSweep(ctx context.Context) (summary *sweeper.Summary, err error, paused bool) {
 	s.sweepMu.Lock()
 	defer s.sweepMu.Unlock()
-	// A data-key vault only sweeps automatically when the operator
-	// explicitly stored the sealed automatic-sweep share.
+	// A data-key vault only sweeps legacy HD EOA / Solana automatically when the
+	// operator explicitly stored the sealed automatic-sweep share. When CREATE2
+	// forwarder mode is active with a configured operator key, forwarder sweeps
+	// still run 24/7 even while Shamir Share B remains locked.
+	forwarderOnly := false
 	if s.wallet != nil {
 		if locked, lockErr := s.wallet.SignerLocked(ctx); lockErr == nil && locked {
 			if unsealErr := s.wallet.UnlockAutoSigner(ctx); unsealErr != nil {
-				slog.Warn("[cryptopay] scheduled sweep paused: signer locked and no automatic share", "error", unsealErr)
-				return nil, nil, true
+				if !s.forwarderSweepAvailable() {
+					slog.Warn("[cryptopay] scheduled sweep paused: signer locked and no automatic share", "error", unsealErr)
+					return nil, nil, true
+				}
+				forwarderOnly = true
+				slog.Info("[cryptopay] scheduled sweep running in forwarder-only mode (Shamir signer locked)")
+			} else {
+				defer s.wallet.LockSigner()
 			}
+		} else {
+			defer s.wallet.LockSigner()
 		}
-		defer s.wallet.LockSigner()
 	}
-	summary, err = s.runSweepLocked(ctx, false, false, nil, "")
+	summary, err = s.runSweepLockedWithMode(ctx, false, false, nil, "", forwarderOnly, nil)
 	if err == nil {
 		s.topUpAddressPoolIfUnlocked(ctx)
 	}
@@ -1195,6 +1242,7 @@ func (s *Service) Config() CryptoConfig {
 	cfg.SweepMinPerAddress = maps.Clone(cfg.SweepMinPerAddress)
 	cfg.GasTopUp = maps.Clone(cfg.GasTopUp)
 	cfg.SharedAddress = cloneSharedAddressConfig(cfg.SharedAddress)
+	cfg.EVMForwarder = cloneEVMForwarderConfig(cfg.EVMForwarder)
 	return cfg
 }
 
@@ -1441,6 +1489,10 @@ func (s *Service) runSweepLocked(ctx context.Context, dryRun, manual bool, chain
 }
 
 func (s *Service) runSweepLockedWithProgress(ctx context.Context, dryRun, manual bool, chains []string, share string, onProgress func(SweepRunProgress)) (summary *sweeper.Summary, err error) {
+	return s.runSweepLockedWithMode(ctx, dryRun, manual, chains, share, false, onProgress)
+}
+
+func (s *Service) runSweepLockedWithMode(ctx context.Context, dryRun, manual bool, chains []string, share string, forceForwarderOnly bool, onProgress func(SweepRunProgress)) (summary *sweeper.Summary, err error) {
 	if !dryRun {
 		// Notify on the common result path: manual runs, scheduled sweeps and
 		// resumption of already-signed jobs must report the same failures.
@@ -1470,10 +1522,17 @@ func (s *Service) runSweepLockedWithProgress(ctx context.Context, dryRun, manual
 	}
 	// A data-key vault stays sealed until a recovery share is presented. The
 	// cleanup clears the reconstructed key and cached seeds when the run ends.
-	if !dryRun && s.wallet != nil {
+	// When CREATE2 forwarder mode is active and no recovery share is supplied,
+	// forwarder sweeps proceed in forwarder-only mode without touching Share B.
+	forwarderOnly := forceForwarderOnly
+	if !dryRun && s.wallet != nil && !forwarderOnly {
 		cleanup, unsealErr := s.unsealForRun(ctx, manual, share)
 		if unsealErr != nil {
-			return nil, unsealErr
+			if errors.Is(unsealErr, wallet.ErrSignerShareRequired) && strings.TrimSpace(share) == "" && s.forwarderSweepAvailable() {
+				forwarderOnly = true
+			} else {
+				return nil, unsealErr
+			}
 		}
 		if cleanup != nil {
 			defer cleanup()
@@ -1485,9 +1544,12 @@ func (s *Service) runSweepLockedWithProgress(ctx context.Context, dryRun, manual
 	if exec == nil {
 		return nil, fmt.Errorf("cryptopay is disabled")
 	}
+	if forwarderOnly {
+		exec = exec.WithForwarderOnly()
+	}
 	// One run at a time: the manual trigger and the scheduler would
 	// otherwise both read the same balances and double-send.
-	if !dryRun && s.wallet != nil {
+	if !dryRun && s.wallet != nil && !forwarderOnly {
 		authorized, revoke, err := s.wallet.AuthorizeSweep(ctx)
 		if err != nil {
 			return nil, err
@@ -1584,6 +1646,9 @@ func (s *Service) startSweepAsync(dryRun bool, chains []string, share string) (*
 			if s.wallet != nil {
 				unsealCleanup, unsealErr := s.unsealForRun(preflightCtx, true, share)
 				if unsealErr != nil {
+					if errors.Is(unsealErr, wallet.ErrSignerShareRequired) && strings.TrimSpace(share) == "" && s.forwarderSweepAvailable() {
+						return nil
+					}
 					return unsealErr
 				}
 				cleanup = unsealCleanup
@@ -2046,21 +2111,25 @@ const OKXC2CRateCacheTTLSeconds = int(usdtrate.CacheTTL / time.Second)
 // CreditRatePreview summarizes the active or previewed USDT conversion rate
 // for the admin panel.
 type CreditRatePreview struct {
-	Mode            string   `json:"mode"`
-	ConfiguredMode  string   `json:"configured_mode"`
-	CustomRate      float64  `json:"custom_rate"`
-	BonusPercent    float64  `json:"bonus_percent"`
-	BaseRate        *float64 `json:"base_rate,omitempty"`
-	EffectiveRate   *float64 `json:"effective_rate,omitempty"`
-	Source          string   `json:"source,omitempty"`
-	Cached          bool     `json:"cached"`
-	CacheTTLSeconds int      `json:"cache_ttl_seconds"`
-	ObservedAt      string   `json:"observed_at,omitempty"`
-	ExpiresAt       string   `json:"expires_at,omitempty"`
-	SampleCount     int      `json:"sample_count,omitempty"`
-	TotalOrders     int      `json:"total_orders,omitempty"`
-	SamplePrices    []string `json:"sample_prices,omitempty"`
-	Error           string   `json:"error,omitempty"`
+	Mode               string   `json:"mode"`
+	ConfiguredMode     string   `json:"configured_mode"`
+	CustomRate         float64  `json:"custom_rate"`
+	BonusPercent       float64  `json:"bonus_percent"`
+	BaseRate           *float64 `json:"base_rate,omitempty"`
+	EffectiveRate      *float64 `json:"effective_rate,omitempty"`
+	OKXRate            *float64 `json:"okx_rate,omitempty"`
+	BinanceRate        *float64 `json:"binance_rate,omitempty"`
+	OKXSampleCount     int      `json:"okx_sample_count,omitempty"`
+	BinanceSampleCount int      `json:"binance_sample_count,omitempty"`
+	Source             string   `json:"source,omitempty"`
+	Cached             bool     `json:"cached"`
+	CacheTTLSeconds    int      `json:"cache_ttl_seconds"`
+	ObservedAt         string   `json:"observed_at,omitempty"`
+	ExpiresAt          string   `json:"expires_at,omitempty"`
+	SampleCount        int      `json:"sample_count,omitempty"`
+	TotalOrders        int      `json:"total_orders,omitempty"`
+	SamplePrices       []string `json:"sample_prices,omitempty"`
+	Error              string   `json:"error,omitempty"`
 }
 
 type ledgerCreditRateAdapter struct {
@@ -2116,27 +2185,35 @@ func (s *Service) liveUSDTRateProvider(cfg CryptoConfig) *usdtrate.Provider {
 	if s == nil {
 		return nil
 	}
-	endpoint := strings.TrimSpace(cfg.OKXC2CPriceURL)
-	if endpoint == "" {
-		endpoint = usdtrate.DefaultOKXC2CURL
+	okxEndpoint := strings.TrimSpace(cfg.OKXC2CPriceURL)
+	if okxEndpoint == "" {
+		okxEndpoint = usdtrate.DefaultOKXC2CURL
+	}
+	binanceEndpoint := strings.TrimSpace(cfg.BinanceC2CPriceURL)
+	if binanceEndpoint == "" {
+		binanceEndpoint = usdtrate.DefaultBinanceC2CURL
 	}
 	s.mu.RLock()
 	p := s.usdtRate
 	s.mu.RUnlock()
-	if p != nil && p.Endpoint() == endpoint {
+	if p != nil && p.Endpoint() == okxEndpoint && p.BinanceEndpoint() == binanceEndpoint {
 		return p
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.usdtRate != nil && s.usdtRate.Endpoint() == endpoint {
+	if s.usdtRate != nil && s.usdtRate.Endpoint() == okxEndpoint && s.usdtRate.BinanceEndpoint() == binanceEndpoint {
 		return s.usdtRate
 	}
-	currentEndpoint := strings.TrimSpace(s.config.OKXC2CPriceURL)
-	if currentEndpoint == "" {
-		currentEndpoint = usdtrate.DefaultOKXC2CURL
+	currentOKX := strings.TrimSpace(s.config.OKXC2CPriceURL)
+	if currentOKX == "" {
+		currentOKX = usdtrate.DefaultOKXC2CURL
 	}
-	provider := usdtrate.New(endpoint)
-	if endpoint == currentEndpoint {
+	currentBinance := strings.TrimSpace(s.config.BinanceC2CPriceURL)
+	if currentBinance == "" {
+		currentBinance = usdtrate.DefaultBinanceC2CURL
+	}
+	provider := usdtrate.NewDual(okxEndpoint, binanceEndpoint)
+	if okxEndpoint == currentOKX && binanceEndpoint == currentBinance {
 		s.usdtRate = provider
 	}
 	return provider
@@ -2218,6 +2295,18 @@ func (s *Service) CreditRatePreview(parent context.Context, modeOverride string,
 			preview.EffectiveRate = &effectiveVal
 		}
 	}
+	if quote.OKXRate != nil {
+		if v := roundDisplayRate(*quote.OKXRate); v > 0 {
+			preview.OKXRate = &v
+		}
+	}
+	if quote.BinanceRate != nil {
+		if v := roundDisplayRate(*quote.BinanceRate); v > 0 {
+			preview.BinanceRate = &v
+		}
+	}
+	preview.OKXSampleCount = quote.OKXSampleCount
+	preview.BinanceSampleCount = quote.BinanceSampleCount
 	preview.Cached = quote.Cached
 	if !quote.At.IsZero() {
 		preview.ObservedAt = quote.At.UTC().Format(time.RFC3339)

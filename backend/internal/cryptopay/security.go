@@ -985,18 +985,24 @@ func (s *Service) Close() {
 		<-configDone
 	}
 	s.mu.Lock()
-	if s.discoveryCancel != nil {
-		s.discoveryCancel()
-		s.discoveryCancel = nil
+	discoveryCancel := s.discoveryCancel
+	s.discoveryCancel = nil
+	discoveryDone := s.discoveryDone
+	s.discoveryDone = nil
+	if discoveryCancel != nil {
+		discoveryCancel()
 	}
 	if s.securityCancel != nil {
 		s.securityCancel()
 		s.securityCancel = nil
 	}
-	s.stopNativePollerLocked()
-	if s.maintCancel != nil {
-		s.maintCancel()
-		s.maintCancel = nil
+	nativeDone := s.stopNativePollerLocked()
+	maintCancel := s.maintCancel
+	s.maintCancel = nil
+	maintDone := s.maintDone
+	s.maintDone = nil
+	if maintCancel != nil {
+		maintCancel()
 	}
 	w := s.worker
 	s.worker = nil
@@ -1004,7 +1010,19 @@ func (s *Service) Close() {
 	s.solanaWorker = nil
 	autoGas := s.autoGas
 	s.autoGas = nil
+	fwdSigner := s.forwarderSigner
+	s.forwarderSigner = nil
 	s.mu.Unlock()
+	// Wait for background loops only after releasing s.mu so loops that take
+	// s.mu.RLock (e.g. refreshAutomaticRPC) cannot deadlock shutdown.
+	for _, done := range []chan struct{}{discoveryDone, nativeDone, maintDone} {
+		if done != nil {
+			<-done
+		}
+	}
+	if fwdSigner != nil {
+		fwdSigner.Close()
+	}
 	if autoGas != nil {
 		autoGas.Stop()
 	}

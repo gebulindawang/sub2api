@@ -346,9 +346,20 @@
           <!-- Status -->
           <template #cell-status="{ row }">
             <div class="space-y-1">
-              <UBadge :color="withdrawalStatusColor(row.status)" variant="subtle" size="sm">
-                {{ statusLabel(row.status) }}
-              </UBadge>
+              <div class="flex flex-wrap items-center gap-1">
+                <UBadge :color="withdrawalStatusColor(row.status)" variant="subtle" size="sm">
+                  {{ statusLabel(row.status) }}
+                </UBadge>
+                <UBadge
+                  v-if="isAutoApprovedItem(row)"
+                  color="info"
+                  variant="outline"
+                  size="xs"
+                  :data-testid="`admin-withdrawal-auto-approved-tag-${row.id}`"
+                >
+                  {{ t('admin.subsites.withdrawals.modal.reviewedBySystemAuto') }}
+                </UBadge>
+              </div>
               <div v-if="row.status === 'paid' && row.paid_at" class="text-[11px] tabular-nums text-muted">
                 {{ formatPayoutDateTime(row.paid_at) }}
               </div>
@@ -468,6 +479,15 @@
                 </button>
                 <UBadge :color="withdrawalStatusColor(activeWithdrawal.status)" variant="subtle" size="sm">
                   {{ statusLabel(activeWithdrawal.status) }}
+                </UBadge>
+                <UBadge
+                  v-if="isAutoApprovedItem(activeWithdrawal)"
+                  color="info"
+                  variant="outline"
+                  size="xs"
+                  data-testid="admin-withdrawal-modal-auto-approved-badge"
+                >
+                  {{ t('admin.subsites.withdrawals.modal.reviewedBySystemAuto') }}
                 </UBadge>
               </div>
               <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted">
@@ -613,7 +633,8 @@
                     v-else-if="qrObjectUrl"
                     :src="qrObjectUrl"
                     :alt="t('admin.subsites.withdrawals.modal.alipayQrAlt')"
-                    class="size-44 rounded-lg object-contain"
+                    class="size-44 select-auto rounded-lg object-contain"
+                    :style="{ WebkitTouchCallout: 'default' }"
                     data-testid="admin-withdrawal-qr-img"
                   />
                   <div
@@ -657,9 +678,11 @@
                       size="xs"
                       color="neutral"
                       variant="outline"
-                      icon="i-lucide-download"
+                      :icon="isIosDevice ? 'i-lucide-share' : 'i-lucide-download'"
                       class="shrink-0"
-                      :label="t('admin.subsites.withdrawals.actions.downloadQr')"
+                      :label="isIosDevice
+                        ? t('admin.subsites.withdrawals.actions.saveQr')
+                        : t('admin.subsites.withdrawals.actions.downloadQr')"
                       data-testid="admin-withdrawal-qr-download"
                       @click="downloadActiveQr"
                     />
@@ -688,6 +711,13 @@
 
                   <p class="text-[11px] leading-relaxed text-muted">
                     {{ t('admin.subsites.withdrawals.modal.alipayScanHint') }}
+                  </p>
+                  <p
+                    v-if="isIosDevice"
+                    class="text-[11px] leading-relaxed text-primary"
+                    data-testid="admin-withdrawal-ios-qr-hint"
+                  >
+                    {{ t('admin.subsites.withdrawals.modal.alipaySaveIosHint') }}
                   </p>
                 </div>
               </div>
@@ -882,10 +912,13 @@
               </div>
 
               <dl class="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                <div v-if="activeWithdrawal.reviewed_at || activeWithdrawal.reviewed_by">
+                <div v-if="activeWithdrawal.reviewed_at || activeWithdrawal.reviewed_by || activeWithdrawal.status === 'approved'">
                   <dt class="text-muted">{{ t('admin.subsites.withdrawals.modal.reviewedBy') }}</dt>
-                  <dd class="mt-0.5 font-medium text-highlighted wrap-anywhere">
-                    {{ activeWithdrawal.reviewed_by_email || (activeWithdrawal.reviewed_by ? `#${activeWithdrawal.reviewed_by}` : '—') }}
+                  <dd
+                    class="mt-0.5 font-medium text-highlighted wrap-anywhere"
+                    data-testid="admin-withdrawal-audit-reviewed-by"
+                  >
+                    {{ reviewedByDisplay }}
                   </dd>
                 </div>
                 <div v-if="activeWithdrawal.reviewed_at">
@@ -982,12 +1015,15 @@ import PayoutMethodCell from '@/components/payout/PayoutMethodCell.vue'
 import type { Column } from '@/components/common/types'
 import { useAppStore } from '@/stores'
 import { useAuthStore } from '@/stores/auth'
+import { isIOSLike, writeClipboardText } from '@/composables/useClipboard'
 import { isStepUpCancelled } from '@/utils/stepUpErrors'
 import {
+  extractPayoutErrorCode,
   extractPayoutErrorMessage,
   formatExactUsd,
   formatPayoutDateTime,
   formatUsd,
+  normalizePayoutErrorCode,
   type UiBadgeColor,
 } from '@/utils/payoutFormat'
 import {
@@ -1083,8 +1119,10 @@ const actionForm = reactive({
 
 // Authenticated QR blob state
 const qrObjectUrl = ref('')
+const qrBlob = ref<Blob | null>(null)
 const qrLoading = ref(false)
 const qrError = ref('')
+const isIosDevice = computed(() => isIOSLike())
 let qrLoadToken = 0
 
 function isAffiliateItem(row: Pick<AdminWithdrawalItem, 'source_type' | 'subsite_id'> | null | undefined): boolean {
@@ -1199,10 +1237,30 @@ const canActOnActive = computed(() => {
 const showAuditTrail = computed(() => {
   const target = activeWithdrawal.value
   if (!target) return false
-  if (target.status === 'paid' || target.status === 'rejected' || target.status === 'cancelled') {
+  if (
+    target.status === 'paid' ||
+    target.status === 'rejected' ||
+    target.status === 'cancelled' ||
+    target.status === 'approved'
+  ) {
     return true
   }
   return Boolean(target.reviewed_at || target.admin_note || target.payout_reference)
+})
+
+function isAutoApprovedItem(row: AdminWithdrawalItem | null | undefined): boolean {
+  return Boolean(row && row.status === 'approved' && row.reviewed_by == null)
+}
+
+const reviewedByDisplay = computed(() => {
+  const target = activeWithdrawal.value
+  if (!target) return '—'
+  if (target.reviewed_by_email) return target.reviewed_by_email
+  if (target.reviewed_by != null && target.reviewed_by > 0) return `#${target.reviewed_by}`
+  if (target.status === 'approved' || target.reviewed_at) {
+    return t('admin.subsites.withdrawals.modal.reviewedBySystemAuto')
+  }
+  return '—'
 })
 
 const modalTitle = computed(() => {
@@ -1232,11 +1290,17 @@ const rejectWarningText = computed(() =>
 )
 
 const actionModeDescription = computed(() => {
-  const affiliate = isAffiliateItem(activeWithdrawal.value)
+  const target = activeWithdrawal.value
+  const affiliate = isAffiliateItem(target)
   if (actionMode.value === 'approve_only') {
     return affiliate
       ? t('admin.subsites.withdrawals.modal.modeApproveOnlyDescAffiliate')
       : t('admin.subsites.withdrawals.modal.modeApproveOnlyDesc')
+  }
+  if (target && target.reviewed_by == null) {
+    return affiliate
+      ? t('admin.subsites.withdrawals.modal.modePayAutoApprovedDescAffiliate')
+      : t('admin.subsites.withdrawals.modal.modePayAutoApprovedDesc')
   }
   return affiliate
     ? t('admin.subsites.withdrawals.modal.modePayApprovedDescAffiliate')
@@ -1293,50 +1357,21 @@ function parsePositiveId(rawValue: string): number | undefined {
   return Number.isSafeInteger(num) && num > 0 ? num : undefined
 }
 
-function fallbackCopyText(text: string): boolean {
-  if (typeof document === 'undefined' || !document.body) return false
-  const textarea = document.createElement('textarea')
-  textarea.value = text
-  textarea.setAttribute('readonly', '')
-  textarea.style.position = 'fixed'
-  textarea.style.opacity = '0'
-  document.body.appendChild(textarea)
-  textarea.select()
-  let copied = false
-  try {
-    copied = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
-  } catch {
-    copied = false
-  } finally {
-    document.body.removeChild(textarea)
-  }
-  return copied
-}
-
 async function copyText(text: string | undefined, key: string) {
   const value = (text || '').trim()
   if (!value) return
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value)
-    } else if (!fallbackCopyText(value)) {
-      throw new Error('clipboard unavailable')
-    }
-    copiedKey.value = key
-    appStore.showSuccess(t('admin.subsites.withdrawals.actions.copied'))
-    if (copyResetTimer) clearTimeout(copyResetTimer)
-    copyResetTimer = setTimeout(() => {
-      copiedKey.value = ''
-      copyResetTimer = null
-    }, 1800)
-  } catch {
-    if (fallbackCopyText(value)) {
-      copiedKey.value = key
-      appStore.showSuccess(t('admin.subsites.withdrawals.actions.copied'))
-      return
-    }
+  const ok = await writeClipboardText(value)
+  if (!ok) {
     appStore.showError(t('common.copyFailed'))
+    return
   }
+  copiedKey.value = key
+  appStore.showSuccess(t('admin.subsites.withdrawals.actions.copied'))
+  if (copyResetTimer) clearTimeout(copyResetTimer)
+  copyResetTimer = setTimeout(() => {
+    copiedKey.value = ''
+    copyResetTimer = null
+  }, 1800)
 }
 
 function revokeQrObjectUrl() {
@@ -1344,6 +1379,7 @@ function revokeQrObjectUrl() {
     URL.revokeObjectURL(qrObjectUrl.value)
   }
   qrObjectUrl.value = ''
+  qrBlob.value = null
 }
 
 async function loadWithdrawalQr(item: AdminWithdrawalItem) {
@@ -1362,9 +1398,11 @@ async function loadWithdrawalQr(item: AdminWithdrawalItem) {
   try {
     const blob = await adminWithdrawalsAPI.fetchWithdrawalAlipayQRBlob(item.id)
     if (token !== qrLoadToken) return
+    qrBlob.value = blob
     if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       qrObjectUrl.value = URL.createObjectURL(blob)
     } else {
+      qrBlob.value = null
       qrError.value = t('admin.subsites.withdrawals.modal.alipayQrLoadError')
     }
   } catch {
@@ -1377,12 +1415,43 @@ async function loadWithdrawalQr(item: AdminWithdrawalItem) {
   }
 }
 
-function downloadActiveQr() {
+async function downloadActiveQr() {
   if (!qrObjectUrl.value || !activeWithdrawal.value || typeof document === 'undefined') return
-  const ext = extensionForMime(activeWithdrawal.value.snapshot_alipay_qr_mime)
+  const ext = extensionForMime(activeWithdrawal.value.snapshot_alipay_qr_mime || qrBlob.value?.type)
+  const safeBase = (activeWithdrawal.value.request_no || 'alipay-qr').replace(/[^A-Za-z0-9._-]/g, '_')
+  const fileName = `${safeBase}.${ext}`
+  const mime = qrBlob.value?.type || activeWithdrawal.value.snapshot_alipay_qr_mime || 'image/png'
+
+  if (isIOSLike()) {
+    const file =
+      qrBlob.value && typeof File === 'function'
+        ? new File([qrBlob.value], fileName, { type: mime })
+        : null
+    if (
+      file &&
+      typeof navigator !== 'undefined' &&
+      typeof navigator.share === 'function' &&
+      typeof navigator.canShare === 'function' &&
+      navigator.canShare({ files: [file] })
+    ) {
+      try {
+        await navigator.share({ files: [file], title: fileName })
+        return
+      } catch (error) {
+        if ((error as { name?: string } | null)?.name === 'AbortError') {
+          return
+        }
+        appStore.showError(t('admin.subsites.withdrawals.modal.alipaySaveIosFallbackHint'))
+        return
+      }
+    }
+    appStore.showError(t('admin.subsites.withdrawals.modal.alipaySaveIosFallbackHint'))
+    return
+  }
+
   const link = document.createElement('a')
   link.href = qrObjectUrl.value
-  link.download = `${activeWithdrawal.value.request_no || 'alipay-qr'}.${ext}`
+  link.download = fileName
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
@@ -1586,7 +1655,12 @@ async function handleSubmitAction() {
     await loadWithdrawals()
   } catch (error) {
     if (isStepUpCancelled(error)) return
-    appStore.showError(extractPayoutErrorMessage(error, t('common.unknownError'), t))
+    const normalizedCode = normalizePayoutErrorCode(extractPayoutErrorCode(error))
+    if (normalizedCode === 'WITHDRAWAL_DEBT_EXISTS' && (actionMode.value === 'pay' || actionMode.value === 'approve_only')) {
+      appStore.showError(t('admin.subsites.withdrawals.modal.debtBlockedError'))
+    } else {
+      appStore.showError(extractPayoutErrorMessage(error, t('common.unknownError'), t))
+    }
     if (actionMode.value === 'pay' || actionMode.value === 'approve_only') {
       void loadWithdrawals()
     }

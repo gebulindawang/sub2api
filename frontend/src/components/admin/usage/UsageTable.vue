@@ -156,20 +156,24 @@
 
         <template #cell-endpoint="{ row }">
           <div class="max-w-[320px] space-y-1 text-xs">
-            <div class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.inbound') }}:</span>
-              <span class="ml-1">{{ row.inbound_endpoint?.trim() || '-' }}</span>
+            <div class="flex items-center gap-1 whitespace-nowrap text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.inbound') }}:</span>
+              <span class="max-w-[200px] truncate whitespace-nowrap" :title="row.inbound_endpoint?.trim() || undefined">{{ row.inbound_endpoint?.trim() || '-' }}</span>
             </div>
-            <div v-if="showUpstreamEndpoint" class="wrap-anywhere text-toned">
-              <span class="font-medium text-muted">{{ t('usage.upstream') }}:</span>
-              <span class="ml-1">{{ row.upstream_endpoint?.trim() || '-' }}</span>
+            <div v-if="showUpstreamEndpoint" class="flex items-center gap-1 whitespace-nowrap text-toned">
+              <span class="shrink-0 whitespace-nowrap font-medium text-muted">{{ t('usage.upstream') }}:</span>
+              <span class="max-w-[200px] truncate whitespace-nowrap" :title="row.upstream_endpoint?.trim() || undefined">{{ row.upstream_endpoint?.trim() || '-' }}</span>
             </div>
           </div>
         </template>
 
         <template #cell-group="{ row }">
-          <span v-if="displayGroup(row)?.name || row.group_id" class="inline-flex items-center rounded-sm px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200">
-            {{ displayGroup(row)?.name || `#${row.group_id}` }}
+          <span
+            v-if="displayGroup(row)?.name || row.group_id"
+            class="inline-flex max-w-[160px] items-center whitespace-nowrap rounded-sm px-2 py-0.5 text-xs font-medium bg-indigo-100 text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200"
+            :title="displayGroup(row)?.name || `#${row.group_id}`"
+          >
+            <span class="truncate whitespace-nowrap">{{ displayGroup(row)?.name || `#${row.group_id}` }}</span>
           </span>
           <span v-else class="text-sm text-dimmed">{{ row.inflight ? t('usage.inflightGroupPending') : '-' }}</span>
         </template>
@@ -322,30 +326,23 @@
 
         <template #cell-cost="{ row }">
           <div class="text-sm tabular-nums">
-            <div class="flex items-center gap-1.5">
+            <div v-if="shouldShowInlineServiceTier(row) || row.long_context_billing_applied || !row.inflight" class="mb-0.5 flex items-center gap-1">
               <span
-                v-if="row.inflight"
-                class="inline-flex items-center rounded-sm px-1.5 py-px text-[11px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
-                :title="(row.actual_cost ?? 0) > 0 ? t('usage.inflightReservedHint') : t('usage.inflightRunningHint')"
-              >{{ t('usage.inflightRunning') }}</span>
-              <span v-if="!row.inflight || (row.actual_cost ?? 0) > 0" class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+                v-if="shouldShowInlineServiceTier(row)"
+                data-testid="usage-service-tier-badge"
+                class="inline-flex items-center gap-1 rounded px-1.5 py-px text-[10px] leading-tight font-medium whitespace-nowrap"
+                :class="serviceTierBadgeClass(row.service_tier)"
+                :title="t('usage.serviceTier')"
+              >{{ getUsageServiceTierLabel(row.service_tier, t) }}</span>
               <span
                 v-if="row.long_context_billing_applied"
                 data-testid="long-context-billing-marker"
-                class="inline-flex items-center rounded-sm px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+                class="inline-flex items-center rounded px-1 py-px text-[10px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
               >x2</span>
-              <div
-                v-if="row.inflight"
-                class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-amber-100 dark:bg-amber-500/20"
-                :title="t('usage.inflightReservedHint')"
-                :aria-label="t('usage.inflightReservedHint')"
-              >
-                <Icon name="infoCircle" size="xs" class="text-amber-600 dark:text-amber-300" />
-              </div>
               <!-- Cost Detail Tooltip -->
               <div
-                v-else
-                class="group relative"
+                v-if="!row.inflight"
+                class="group relative shrink-0"
                 @mouseenter="showTooltip($event, row)"
                 @mouseleave="hideTooltip"
                 @click.stop="showTooltip($event, row)"
@@ -354,6 +351,33 @@
                   <Icon name="infoCircle" size="xs" class="text-dimmed group-hover:text-blue-500 dark:group-hover:text-blue-400" />
                 </div>
               </div>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <span
+                v-if="row.inflight"
+                class="inline-flex items-center rounded-sm px-1.5 py-px text-[11px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
+                :title="(row.actual_cost ?? 0) > 0 ? t('usage.inflightReservedHint') : t('usage.inflightRunningHint')"
+              >{{ t('usage.inflightRunning') }}</span>
+              <span v-if="!row.inflight || (row.actual_cost ?? 0) > 0" class="inline-flex items-baseline gap-1 whitespace-nowrap">
+                <span class="text-[11px] text-dimmed">{{ t('usage.actualCost') }}</span>
+                <span class="font-semibold text-emerald-600 dark:text-emerald-400">${{ row.actual_cost?.toFixed(8) || '0.00000000' }}</span>
+              </span>
+              <div
+                v-if="row.inflight"
+                class="flex h-4 w-4 cursor-help items-center justify-center rounded-full bg-amber-100 dark:bg-amber-500/20"
+                :title="t('usage.inflightReservedHint')"
+                :aria-label="t('usage.inflightReservedHint')"
+              >
+                <Icon name="infoCircle" size="xs" class="text-amber-600 dark:text-amber-300" />
+              </div>
+            </div>
+            <div
+              v-if="showOriginalCostSubline(row)"
+              data-testid="usage-inline-original-cost"
+              class="mt-0.5 flex items-baseline gap-1 whitespace-nowrap text-[11px] text-dimmed"
+            >
+              <span>{{ t('usage.standardCost') }}</span>
+              <span>${{ getInlineOriginalCost(row)!.toFixed(8) }}</span>
             </div>
             <div v-if="showAccountBilling && row.account_rate_multiplier != null" class="mt-0.5 text-[11px] text-orange-500 dark:text-orange-400">
               A ${{ accountBilled(row).toFixed(8) }}
@@ -724,11 +748,20 @@
           </div>
           <div
             v-if="ownerCostLabel && typeof tooltipData?.owner_cost === 'number'"
-            class="flex items-center justify-between gap-6 border-t border-default pt-1.5"
+            class="border-t border-default pt-1.5"
             data-testid="usage-tooltip-owner-cost"
           >
-            <span class="text-muted">{{ ownerCostLabel }}</span>
-            <span class="font-semibold text-orange-500 dark:text-orange-400">${{ tooltipData.owner_cost.toFixed(8) }}</span>
+            <div class="flex items-center justify-between gap-6">
+              <span class="text-muted">{{ ownerCostLabel }}</span>
+              <span class="font-semibold text-orange-500 dark:text-orange-400">${{ tooltipData.owner_cost.toFixed(8) }}</span>
+            </div>
+            <div
+              v-if="hasSelfOperatedOwnerCostMismatch(tooltipData)"
+              data-testid="usage-tooltip-owner-cost-hint"
+              class="mt-0.5 text-[10px] leading-tight text-dimmed"
+            >
+              {{ t('usage.ownerCostStatsPricingHint') }}
+            </div>
           </div>
           <!-- Account billing (separated from user billing)；上游成本和账号计费一样只给管理端看（用户端传 showAccountBilling=false） -->
           <template v-if="showAccountBilling">
@@ -739,7 +772,18 @@
               </div>
               <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.upstreamCostHint') }}</div>
             </div>
-            <div class="flex items-center justify-between gap-6" :class="tooltipTierPricing ? '' : 'border-t border-default pt-1.5'">
+            <div
+              v-if="hasDistinctAccountStatsBase(tooltipData)"
+              data-testid="usage-account-stats-base"
+              :class="tooltipTierPricing ? '' : 'border-t border-default pt-1.5'"
+            >
+              <div class="flex items-center justify-between gap-6">
+                <span class="text-muted">{{ t('usage.accountStatsBase') }}</span>
+                <span class="font-medium text-highlighted">${{ tooltipData!.account_stats_cost!.toFixed(8) }}</span>
+              </div>
+              <div class="mt-0.5 text-[10px] leading-tight text-dimmed">{{ t('usage.accountStatsBaseHint') }}</div>
+            </div>
+            <div class="flex items-center justify-between gap-6" :class="tooltipTierPricing || hasDistinctAccountStatsBase(tooltipData) ? '' : 'border-t border-default pt-1.5'">
               <span class="text-muted">{{ t('usage.accountMultiplier') }}</span>
               <span class="font-semibold text-primary">{{ formatMultiplier(tooltipData?.account_rate_multiplier ?? 1) }}x</span>
             </div>
@@ -808,6 +852,7 @@ import {
   getUsageServiceTierLabel,
   getUsageStandardCostParts,
   getUsageTierPricing,
+  normalizeUsageServiceTier,
   type UsageCostParts,
 } from '@/utils/usageServiceTier'
 import { resolveUsageRequestType } from '@/utils/usageRequestType'
@@ -854,6 +899,30 @@ function accountBilled(row: { total_cost?: number | null; account_stats_cost?: n
   return Number.isNaN(result) ? 0 : result
 }
 
+function isZeroOutputWaivedRow(row: AdminUsageLog | null): boolean {
+  if (!row) return false
+  return ((row.diag_flags ?? 0) & DIAG_FLAG.ZERO_OUTPUT_WAIVED) !== 0
+}
+
+function hasDistinctAccountStatsBase(row: AdminUsageLog | null): boolean {
+  if (!row || row.account_stats_cost == null) return false
+  if ((row.total_cost ?? 0) <= 0 || isZeroOutputWaivedRow(row) || isIndependentToolUsage(row)) {
+    return false
+  }
+  return Math.abs(row.account_stats_cost - (row.total_cost ?? 0)) > 1e-12
+}
+
+function hasSelfOperatedOwnerCostMismatch(row: AdminUsageLog | null): boolean {
+  if (!row || !row.is_self_operated || typeof row.owner_cost !== 'number' || row.account_rate_multiplier == null) {
+    return false
+  }
+  if ((row.total_cost ?? 0) <= 0 || isZeroOutputWaivedRow(row) || isIndependentToolUsage(row)) {
+    return false
+  }
+  const expectedFromTotal = (row.total_cost ?? 0) * row.account_rate_multiplier
+  return Math.abs(row.owner_cost - expectedFromTotal) > 1e-7
+}
+
 function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
   if (!row) return false
   const endpoint = row.inbound_endpoint?.trim() || row.upstream_endpoint?.trim()
@@ -861,6 +930,45 @@ function isIndependentToolUsage(row: AdminUsageLog | null): boolean {
     row.rate_multiplier === 1 &&
     row.input_tokens === 0 && row.output_tokens === 0 &&
     row.cache_creation_tokens === 0 && row.cache_read_tokens === 0
+}
+
+function shouldShowInlineServiceTier(row: AdminUsageLog): boolean {
+  if (isIndependentToolUsage(row)) return false
+  if (row.inflight && !normalizeUsageServiceTier(row.service_tier)) return false
+  if (isImageUsage(row) && !normalizeUsageServiceTier(row.service_tier)) return false
+  return true
+}
+
+function serviceTierBadgeClass(serviceTier?: string | null): string {
+  const tier = normalizeUsageServiceTier(serviceTier)
+  if (tier === 'priority') {
+    return 'bg-sky-50 text-sky-700 ring-1 ring-inset ring-sky-200/80 dark:bg-sky-500/15 dark:text-sky-300 dark:ring-sky-500/30'
+  }
+  if (tier === 'ultrafast') {
+    return 'bg-violet-50 text-violet-700 ring-1 ring-inset ring-violet-200/80 dark:bg-violet-500/15 dark:text-violet-300 dark:ring-violet-500/30'
+  }
+  if (tier === 'flex') {
+    return 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30'
+  }
+  return 'bg-elevated text-toned ring-1 ring-inset ring-default'
+}
+
+// Fast / UltraFast rows use standardPrice so user views never leak upstream tier prices.
+function getInlineOriginalCost(row: AdminUsageLog): number | null {
+  if (row.inflight || isIndependentToolUsage(row)) return null
+  const tierPricing = getUsageTierPricing(row)
+  if (tierPricing) return tierPricing.standardPrice
+  if (typeof row.total_cost === 'number' && Number.isFinite(row.total_cost)) {
+    return row.total_cost
+  }
+  return null
+}
+
+function showOriginalCostSubline(row: AdminUsageLog): boolean {
+  const original = getInlineOriginalCost(row)
+  if (original === null) return false
+  const actual = typeof row.actual_cost === 'number' && Number.isFinite(row.actual_cost) ? row.actual_cost : 0
+  return Math.abs(original - actual) >= 1e-8
 }
 
 function isExcludedZeroOutputRow(row: AdminUsageLog): boolean {

@@ -446,6 +446,7 @@ export interface SystemSettings {
   affiliate_rebate_per_invitee_cap: number;
   affiliate_admin_recharge_enabled: boolean;
   affiliate_withdrawal_enabled?: boolean;
+  affiliate_withdrawal_auto_approve?: boolean;
   affiliate_min_withdrawal_amount?: number;
   default_concurrency: number;
   default_user_rpm_limit: number;
@@ -720,6 +721,8 @@ export interface SystemSettings {
   payment_cancel_rate_limit_window_mode: string;
   payment_alipay_force_qrcode?: boolean;
   payment_alipay_mobile_precreate_deep_link?: boolean;
+  payment_auto_refund_enabled?: boolean;
+  payment_auto_refund_max_amount?: number;
   invoice_enabled?: boolean;
   invoice_api_base_url?: string;
   invoice_api_key_configured?: boolean;
@@ -727,6 +730,8 @@ export interface SystemSettings {
   invoice_cny_to_balance_rate?: number;
   invoice_default_item?: string;
   invoice_min_amount_cny?: number;
+  invoice_auto_approve_enabled?: boolean;
+  invoice_auto_approve_max_amount_cny?: number;
   invoice_webhook_url?: string;
   invoice_webhook_secret_configured?: boolean;
   payment_visible_method_alipay_source?: string;
@@ -768,6 +773,9 @@ export interface SystemSettings {
   balance_low_notify_enabled: boolean;
   balance_low_notify_threshold: number;
   balance_low_notify_recharge_url: string;
+  balance_low_notify_cooldown_minutes?: number;
+  balance_low_notify_runway_enabled?: boolean;
+  balance_low_notify_runway_tiers?: string;
   subscription_expiry_notify_enabled: boolean;
   account_quota_notify_enabled: boolean;
   account_quota_notify_emails: NotifyEmailEntry[];
@@ -841,6 +849,7 @@ export interface UpdateSettingsRequest {
   affiliate_rebate_per_invitee_cap?: number;
   affiliate_admin_recharge_enabled?: boolean;
   affiliate_withdrawal_enabled?: boolean;
+  affiliate_withdrawal_auto_approve?: boolean;
   affiliate_min_withdrawal_amount?: number;
   default_concurrency?: number;
   default_user_rpm_limit?: number;
@@ -1090,6 +1099,8 @@ export interface UpdateSettingsRequest {
   payment_cancel_rate_limit_window_mode?: string;
   payment_alipay_force_qrcode?: boolean;
   payment_alipay_mobile_precreate_deep_link?: boolean;
+  payment_auto_refund_enabled?: boolean;
+  payment_auto_refund_max_amount?: number;
   invoice_enabled?: boolean;
   invoice_api_base_url?: string;
   invoice_api_key?: string;
@@ -1098,6 +1109,8 @@ export interface UpdateSettingsRequest {
   invoice_cny_to_balance_rate?: number;
   invoice_default_item?: string;
   invoice_min_amount_cny?: number;
+  invoice_auto_approve_enabled?: boolean;
+  invoice_auto_approve_max_amount_cny?: number;
   invoice_webhook_secret?: string;
   payment_visible_method_alipay_source?: string;
   payment_visible_method_wxpay_source?: string;
@@ -1126,6 +1139,9 @@ export interface UpdateSettingsRequest {
   balance_low_notify_enabled?: boolean;
   balance_low_notify_threshold?: number;
   balance_low_notify_recharge_url?: string;
+  balance_low_notify_cooldown_minutes?: number;
+  balance_low_notify_runway_enabled?: boolean;
+  balance_low_notify_runway_tiers?: string;
   subscription_expiry_notify_enabled?: boolean;
   account_quota_notify_enabled?: boolean;
   account_quota_notify_emails?: NotifyEmailEntry[];

@@ -17,6 +17,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
@@ -177,6 +178,29 @@ const (
 	// supports both /v1/files and native /v1/responses (used for video uploads and
 	// server-side video_read execution:"server").
 	OpenAIEndpointCapabilityFilesResponses OpenAIEndpointCapability = "files_responses"
+	// OpenAIEndpointCapabilityCodexVideoRead requires either a direct OpenAI OAuth
+	// credential with chatgpt_account_id (excluding PAT, Agent Identity, passthrough,
+	// and shadow accounts) or an OpenAI API-key account that explicitly opted into
+	// codex_video_read_bridge (true / force_on) and supports /v1/responses.
+	OpenAIEndpointCapabilityCodexVideoRead OpenAIEndpointCapability = "codex_video_read"
+)
+
+const (
+	// CodexVideoReadBridgeExtraKey is the canonical account.extra key for per-account
+	// OpenAI server-side video_read bridge overrides ("auto" / "force_on" / "force_off"
+	// or legacy boolean true / false).
+	CodexVideoReadBridgeExtraKey = "codex_video_read_bridge"
+	// CodexVideoReadBridgeLegacyExtraKey is the legacy boolean alias for
+	// CodexVideoReadBridgeExtraKey.
+	CodexVideoReadBridgeLegacyExtraKey = "codex_video_read_bridge_enabled"
+	// OpenAIVideoReadBridgeModeExtraKey selects per-account video_read execution mode:
+	// "auto" (default), "local_ffmpeg", "upstream_relay", or "oauth_mcp".
+	OpenAIVideoReadBridgeModeExtraKey = "video_read_bridge_mode"
+
+	OpenAIVideoReadBridgeModeAuto          = "auto"
+	OpenAIVideoReadBridgeModeLocalFFmpeg   = "local_ffmpeg"
+	OpenAIVideoReadBridgeModeUpstreamRelay = "upstream_relay"
+	OpenAIVideoReadBridgeModeOAuthMCP      = "oauth_mcp"
 )
 
 const openAIEndpointCapabilitiesCredentialKey = "openai_capabilities"
@@ -1417,6 +1441,47 @@ func (a *Account) IsCustomErrorCodesEnabled() bool {
 	return false
 }
 
+// AccountExtraKeyCircuitBreakerEnabled stores the per-account toggle for
+// automatic upstream error-rate circuit breaking. Absent/nil means enabled (default).
+const AccountExtraKeyCircuitBreakerEnabled = "circuit_breaker_enabled"
+
+// IsCircuitBreakerEnabled reports whether automatic circuit breaking is enabled
+// for this account. Defaults to true when not explicitly set to false.
+func (a *Account) IsCircuitBreakerEnabled() bool {
+	if a == nil || a.Extra == nil {
+		return true
+	}
+	raw, exists := a.Extra[AccountExtraKeyCircuitBreakerEnabled]
+	if !exists || raw == nil {
+		return true
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return true
+	}
+	return enabled
+}
+
+// ValidateAccountCircuitBreakerExtra validates optional extra["circuit_breaker_enabled"].
+// Explicit nil is normalized by removing the key (falling back to default enabled).
+func ValidateAccountCircuitBreakerExtra(extra map[string]any) error {
+	if extra == nil {
+		return nil
+	}
+	raw, exists := extra[AccountExtraKeyCircuitBreakerEnabled]
+	if !exists {
+		return nil
+	}
+	if raw == nil {
+		delete(extra, AccountExtraKeyCircuitBreakerEnabled)
+		return nil
+	}
+	if _, ok := raw.(bool); !ok {
+		return infraerrors.BadRequest("INVALID_CIRCUIT_BREAKER_ENABLED", "circuit_breaker_enabled must be a boolean")
+	}
+	return nil
+}
+
 // IsRelayAPIKeyAccount reports whether this account is an API key that points at
 // a relay or aggregator (a custom base_url) rather than the vendor's own API.
 //
@@ -2336,6 +2401,40 @@ func (a *Account) SupportsOpenAIEndpointCapability(capability OpenAIEndpointCapa
 		if a.Platform != PlatformOpenAI || a.Type != AccountTypeAPIKey || a.IsCopilotSDKEnabled() || !openai_compat.ShouldUseResponsesAPI(a.Extra) {
 			return false
 		}
+	case OpenAIEndpointCapabilityCodexVideoRead:
+		if a.Platform != PlatformOpenAI || a.IsShadow() {
+			return false
+		}
+		if override := a.CodexVideoReadBridgeOverride(); override != nil && !*override {
+			return false
+		}
+		mode := a.OpenAIVideoReadBridgeMode()
+		if mode == OpenAIVideoReadBridgeModeLocalFFmpeg {
+			return false
+		}
+		switch a.Type {
+		case AccountTypeOAuth:
+			if mode == OpenAIVideoReadBridgeModeUpstreamRelay {
+				return false
+			}
+			if a.IsOpenAIPersonalAccessToken() ||
+				a.IsOpenAIAgentIdentity() ||
+				a.IsOpenAIPassthroughEnabled() ||
+				strings.TrimSpace(a.GetChatGPTAccountID()) == "" {
+				return false
+			}
+		case AccountTypeAPIKey:
+			if mode == OpenAIVideoReadBridgeModeOAuthMCP {
+				return false
+			}
+			override := a.CodexVideoReadBridgeOverride()
+			if override == nil || !*override || a.IsCopilotSDKEnabled() || !openai_compat.ShouldUseResponsesAPI(a.Extra) {
+				return false
+			}
+		default:
+			return false
+		}
+		capability = OpenAIEndpointCapabilityChatCompletions
 	default:
 		return false
 	}

@@ -1,71 +1,78 @@
 <template>
   <AppLayout>
     <div class="admin-usage-workbench">
-      <AdminPageHeader :title="t('admin.usage.title')" :description="t('admin.usage.description')">
-        <template #actions>
+      <AdminPageHeader :title="t('admin.usage.title')" :description="t('admin.usage.description')" />
+      <UsageSpendHero
+        :stats="usageStats"
+        :trend-data="trendData"
+        :start-date="startDate"
+        :end-date="endDate"
+        :granularity="granularity"
+        :trend-loading="showChartsLoading"
+      >
+        <template #controls>
           <div class="usage-range-controls">
             <div class="usage-control-cluster">
-              <span class="text-sm font-medium text-default">{{ t('admin.dashboard.timeRange') }}:</span>
+              <span class="text-xs font-medium text-muted">{{ t('admin.dashboard.timeRange') }}</span>
               <DateRangePicker
                 ref="rangeToolbarRef"
                 include-time
-                trigger-class="max-sm:h-10 max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
+                trigger-class="h-9 rounded-xl max-sm:h-10 max-sm:justify-start max-sm:text-sm max-sm:ring-accented max-sm:[&>span]:flex-1 max-sm:[&>span]:text-left"
                 v-model:start-date="startDate"
                 v-model:end-date="endDate"
                 @change="onDateRangeChange($event, 'toolbar')"
               />
             </div>
             <div class="usage-control-cluster">
-              <span class="text-sm font-medium text-default">{{ t('admin.dashboard.granularity') }}:</span>
-              <div class="w-36">
-                <Select v-model="granularity" :options="granularityOptions" @change="onGranularityChange" />
+              <span class="text-xs font-medium text-muted">{{ t('admin.dashboard.granularity') }}</span>
+              <div class="w-32">
+                <Select v-model="granularity" :options="granularityOptions" @change="() => loadChartData()" />
               </div>
             </div>
           </div>
         </template>
-      </AdminPageHeader>
-      <section class="usage-summary-strip">
-        <ReportStatus data-testid="usage-stats-status" :failed="statsFailed" :loading="endpointStatsLoading" :stale="!!usageStats" @retry="loadStats(true)" />
-        <UsageStatsCards v-if="usageStats" :stats="usageStats" />
-      </section>
+      </UsageSpendHero>
       <!-- Charts Section -->
       <section class="usage-analysis-workspace">
         <div class="usage-chart-grid">
           <div class="min-w-0">
             <ReportStatus data-testid="usage-model-status" :failed="modelsFailed" :loading="modelStatsLoading" :stale="hasModels" @retry="loadModelStats(modelDistributionSource, true, true)" />
-            <ModelDistributionChart
-              v-model:source="modelDistributionSource"
-              v-model:metric="modelDistributionMetric"
-              :model-stats="requestedModelStats"
-              :upstream-model-stats="upstreamModelStats"
-              :mapping-model-stats="mappingModelStats"
-              :loading="showModelStatsLoading"
-              :model-stats-error="modelsFailed"
-              :show-source-toggle="true"
-              :show-metric-toggle="true"
-              :start-date="startDate"
-              :end-date="endDate"
-              :filters="breakdownFilters"
-              :enable-breakdown="!isObserver"
-            />
+          <ModelDistributionChart
+            layout="table"
+            v-model:source="modelDistributionSource"
+            v-model:metric="modelDistributionMetric"
+            :model-stats="requestedModelStats"
+            :upstream-model-stats="upstreamModelStats"
+            :mapping-model-stats="mappingModelStats"
+            :loading="showModelStatsLoading"
+            :model-stats-error="modelsFailed"
+            :show-source-toggle="true"
+            :show-metric-toggle="true"
+            :start-date="startDate"
+            :end-date="endDate"
+            :filters="breakdownFilters"
+            :enable-breakdown="!isObserver"
+          />
           </div>
-          <div class="min-w-0">
-            <ReportStatus data-testid="usage-charts-status" :failed="chartsFailed" :loading="chartsLoading" :stale="hasLoadedChartsOnce" @retry="loadChartData(true)" />
-            <GroupDistributionChart
-              v-if="!chartsFailed || hasLoadedChartsOnce"
-              v-model:metric="groupDistributionMetric"
-              :group-stats="groupStats"
-              :loading="showChartsLoading"
-              :show-metric-toggle="true"
-              :start-date="startDate"
-              :end-date="endDate"
-              :filters="breakdownFilters"
-              :enable-breakdown="!isObserver"
-            />
-          </div>
+          <GroupDistributionChart
+            v-if="!chartsFailed || hasLoadedChartsOnce"
+            layout="table"
+            v-model:metric="groupDistributionMetric"
+            :group-stats="groupStats"
+            :loading="showChartsLoading"
+            :show-metric-toggle="true"
+            :start-date="startDate"
+            :end-date="endDate"
+            :filters="breakdownFilters"
+            :enable-breakdown="!isObserver"
+          />
         </div>
         <div class="usage-chart-grid">
-          <EndpointDistributionChart v-if="usageStats || endpointStatsLoading"
+          <div class="min-w-0">
+            <ReportStatus data-testid="usage-charts-status" :failed="chartsFailed" :loading="chartsLoading" :stale="hasLoadedChartsOnce" @retry="loadChartData(true)" />
+          <EndpointDistributionChart
+            v-if="usageStats || endpointStatsLoading"
+            layout="table"
             v-model:source="endpointDistributionSource"
             v-model:metric="endpointDistributionMetric"
             :endpoint-stats="inboundEndpointStats"
@@ -80,8 +87,13 @@
             :filters="breakdownFilters"
             :enable-breakdown="!isObserver"
           />
+          </div>
           <TokenUsageTrend v-if="!chartsFailed || hasLoadedChartsOnce" :trend-data="trendData" :loading="showChartsLoading" />
         </div>
+      </section>
+      <section class="usage-summary-strip">
+        <ReportStatus data-testid="usage-stats-status" :failed="statsFailed" :loading="endpointStatsLoading" :stale="!!usageStats" @retry="loadStats(true)" />
+        <UsageStatsCards v-if="usageStats" :stats="usageStats" />
       </section>
       <!-- 明细区：tab 栏 + 筛选 + 内容收进同一张卡片，消除割裂感 -->
       <section class="card usage-detail-workspace rounded-xl">
@@ -321,6 +333,7 @@ import { listErrorLogs } from '@/api/admin/ops'
 import type { OpsErrorLog } from '@/api/admin/ops'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/components/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
+import UsageSpendHero from '@/components/charts/UsageSpendHero.vue'
 import Icon from '@/components/icons/Icon.vue'
 import AdminPageHeader from '@/components/admin/page/AdminPageHeader.vue'
 import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, EndpointStat, AdminUser } from '@/types'; import type { AdminUsageStatsResponse, AdminUsageQueryParams, CreateAdminUsageExportRequest } from '@/api/admin/usage'
@@ -493,6 +506,10 @@ const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
   const daysDiff = Math.ceil((endTime - startTime) / (1000 * 60 * 60 * 24))
   return daysDiff <= 1 ? 'hour' : 'day'
 }
+const getLast24HoursRangeDates = () => {
+  const range = lastDayRange()
+  return { start: range.start, end: range.end }
+}
 const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
 const isDefaultDateRange = ref(true)
 const buildInitialFilters = (): AdminUsageQueryParams => ({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, native_compaction_v2: null, billing_type: null, start_date: startDate.value, end_date: endDate.value })
@@ -623,6 +640,8 @@ const onDateRangeChange = (range: { startDate: string; endDate: string; preset: 
   isDefaultDateRange.value = false
   startDate.value = range.startDate
   endDate.value = range.endDate
+  usageFiltersRef.value?.syncCommittedRange?.(range.startDate, range.endDate, range.preset)
+  rangeToolbarRef.value?.syncCommittedRange?.(range.startDate, range.endDate, range.preset)
   // 时间范围是独立的即时控件（页头也有同款），切换即生效；草稿只同步日期，不影响其它未提交的草稿条件。
   filters.value = {
     ...filters.value,
@@ -859,6 +878,7 @@ const loadModelStats = async (source: ModelDistributionSource, force = false, re
       native_compaction_v2: filters.value.native_compaction_v2,
       billing_type: filters.value.billing_type,
       upstream_model_mismatch: filters.value.upstream_model_mismatch,
+      ...(refresh ? { refresh } : {}),
     }
 
     const response = await adminAPI.dashboard.getModelStats({ ...baseParams, model_source: source, signal, ...(refresh ? { refresh } : {}) })
@@ -884,13 +904,6 @@ const loadModelStats = async (source: ModelDistributionSource, force = false, re
   } finally {
     if (seq === modelStatsReqSeq) modelStatsLoading.value = false
   }
-}
-
-const onGranularityChange = () => {
-  hasLoadedChartsOnce.value = false
-  trendData.value = []
-  groupStats.value = []
-  void loadChartData()
 }
 
 const loadChartData = async (refresh = false) => {
@@ -929,7 +942,8 @@ const loadChartData = async (refresh = false) => {
       include_trend: true,
       include_model_stats: false,
       include_group_stats: true,
-      include_users_trend: false
+      include_users_trend: false,
+    ...(refresh ? { refresh } : {}),
     })
     if (unmounted || seq !== chartReqSeq || !isViewCacheGenerationCurrent(cacheGen)) return
     trendData.value = snapshot.trend || []
@@ -946,18 +960,52 @@ const loadChartData = async (refresh = false) => {
     if (seq === chartReqSeq) chartsLoading.value = false
   }
 }
-// 「查询」按钮 / 筛选输入框回车：把草稿整份复制为生效条件（新对象，之后再改草稿不会污染已生效值），
-// 由 applyFilters 重置分页并只发一轮请求。
-const queryFilters = () => {
-  filters.value = {
-    ...draftFilters.value,
-    start_date: startDate.value,
-    end_date: endDate.value
-  }
-  // 查询后草稿与生效条件保持一致（下拉框清空值等归一化后回写，避免表单和结果对不上）。
-  draftFilters.value = { ...filters.value }
-  applyFilters()
+const rankingSnapshotKey = () => JSON.stringify([
+  startDate.value,
+  endDate.value,
+  filters.value.model ?? '',
+  breakdownFilters.value,
+])
+
+// 把仍在生效的快捷时间窗（近24小时/今天等）滑到当前时刻，并同步页头与筛选栏两个时间选择器。
+// 自定义时间段返回 null、原样保留。
+const slideActivePresetWindow = (): { startDate: string; endDate: string } | null => {
+  const presetRange =
+    usageFiltersRef.value?.refreshActivePreset?.() ??
+    rangeToolbarRef.value?.refreshActivePreset?.() ??
+    null
+  if (!presetRange) return null
+  startDate.value = presetRange.startDate
+  endDate.value = presetRange.endDate
+  const preset =
+    usageFiltersRef.value?.getActivePreset?.() ??
+    rangeToolbarRef.value?.getActivePreset?.() ??
+    null
+  usageFiltersRef.value?.syncCommittedRange?.(presetRange.startDate, presetRange.endDate, preset)
+  rangeToolbarRef.value?.syncCommittedRange?.(presetRange.startDate, presetRange.endDate, preset)
+  return presetRange
 }
+
+const runApplyFilters = (options: { forceFresh?: boolean; prevRankingKey?: string } = {}) => {
+  const forceFresh = options.forceFresh === true
+  syncReportScope()
+  pagination.page = 1
+  invalidateModelStatsCache()
+  loadLogs()
+  loadStats(forceFresh)
+  loadModelStats(modelDistributionSource.value, true, forceFresh)
+  loadChartData(forceFresh)
+  errPage.value = 1
+  if (activeTab.value === 'errors') {
+    loadAdminErrors()
+  } else {
+    errRows.value = []
+  }
+  if (forceFresh && rankingMounted.value && options.prevRankingKey === rankingSnapshotKey()) {
+    void rankingRef.value?.reload?.()
+  }
+}
+
 const activeReportKey = () => JSON.stringify(Object.entries(filters.value).sort(([left], [right]) => left.localeCompare(right)))
 let reportKey = ''
 const syncReportScope = () => {
@@ -975,20 +1023,23 @@ const syncReportScope = () => {
   groupStats.value = []
   hasLoadedChartsOnce.value = false
 }
-const applyFilters = () => {
-  syncReportScope()
-  pagination.page = 1
-  invalidateModelStatsCache()
-  loadLogs()
-  loadStats()
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
-  errPage.value = 1
-  if (activeTab.value === 'errors') {
-    loadAdminErrors()
-  } else {
-    errRows.value = []
+
+// 「查询」按钮 / 筛选输入框回车：先将仍在生效的快捷时间窗滑到当前时刻（自定义时间段保持不变），
+// 再把草稿整份复制为生效条件并强制拉取最新列表、统计与图表（即使筛选条件未改动也会更新）。
+const queryFilters = () => {
+  const prevRankingKey = rankingSnapshotKey()
+  slideActivePresetWindow()
+  filters.value = {
+    ...draftFilters.value,
+    start_date: startDate.value,
+    end_date: endDate.value
   }
+  // 查询后草稿与生效条件保持一致（下拉框清空值等归一化后回写，避免表单和结果对不上）。
+  draftFilters.value = { ...filters.value }
+  runApplyFilters({ forceFresh: true, prevRankingKey })
+}
+const applyFilters = () => {
+  runApplyFilters()
 }
 const handleRequestIdClick = (requestID: string) => {
   filters.value.request_id = '=' + requestID
@@ -1000,16 +1051,13 @@ const refreshData = () => {
   // 刷新时先把还在使用中的快捷时间窗（近24小时等）滑到当前时刻。
   // 页面默认窗口是加载那一刻算出来的，不滑的话新记录一直落在 end_date 之外，
   // 看起来就是"点了刷新没反应"。自定义范围原样保留。
-  const picker = activeRangePicker === 'filters' ? usageFiltersRef.value : rangeToolbarRef.value
-  const presetRange = picker?.refreshActivePreset?.()
+  const prevRankingKey = rankingSnapshotKey()
+  const presetRange = slideActivePresetWindow()
   if (presetRange) {
-    if (startDate.value !== presetRange.startDate || endDate.value !== presetRange.endDate) {
-      startDate.value = presetRange.startDate
-      endDate.value = presetRange.endDate
-      filters.value = { ...filters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
-      draftFilters.value = { ...draftFilters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
-    }
+    filters.value = { ...filters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
+    draftFilters.value = { ...draftFilters.value, start_date: presetRange.startDate, end_date: presetRange.endDate }
     pagination.page = 1
+    errPage.value = 1
   }
   syncReportScope()
   invalidateModelStatsCache()
@@ -1019,14 +1067,23 @@ const refreshData = () => {
   loadModelStats(modelDistributionSource.value, true, true)
   loadChartData(true)
   if (activeTab.value === 'errors') loadAdminErrors()
-  if (rankingMounted.value) rankingRef.value?.reload()
+  if (rankingMounted.value && prevRankingKey === rankingSnapshotKey()) {
+    void rankingRef.value?.reload?.()
+  }
 }
 const resetFilters = () => {
-  const range = lastDayRange()
-  activeRangePicker = 'toolbar'
+  const resetRange =
+    usageFiltersRef.value?.resetToPreset?.('last24Hours') ??
+    rangeToolbarRef.value?.resetToPreset?.('last24Hours') ??
+    null
+  const range = resetRange
+    ? { start: resetRange.startDate, end: resetRange.endDate }
+    : getLast24HoursRangeDates()
   isDefaultDateRange.value = true
   startDate.value = range.start
   endDate.value = range.end
+  usageFiltersRef.value?.syncCommittedRange?.(range.start, range.end, 'last24Hours')
+  rangeToolbarRef.value?.syncCommittedRange?.(range.start, range.end, 'last24Hours')
   const defaults: AdminUsageQueryParams = { start_date: startDate.value, end_date: endDate.value, request_type: undefined, native_compaction_v2: null, billing_type: null, billing_mode: undefined }
   // 重置同时清空草稿和已生效条件，然后立即按默认条件查询。
   filters.value = { ...defaults }
@@ -1274,13 +1331,11 @@ const toRFC3339 = (d: string | undefined, endOfRange = false): string | undefine
   return new Date(date.getTime() + (endOfRange ? 1000 : 0)).toISOString()
 }
 
+let errReqSeq = 0
+
 const loadAdminErrors = async () => {
-  if (isObserver.value || unmounted) return
-  const seq = ++errRequestSeq
-  const epoch = authStore.accountDataEpoch
-  const generation = getViewCacheGeneration()
-  const current = () => !unmounted && !isObserver.value && seq === errRequestSeq
-    && epoch === authStore.accountDataEpoch && isViewCacheGenerationCurrent(generation)
+  if (isObserver.value) return
+  const seq = ++errReqSeq
   errLoading.value = true
   try {
     const resp = await listErrorLogs({
@@ -1301,15 +1356,15 @@ const loadAdminErrors = async () => {
       sort_by: errSortBy.value,
       sort_order: errSortOrder.value,
     })
-    if (!current()) return
+    if (unmounted || seq !== errReqSeq) return
     errRows.value = resp.items
     errTotal.value = resp.total
   } catch (error) {
-    if (!current()) return
+    if (unmounted || seq !== errReqSeq) return
     console.error('Failed to load admin errors:', error)
     appStore.showError(t('usage.errors.failedToLoad'))
   } finally {
-    if (current()) errLoading.value = false
+    if (seq === errReqSeq) errLoading.value = false
   }
 }
 
@@ -1511,7 +1566,7 @@ defineExpose({ requestedModelStats, refreshData })
 
 .usage-summary-strip :deep(.card) {
   border-color: var(--signal-line);
-  border-radius: 8px;
+  border-radius: 12px;
   box-shadow: inset 0 1px color-mix(in srgb, var(--signal-text) 6%, transparent);
 }
 

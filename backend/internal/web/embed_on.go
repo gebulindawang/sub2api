@@ -963,9 +963,11 @@ func shouldBypassEmbeddedFrontend(path string) bool {
 		strings.HasPrefix(trimmed, "/responses/") ||
 		trimmed == "/usage/me" ||
 		trimmed == "/alpha/search" ||
-		trimmed == "/chat/completions" || strings.HasPrefix(trimmed, "/chat/completions/") ||
-		trimmed == "/messages" || strings.HasPrefix(trimmed, "/messages/") ||
-		trimmed == "/embeddings" || strings.HasPrefix(trimmed, "/embeddings/") ||
+		strings.HasPrefix(trimmed, "/chat/completions") ||
+		strings.HasPrefix(trimmed, "/messages") ||
+		strings.HasPrefix(trimmed, "/embeddings") ||
+		trimmed == "/files" ||
+		strings.HasPrefix(trimmed, "/files/") ||
 		strings.HasPrefix(trimmed, "/images/") ||
 		strings.HasPrefix(trimmed, "/videos/") ||
 		trimmed == "/canvas" ||

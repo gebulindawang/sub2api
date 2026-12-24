@@ -147,12 +147,42 @@ type SubsiteGroupConfig struct {
 	AllowImageGeneration    *bool     `json:"allow_image_generation,omitempty"`
 	ImageRateMultiplier     *float64  `json:"image_rate_multiplier,omitempty"`
 	DisabledModels          []string  `json:"disabled_models,omitempty"`
+	CCSPreferredModel       string    `json:"ccs_preferred_model,omitempty"`
 	AllowImageGenerationSet bool      `json:"-"`
 	ImageRateMultiplierSet  bool      `json:"-"`
 	DisabledModelsSet       bool      `json:"-"`
+	CCSPreferredModelSet    bool      `json:"-"`
 	SortOrder               int       `json:"sort_order"`
 	CreatedAt               time.Time `json:"created_at"`
 	UpdatedAt               time.Time `json:"updated_at"`
+}
+
+const SubsiteMaxCCSPreferredModelRunes = 128
+
+// NormalizeCCSPreferredModel validates and normalizes an optional preset model ID
+// for "Import to CCS": trims outer ASCII spaces, rejects control characters (including
+// newlines/tabs) and oversized values (>128 runes), and allows empty string to clear.
+func NormalizeCCSPreferredModel(raw string) (string, error) {
+	trimmed := strings.Trim(raw, " ")
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return "", infraerrors.BadRequest(
+				"INVALID_CCS_PREFERRED_MODEL",
+				"ccs_preferred_model must not contain control characters",
+			)
+		}
+	}
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" {
+		return "", nil
+	}
+	if utf8.RuneCountInString(trimmed) > SubsiteMaxCCSPreferredModelRunes {
+		return "", infraerrors.BadRequest(
+			"INVALID_CCS_PREFERRED_MODEL",
+			fmt.Sprintf("ccs_preferred_model exceeds maximum %d characters", SubsiteMaxCCSPreferredModelRunes),
+		)
+	}
+	return trimmed, nil
 }
 
 // NormalizeSubsiteDisabledModels validates and normalizes a subsite group's
@@ -207,15 +237,25 @@ func NormalizeSubsiteDisabledModels(raw []string) ([]string, error) {
 // SubsiteGroupDisplayPatch selectively updates display metadata on a
 // subsite_group_configs row without touching unspecified columns.
 type SubsiteGroupDisplayPatch struct {
-	DisplayName     *string
-	Description     *string
-	HideDescription *bool
+	DisplayName       *string
+	Description       *string
+	HideDescription   *bool
+	CCSPreferredModel *string
 }
 
 // SubsiteGroupDisplayRepository is an optional SubsiteRepository extension
 // providing atomic partial display-metadata upserts on subsite_group_configs.
 type SubsiteGroupDisplayRepository interface {
 	UpsertGroupDisplay(ctx context.Context, subsiteID, groupID int64, patch SubsiteGroupDisplayPatch, defaultRateMultiplier float64) (*SubsiteGroupConfig, error)
+}
+
+// SubsiteTimezoneOverviewRepository is an optional SubsiteRepository extension
+// providing timezone-aware dashboard summary and 30-day trend queries backed by
+// pre-aggregated subsite_usage_hourly (+ pre-hourly subsite_usage_daily fallback)
+// without scanning usage_logs.
+type SubsiteTimezoneOverviewRepository interface {
+	GetDashboardSummaryByTimezone(ctx context.Context, subsiteID int64, now time.Time, tzName string, loc *time.Location) (*SubsiteDashboardSummary, error)
+	QueryUsageDailyByTimezone(ctx context.Context, subsiteID int64, startLocalDay, endLocalDay time.Time, tzName string, loc *time.Location) ([]SubsiteUsageDaily, error)
 }
 
 type SubsiteUserGroupRate struct {
@@ -235,6 +275,8 @@ type SubsiteWallet struct {
 	PendingWithdrawal   float64   `json:"pending_withdrawal"`
 	TotalEarned         float64   `json:"total_earned"`
 	TotalWithdrawn      float64   `json:"total_withdrawn"`
+	PaidWithdrawn       float64   `json:"paid_withdrawn"`
+	ClawbackDeducted    float64   `json:"clawback_deducted"`
 	DebtBalance         float64   `json:"debt_balance"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
@@ -323,6 +365,8 @@ type SubsiteDashboardSummary struct {
 	PendingWithdrawal   float64 `json:"pending_withdrawal"`
 	TotalEarned         float64 `json:"total_earned"`
 	TotalWithdrawn      float64 `json:"total_withdrawn"`
+	PaidWithdrawn       float64 `json:"paid_withdrawn"`
+	ClawbackDeducted    float64 `json:"clawback_deducted"`
 	DebtBalance         float64 `json:"debt_balance"`
 }
 
@@ -693,6 +737,7 @@ type SubsiteSelfApplyConfig struct {
 	MinTotalRecharged           float64 `json:"min_total_recharged"`
 	BalanceFee                  float64 `json:"balance_fee"`
 	MinWithdrawalAmount         float64 `json:"min_withdrawal_amount"`
+	WithdrawalAutoApprove       bool    `json:"withdrawal_auto_approve"`
 	DefaultRebateMode           string  `json:"default_rebate_mode"`
 	DefaultCommissionFreezeDays int     `json:"default_commission_freeze_days"`
 }
@@ -703,6 +748,7 @@ type SubsiteSelfApplyConfigUpdate struct {
 	MinTotalRecharged           *float64
 	BalanceFee                  *float64
 	MinWithdrawalAmount         *float64
+	WithdrawalAutoApprove       *bool
 	DefaultRebateMode           *string
 	DefaultCommissionFreezeDays *int
 }
@@ -764,12 +810,14 @@ type SubmitSubsiteApplicationAtomicInput struct {
 }
 
 type AdminSubsiteConfigResult struct {
-	EffectiveCnameTarget  string
-	DBCnameTarget         string
-	EnvCnameTarget        string
-	SelfApplyConfig       SubsiteSelfApplyConfig
-	WildcardBaseDomains   []string
-	WildcardMaxPerSubsite int
+	EffectiveCnameTarget      string
+	DBCnameTarget             string
+	EnvCnameTarget            string
+	SelfApplyConfig           SubsiteSelfApplyConfig
+	WildcardBaseDomains       []string
+	WildcardMaxPerSubsite     int
+	WildcardReservedPrefixes  map[string][]string
+	WildcardReservedConflicts []SubsiteWildcardReservedConflict
 }
 
 // subsiteOwnerMembershipCleaner is an optional SubsiteRepository extension
@@ -1080,7 +1128,7 @@ func (s *SubsiteService) SetSettingService(settingService *SettingService) {
 }
 
 // IsSubsiteEnabled reports whether the global subsite feature toggle is enabled
-// (defaults to true for backwards compatibility when unset or unconfigured).
+// (opt-in: defaults to false when unset or unconfigured).
 func (s *SubsiteService) IsSubsiteEnabled(ctx context.Context) (bool, error) {
 	if s == nil || s.settingService == nil {
 		return SubsiteEnabledDefault, nil
@@ -1294,6 +1342,23 @@ func (s *SubsiteService) ResolveMinWithdrawalAmountStrict(ctx context.Context) (
 	return parseSubsiteMinWithdrawalSetting(raw), nil
 }
 
+// ResolveWithdrawalAutoApproveStrict reads whether new subsite commission
+// withdrawal requests automatically pass first-gate review into status='approved'
+// (funds remain frozen for manual payout; defaults to false, fail-closed).
+func (s *SubsiteService) ResolveWithdrawalAutoApproveStrict(ctx context.Context) (bool, error) {
+	if s == nil || s.settingService == nil {
+		return SubsiteDefaultWithdrawalAutoApprove, nil
+	}
+	raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteWithdrawalAutoApprove)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return SubsiteDefaultWithdrawalAutoApprove, nil
+	}
+	return isTrueSettingValue(raw), nil
+}
+
 func parseSubsiteDefaultRebateModeSetting(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1351,6 +1416,7 @@ func (s *SubsiteService) ResolveSelfApplyConfigStrict(ctx context.Context) (Subs
 		MinTotalRecharged:           SubsiteDefaultApplyMinTotalRecharged,
 		BalanceFee:                  SubsiteDefaultApplyBalanceFee,
 		MinWithdrawalAmount:         SubsiteDefaultMinWithdrawalAmount,
+		WithdrawalAutoApprove:       SubsiteDefaultWithdrawalAutoApprove,
 		DefaultRebateMode:           SubsiteDefaultRebateMode,
 		DefaultCommissionFreezeDays: SubsiteDefaultCommissionFreezeDay,
 	}
@@ -1360,7 +1426,7 @@ func (s *SubsiteService) ResolveSelfApplyConfigStrict(ctx context.Context) (Subs
 	if raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteSelfApplyEnabled); err != nil {
 		return out, err
 	} else if found {
-		out.SelfApplyEnabled = !isFalseSettingValue(raw)
+		out.SelfApplyEnabled = isTrueSettingValue(raw)
 	}
 	if raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteApplyAutoApprove); err != nil {
 		return out, err
@@ -1381,6 +1447,11 @@ func (s *SubsiteService) ResolveSelfApplyConfigStrict(ctx context.Context) (Subs
 		return out, err
 	} else if found {
 		out.MinWithdrawalAmount = parseSubsiteMinWithdrawalSetting(raw)
+	}
+	if raw, found, err := s.readRawSubsiteSetting(ctx, SettingKeySubsiteWithdrawalAutoApprove); err != nil {
+		return out, err
+	} else if found {
+		out.WithdrawalAutoApprove = isTrueSettingValue(raw)
 	}
 	defaultRebateMode, defaultFreezeDays, err := s.ResolveNewSubsiteDefaultsStrict(ctx)
 	if err != nil {
@@ -1505,8 +1576,8 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 	var selfApplyCfg SubsiteSelfApplyConfig
 	if selfApply.SelfApplyEnabled == nil || selfApply.AutoApprove == nil ||
 		selfApply.MinTotalRecharged == nil || selfApply.BalanceFee == nil ||
-		selfApply.MinWithdrawalAmount == nil || selfApply.DefaultRebateMode == nil ||
-		selfApply.DefaultCommissionFreezeDays == nil {
+		selfApply.MinWithdrawalAmount == nil || selfApply.WithdrawalAutoApprove == nil ||
+		selfApply.DefaultRebateMode == nil || selfApply.DefaultCommissionFreezeDays == nil {
 		var err error
 		selfApplyCfg, err = s.ResolveSelfApplyConfigStrict(ctx)
 		if err != nil {
@@ -1515,11 +1586,24 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 	}
 
 	var wildcardCfg SubsiteWildcardConfig
-	if wildcard.BaseDomains == nil || wildcard.MaxPerSubsite == nil {
+	if wildcard.BaseDomains == nil || wildcard.MaxPerSubsite == nil || wildcard.ReservedPrefixes == nil {
 		var err error
 		wildcardCfg, err = s.ResolveWildcardConfigStrict(ctx)
 		if err != nil {
 			return AdminSubsiteConfigResult{}, err
+		}
+	}
+
+	effectiveBases := wildcardCfg.BaseDomains
+	if wildcard.BaseDomains != nil {
+		effectiveBases = validatedWildcardDomains
+	}
+	var validatedReservedPrefixes map[string][]string
+	if wildcard.ReservedPrefixes != nil {
+		var rErr error
+		validatedReservedPrefixes, rErr = ValidateWildcardReservedPrefixesUpdate(*wildcard.ReservedPrefixes, effectiveBases, wildcard.BaseDomains != nil)
+		if rErr != nil {
+			return AdminSubsiteConfigResult{}, rErr
 		}
 	}
 
@@ -1546,6 +1630,10 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 		selfApplyCfg.MinWithdrawalAmount, _ = dec.Float64()
 		updates[SettingKeySubsiteMinWithdrawalAmount] = dec.String()
 	}
+	if selfApply.WithdrawalAutoApprove != nil {
+		selfApplyCfg.WithdrawalAutoApprove = *selfApply.WithdrawalAutoApprove
+		updates[SettingKeySubsiteWithdrawalAutoApprove] = strconv.FormatBool(*selfApply.WithdrawalAutoApprove)
+	}
 	if selfApply.DefaultRebateMode != nil {
 		m := strings.TrimSpace(*selfApply.DefaultRebateMode)
 		selfApplyCfg.DefaultRebateMode = m
@@ -1562,6 +1650,12 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 	if validatedWildcardMax != nil {
 		wildcardCfg.MaxPerSubsite = *validatedWildcardMax
 		updates[SettingKeySubsiteWildcardMaxPerSubsite] = strconv.Itoa(*validatedWildcardMax)
+	}
+	if wildcard.ReservedPrefixes != nil {
+		wildcardCfg.ReservedPrefixes = validatedReservedPrefixes
+		updates[SettingKeySubsiteWildcardReservedPrefixes] = marshalWildcardReservedPrefixes(validatedReservedPrefixes)
+	} else {
+		wildcardCfg.ReservedPrefixes = filterWildcardReservedPrefixesByBases(wildcardCfg.ReservedPrefixes, effectiveBases)
 	}
 
 	if len(updates) > 0 {
@@ -1583,13 +1677,24 @@ func (s *SubsiteService) UpdateAdminSubsiteConfigWithWildcard(
 	if wildcardCfg.BaseDomains == nil {
 		wildcardCfg.BaseDomains = []string{}
 	}
+	if wildcardCfg.ReservedPrefixes == nil {
+		wildcardCfg.ReservedPrefixes = map[string][]string{}
+	}
+	// Report already-claimed wildcard domains matching reserved prefixes read-only;
+	// never auto-deactivate existing domains.
+	conflicts, _ := s.ListWildcardReservedConflicts(ctx, wildcardCfg.ReservedPrefixes)
+	if conflicts == nil {
+		conflicts = []SubsiteWildcardReservedConflict{}
+	}
 	return AdminSubsiteConfigResult{
-		EffectiveCnameTarget:  effective,
-		DBCnameTarget:         dbVal,
-		EnvCnameTarget:        envVal,
-		SelfApplyConfig:       selfApplyCfg,
-		WildcardBaseDomains:   wildcardCfg.BaseDomains,
-		WildcardMaxPerSubsite: wildcardCfg.MaxPerSubsite,
+		EffectiveCnameTarget:      effective,
+		DBCnameTarget:             dbVal,
+		EnvCnameTarget:            envVal,
+		SelfApplyConfig:           selfApplyCfg,
+		WildcardBaseDomains:       wildcardCfg.BaseDomains,
+		WildcardMaxPerSubsite:     wildcardCfg.MaxPerSubsite,
+		WildcardReservedPrefixes:  wildcardCfg.ReservedPrefixes,
+		WildcardReservedConflicts: conflicts,
 	}, nil
 }
 
@@ -2549,8 +2654,10 @@ func (s *SubsiteService) AdminUpdateSubsiteConfig(ctx context.Context, subsiteID
 		}
 		input.MainSiteAffPolicy = &policy
 	}
-	if input.MaxMarkupRatio != nil && (math.IsNaN(*input.MaxMarkupRatio) || math.IsInf(*input.MaxMarkupRatio, 0) || *input.MaxMarkupRatio < 1.0 || *input.MaxMarkupRatio > 20.0) {
-		return nil, infraerrors.BadRequest("INVALID_MAX_MARKUP_RATIO", "max_markup_ratio must be between 1.0 and 20.0")
+	// max_markup_ratio is retained for schema backward compatibility only (uncapped subsite pricing);
+	// guard only against non-finite values or PostgreSQL NUMERIC(12,6) overflow (0 < v <= 999999).
+	if input.MaxMarkupRatio != nil && (math.IsNaN(*input.MaxMarkupRatio) || math.IsInf(*input.MaxMarkupRatio, 0) || *input.MaxMarkupRatio <= 0 || *input.MaxMarkupRatio > 999999) {
+		return nil, infraerrors.BadRequest("INVALID_MAX_MARKUP_RATIO", "max_markup_ratio must be a positive number <= 999999")
 	}
 	if input.CommissionFreezeDays != nil && (*input.CommissionFreezeDays < 0 || *input.CommissionFreezeDays > 365) {
 		return nil, infraerrors.BadRequest("INVALID_FREEZE_DAYS", "commission_freeze_days must be between 0 and 365")
