@@ -28,7 +28,7 @@ func TestUsageBillingRepositoryApply_DeduplicatesBalanceBilling(t *testing.T) {
 	})
 	apiKey := mustCreateApiKey(t, client, &service.APIKey{
 		UserID: user.ID,
-		Key:    "sk-usage-billing-" + uuid.NewString(),
+		Key:    "sk-fake-usage-billing-" + uuid.NewString(),
 		Name:   "billing",
 		Quota:  1,
 	})
@@ -98,7 +98,7 @@ func TestUsageBillingRepositoryApply_DeduplicatesSubscriptionBilling(t *testing.
 	apiKey := mustCreateApiKey(t, client, &service.APIKey{
 		UserID:  user.ID,
 		GroupID: &group.ID,
-		Key:     "sk-usage-billing-sub-" + uuid.NewString(),
+		Key:     "sk-fake-usage-billing-sub-" + uuid.NewString(),
 		Name:    "billing-sub",
 	})
 	subscription := mustCreateSubscription(t, client, &service.UserSubscription{
@@ -141,7 +141,7 @@ func TestUsageBillingRepositoryApply_RequestFingerprintConflict(t *testing.T) {
 	})
 	apiKey := mustCreateApiKey(t, client, &service.APIKey{
 		UserID: user.ID,
-		Key:    "sk-usage-billing-conflict-" + uuid.NewString(),
+		Key:    "sk-fake-usage-billing-conflict-" + uuid.NewString(),
 		Name:   "billing-conflict",
 	})
 
@@ -174,7 +174,7 @@ func TestUsageBillingRepositoryApply_UpdatesAccountQuota(t *testing.T) {
 	})
 	apiKey := mustCreateApiKey(t, client, &service.APIKey{
 		UserID: user.ID,
-		Key:    "sk-usage-billing-account-" + uuid.NewString(),
+		Key:    "sk-fake-usage-billing-account-" + uuid.NewString(),
 		Name:   "billing-account",
 	})
 	account := mustCreateAccount(t, client, &service.Account{
@@ -213,7 +213,7 @@ func TestUsageBillingRepositoryApply_EnqueuesSchedulerOutboxOnQuotaCrossing(t *t
 		})
 		apiKey := mustCreateApiKey(t, client, &service.APIKey{
 			UserID: user.ID,
-			Key:    "sk-usage-billing-outbox-" + uuid.NewString(),
+			Key:    "sk-fake-usage-billing-outbox-" + uuid.NewString(),
 			Name:   "billing-outbox",
 		})
 		account := mustCreateAccount(t, client, &service.Account{
@@ -334,7 +334,7 @@ func TestUsageBillingRepositoryApply_DeduplicatesAgainstArchivedKey(t *testing.T
 	})
 	apiKey := mustCreateApiKey(t, client, &service.APIKey{
 		UserID: user.ID,
-		Key:    "sk-usage-billing-archive-" + uuid.NewString(),
+		Key:    "sk-fake-usage-billing-archive-" + uuid.NewString(),
 		Name:   "billing-archive",
 	})
 
