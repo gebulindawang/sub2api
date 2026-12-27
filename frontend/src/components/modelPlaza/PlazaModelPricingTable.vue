@@ -39,7 +39,7 @@
                 :title="t('common.copy')"
                 @click="emit('copyModel', row.model.name)"
               >
-                <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+                <UIcon name="i-kubai-copy" class="size-3.5" aria-hidden="true" />
               </button>
               <span
                 v-if="platform && row.model.platform !== platform"
@@ -484,7 +484,7 @@
                   :title="t('common.copy')"
                   @click="emit('copyModel', row.model.name)"
                 >
-                  <UIcon name="i-lucide-copy" class="size-3.5" aria-hidden="true" />
+                  <UIcon name="i-kubai-copy" class="size-3.5" aria-hidden="true" />
                 </button>
                 <span
                   v-if="row.model.official_pricing?.custom"

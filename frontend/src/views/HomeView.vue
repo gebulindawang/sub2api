@@ -342,7 +342,7 @@
         <div>
           <h2 id="faq-title">{{ t('home.landing.faq') }}</h2>
           <RouterLink v-if="showMonitor" class="text-link" :to="isAuthenticated ? '/monitor' : '/login?redirect=/monitor'">
-            <UIcon name="i-lucide-activity" class="size-5 text-[var(--home-accent)]" />
+            <UIcon name="i-kubai-activity" class="size-5 text-[var(--home-accent)]" />
             {{ t('home.landing.service') }} <Icon name="arrowRight" size="sm" />
           </RouterLink>
         </div>

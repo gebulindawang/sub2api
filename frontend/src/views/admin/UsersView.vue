@@ -361,7 +361,7 @@
                 color="neutral"
                 variant="link"
                 size="sm"
-                icon="i-lucide-receipt"
+                icon="i-kubai-receipt"
                 :aria-label="t('admin.users.viewOrdersTip')"
                 :title="t('admin.users.viewOrdersTip')"
                 :data-testid="`user-orders-link-${row.id}`"

@@ -270,6 +270,10 @@ var publishedMigrationPrefixHistory = map[int]map[string]string{
 		"496_user_acquisition_attribution.sql":       "5eab9548f3b5977f51fee09dce36768926610c5ece65579ea602fceaf9c03ab6",
 		"496_user_affiliates_withdrawal_columns.sql": "86b93dfda5dd5c715d386ed5d6993a4b321c2cc497e09f03bcf15ed9b862b341",
 	},
+	517: {
+		"517_deposit_addresses_legacy_status.sql": "d56f1cacec1d72eaa9f69f45124d36902a6fd21e518c0333f99b81034c7e12b5",
+		"517_subsite_new_user_events.sql":         "b7763cf08ff36c65de1d4b16f055688bee8782b31be7a309e0e3dc6e1b582626",
+	},
 }
 
 func TestNewMigrationsGuard(t *testing.T) {
