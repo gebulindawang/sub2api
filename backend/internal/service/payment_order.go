@@ -832,6 +832,13 @@ func (s *PaymentService) invokeProvider(ctx context.Context, order *PaymentOrder
 		ReturnURL:   providerReturnURL,
 	}, sel, outTradeNo, payAmountStr, subject)
 	providerReq.AlipayMobilePrecreate = alipayMobilePrecreate
+	if order != nil {
+		if order.UserID > 0 {
+			providerReq.UserID = strconv.FormatInt(order.UserID, 10)
+		}
+		providerReq.UserEmail = strings.TrimSpace(order.UserEmail)
+		providerReq.UserName = strings.TrimSpace(order.UserName)
+	}
 	// The built-in crypto channel needs the payer's per-user deposit
 	// address; every other provider ignores this field.
 	if sel != nil && sel.ProviderKey == payment.TypeCrypto && s.depositAddressResolver != nil {

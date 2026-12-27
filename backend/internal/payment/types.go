@@ -123,6 +123,9 @@ type CreatePaymentRequest struct {
 	ReturnURL   string // Browser redirect URL after payment
 	OpenID      string // WeChat JSAPI payer OpenID when available
 	ClientIP    string // Payer's IP address
+	UserID      string // Internal payer user ID for provider customer/risk linkage
+	UserEmail   string // Payer email for provider customer/receipt/risk signals
+	UserName    string // Payer display name for provider customer/risk signals
 	IsMobile    bool   // Whether the request comes from a mobile device
 	// AlipayMobilePrecreate routes a mobile Alipay request through
 	// alipay.trade.precreate instead of alipay.trade.wap.pay.

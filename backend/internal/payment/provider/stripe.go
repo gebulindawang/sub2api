@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -109,21 +110,55 @@ func (s *Stripe) CreatePayment(ctx context.Context, req payment.CreatePaymentReq
 		pmTypes[i] = stripe.String(m)
 	}
 
+	userEmail := strings.TrimSpace(req.UserEmail)
+	userName := strings.TrimSpace(req.UserName)
+	userID := strings.TrimSpace(req.UserID)
+	clientIP := strings.TrimSpace(req.ClientIP)
+
+	metadata := map[string]string{"orderId": req.OrderID}
+	if userID != "" {
+		metadata["userId"] = userID
+	}
+	if userEmail != "" {
+		metadata["userEmail"] = userEmail
+	}
+	if clientIP != "" {
+		metadata["clientIp"] = clientIP
+	}
+
 	params := &stripe.PaymentIntentCreateParams{
 		Amount:             stripe.Int64(amountInMinorUnit),
 		Currency:           stripe.String(strings.ToLower(currency)),
 		PaymentMethodTypes: pmTypes,
 		Description:        stripe.String(req.Subject),
-		Metadata:           map[string]string{"orderId": req.OrderID},
+		Metadata:           metadata,
+	}
+	if userEmail != "" {
+		params.ReceiptEmail = stripe.String(userEmail)
+		if customerID := s.resolveOrCreateCustomer(ctx, userEmail, userName, userID); customerID != "" {
+			params.Customer = stripe.String(customerID)
+		}
 	}
 
-	// WeChat Pay requires payment_method_options with client type
+	var pmOptions *stripe.PaymentIntentCreatePaymentMethodOptionsParams
 	if hasStripeMethod(methods, "wechat_pay") {
-		params.PaymentMethodOptions = &stripe.PaymentIntentCreatePaymentMethodOptionsParams{
-			WeChatPay: &stripe.PaymentIntentCreatePaymentMethodOptionsWeChatPayParams{
-				Client: stripe.String("web"),
-			},
+		if pmOptions == nil {
+			pmOptions = &stripe.PaymentIntentCreatePaymentMethodOptionsParams{}
 		}
+		pmOptions.WeChatPay = &stripe.PaymentIntentCreatePaymentMethodOptionsWeChatPayParams{
+			Client: stripe.String("web"),
+		}
+	}
+	if hasStripeMethod(methods, "card") {
+		if pmOptions == nil {
+			pmOptions = &stripe.PaymentIntentCreatePaymentMethodOptionsParams{}
+		}
+		pmOptions.Card = &stripe.PaymentIntentCreatePaymentMethodOptionsCardParams{
+			RequestThreeDSecure: stripe.String("automatic"),
+		}
+	}
+	if pmOptions != nil {
+		params.PaymentMethodOptions = pmOptions
 	}
 
 	params.SetIdempotencyKey(fmt.Sprintf("pi-%s", req.OrderID))
@@ -139,6 +174,43 @@ func (s *Stripe) CreatePayment(ctx context.Context, req payment.CreatePaymentReq
 		ClientSecret: pi.ClientSecret,
 		Currency:     currency,
 	}, nil
+}
+
+func (s *Stripe) resolveOrCreateCustomer(ctx context.Context, email, name, userID string) string {
+	if email == "" || s.sc == nil {
+		return ""
+	}
+	listParams := &stripe.CustomerListParams{
+		Email: stripe.String(email),
+	}
+	listParams.Limit = stripe.Int64(1)
+	list := s.sc.V1Customers.List(ctx, listParams)
+	for customer, err := range list.All(ctx) {
+		if err != nil {
+			slog.Warn("[Stripe] lookup customer failed", "instance", s.instanceID, "error", err)
+			break
+		}
+		if customer != nil && customer.ID != "" {
+			return customer.ID
+		}
+		break
+	}
+
+	createParams := &stripe.CustomerCreateParams{
+		Email: stripe.String(email),
+	}
+	if name != "" {
+		createParams.Name = stripe.String(name)
+	}
+	if userID != "" {
+		createParams.Metadata = map[string]string{"userId": userID}
+	}
+	customer, err := s.sc.V1Customers.Create(ctx, createParams)
+	if err != nil {
+		slog.Warn("[Stripe] create customer failed", "instance", s.instanceID, "error", err)
+		return ""
+	}
+	return customer.ID
 }
 
 // QueryOrder retrieves a PaymentIntent by ID.

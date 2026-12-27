@@ -11,6 +11,9 @@ const stripeInstance = vi.hoisted(() => ({
   confirmWechatPayPayment: vi.fn(),
 }))
 const mockRefreshAuthTokens = vi.hoisted(() => vi.fn())
+const authState = vi.hoisted(() => ({
+  user: null as { id: number; email?: string; username?: string } | null,
+}))
 
 vi.mock('vue-router', async () => {
   const actual = await vi.importActual<typeof import('vue-router')>('vue-router')
@@ -32,6 +35,10 @@ vi.mock('vue-i18n', async () => {
 
 vi.mock('@stripe/stripe-js/pure', () => ({
   loadStripe,
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => authState,
 }))
 
 vi.mock('@/api/tokenRefresh', async () => {
@@ -90,6 +97,7 @@ describe('StripePopupView (FEUSR-03)', () => {
       method: 'wechat_pay',
       amount: '100',
     }
+    authState.user = null
     localStorage.clear()
     sessionStorage.clear()
     loadStripe.mockReset().mockResolvedValue(stripeInstance)
@@ -425,5 +433,50 @@ describe('StripePopupView (FEUSR-03)', () => {
     await vi.advanceTimersByTimeAsync(2_000)
     expect(windowCloseSpy).toHaveBeenCalledTimes(1)
     wrapper3.unmount()
+  })
+
+  it('forwards billing_details from STRIPE_POPUP_INIT and falls back to authStore user', async () => {
+    authState.user = { id: 7, email: 'fallback@example.com', username: 'fallback_user' }
+    routeState.query = { order_id: '42', method: 'wechat_pay', amount: '100' }
+
+    const wrapper1 = mountPopup()
+    dispatchInit(window.location.origin, {
+      type: 'STRIPE_POPUP_INIT',
+      clientSecret: 'pi_secret_123',
+      publishableKey: 'pk_test_123',
+    })
+    await flushPromises()
+
+    expect(stripeInstance.confirmWechatPayPayment).toHaveBeenCalledWith('pi_secret_123', {
+      payment_method_options: { wechat_pay: { client: 'web' } },
+      payment_method: {
+        billing_details: {
+          email: 'fallback@example.com',
+          name: 'fallback_user',
+        },
+      },
+    })
+    wrapper1.unmount()
+
+    routeState.query = { order_id: '42', method: 'alipay', amount: '100' }
+    const wrapper2 = mountPopup()
+    dispatchInit(window.location.origin, {
+      type: 'STRIPE_POPUP_INIT',
+      clientSecret: 'pi_secret_456',
+      publishableKey: 'pk_test_123',
+      billingDetails: { email: 'init@example.com', name: 'init_user' },
+    })
+    await flushPromises()
+
+    expect(stripeInstance.confirmAlipayPayment).toHaveBeenCalledWith('pi_secret_456', {
+      return_url: `${window.location.origin}/payment/result?order_id=42&status=success`,
+      payment_method: {
+        billing_details: {
+          email: 'init@example.com',
+          name: 'init_user',
+        },
+      },
+    })
+    wrapper2.unmount()
   })
 })

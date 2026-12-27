@@ -58,6 +58,7 @@
 import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { isMobileDevice } from '@/utils/device'
 import { apiClient } from '@/api/client'
@@ -85,6 +86,7 @@ function isValidOrderId(value: string): boolean {
 
 const { t } = useI18n()
 const route = useRoute()
+const authStore = useAuthStore()
 
 const rawOrderId = readSingleQueryParam(route.query.order_id)
 const orderId = isValidOrderId(rawOrderId) ? rawOrderId : ''
@@ -110,6 +112,21 @@ function clearInitTimeout() {
   if (initTimeoutTimer) {
     clearTimeout(initTimeoutTimer)
     initTimeoutTimer = null
+  }
+}
+
+interface StripeBillingDetails {
+  email?: string
+  name?: string
+}
+
+function resolveBillingDetails(incoming?: StripeBillingDetails): StripeBillingDetails | undefined {
+  const email = incoming?.email?.trim() || authStore.user?.email?.trim() || ''
+  const name = incoming?.name?.trim() || authStore.user?.username?.trim() || ''
+  if (!email && !name) return undefined
+  return {
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
   }
 }
 
@@ -162,7 +179,7 @@ onMounted(() => {
     // INIT 已到达，取消兜底超时，避免长时间的扫码支付被误判为超时。
     clearInitTimeout()
     removeMessageHandler()
-    void initStripe(event.data.clientSecret, event.data.publishableKey)
+    void initStripe(event.data.clientSecret, event.data.publishableKey, event.data.billingDetails)
   }
   window.addEventListener('message', messageHandler)
 
@@ -187,7 +204,7 @@ onBeforeUnmount(() => {
   removeMessageHandler()
 })
 
-async function initStripe(clientSecret: string, publishableKey: string) {
+async function initStripe(clientSecret: string, publishableKey: string, incomingBillingDetails?: StripeBillingDetails) {
   if (disposed) return
   if (!orderId || !clientSecret || !publishableKey) {
     error.value = t('payment.stripeMissingParams')
@@ -201,10 +218,14 @@ async function initStripe(clientSecret: string, publishableKey: string) {
     if (!stripe) { error.value = t('payment.stripeLoadFailed'); return }
 
     const returnUrl = window.location.origin + '/payment/result?order_id=' + encodeURIComponent(orderId) + '&status=success'
+    const billingDetails = resolveBillingDetails(incomingBillingDetails)
 
     if (method === 'alipay') {
       // Alipay: redirect this popup to Alipay payment page
-      const { error: err } = await stripe.confirmAlipayPayment(clientSecret, { return_url: returnUrl })
+      const { error: err } = await stripe.confirmAlipayPayment(clientSecret, {
+        return_url: returnUrl,
+        ...(billingDetails ? { payment_method: { billing_details: billingDetails } } : {}),
+      })
       if (disposed) return
       if (err) error.value = err.message || t('payment.result.failed')
     } else if (method === 'wechat_pay') {
@@ -212,6 +233,7 @@ async function initStripe(clientSecret: string, publishableKey: string) {
       hint.value = t('payment.stripePopup.loadingQr')
       const result = await (stripe as unknown as StripeWithWechatPay).confirmWechatPayPayment(clientSecret, {
         payment_method_options: { wechat_pay: { client: isMobileDevice() ? 'mobile_web' : 'web' } },
+        ...(billingDetails ? { payment_method: { billing_details: billingDetails } } : {}),
       })
       if (disposed) return
       if (result.error) {
