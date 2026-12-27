@@ -98,6 +98,7 @@
 import { ref, computed, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import { useAuthStore } from '@/stores/auth'
 import { usePaymentStore } from '@/stores/payment'
 import { paymentAPI } from '@/api/payment'
 import { extractI18nErrorMessage } from '@/utils/apiError'
@@ -113,6 +114,7 @@ const i18n = useI18n()
 const { t } = i18n
 const route = useRoute()
 const router = useRouter()
+const authStore = useAuthStore()
 const paymentStore = usePaymentStore()
 
 // 弹窗模式：指定支付宝或微信方式时跳过 AppLayout
@@ -223,11 +225,25 @@ function formatGatewayAmount(value: number): string {
   return formatPaymentAmount(value, currency.value, localeCode.value)
 }
 
+function buildBillingDetails(): { email?: string; name?: string } | undefined {
+  const email = authStore.user?.email?.trim() || ''
+  const name = authStore.user?.username?.trim() || ''
+  if (!email && !name) return undefined
+  return {
+    ...(email ? { email } : {}),
+    ...(name ? { name } : {}),
+  }
+}
+
 async function confirmAlipay(stripe: Stripe, clientSecret: string, orderId: number) {
   if (disposed) return
   redirecting.value = true
   const returnUrl = window.location.origin + '/payment/result?order_id=' + encodeURIComponent(String(orderId)) + '&status=success'
-  const { error } = await stripe.confirmAlipayPayment(clientSecret, { return_url: returnUrl })
+  const billingDetails = buildBillingDetails()
+  const { error } = await stripe.confirmAlipayPayment(clientSecret, {
+    return_url: returnUrl,
+    ...(billingDetails ? { payment_method: { billing_details: billingDetails } } : {}),
+  })
   if (disposed) return
   if (error) {
     redirecting.value = false
@@ -238,10 +254,12 @@ async function confirmAlipay(stripe: Stripe, clientSecret: string, orderId: numb
 
 async function confirmWechatPay(stripe: Stripe, clientSecret: string) {
   if (disposed) return
+  const billingDetails = buildBillingDetails()
   const { paymentIntent, error } = await (stripe as Stripe & {
     confirmWechatPayPayment: (cs: string, opts: Record<string, unknown>) => Promise<{ paymentIntent?: { status: string; next_action?: { wechat_pay_display_qr_code?: { image_data_url?: string } } }; error?: { message?: string } }>
   }).confirmWechatPayPayment(clientSecret, {
     payment_method_options: { wechat_pay: { client: isMobileDevice() ? 'mobile_web' : 'web' } },
+    ...(billingDetails ? { payment_method: { billing_details: billingDetails } } : {}),
   })
   if (disposed) return
 
@@ -266,6 +284,7 @@ async function confirmWechatPay(stripe: Stripe, clientSecret: string) {
 
 function mountPaymentElement(stripe: Stripe, clientSecret: string) {
   const isDark = document.documentElement.classList.contains('dark')
+  const billingDetails = buildBillingDetails()
   const elements = stripe.elements({
     clientSecret,
     appearance: { theme: isDark ? 'night' : 'stripe', variables: { borderRadius: '8px' } },
@@ -274,6 +293,7 @@ function mountPaymentElement(stripe: Stripe, clientSecret: string) {
   const paymentElement = elements.create('payment', {
     layout: 'tabs',
     paymentMethodOrder: ['alipay', 'wechat_pay', 'card', 'link'],
+    ...(billingDetails ? { defaultValues: { billingDetails } } : {}),
   } as Record<string, unknown>)
   paymentElement.mount('#stripe-payment-element')
   paymentElement.on('ready', () => { stripeReady.value = true })

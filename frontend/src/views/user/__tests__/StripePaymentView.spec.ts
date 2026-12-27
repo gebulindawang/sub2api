@@ -6,6 +6,9 @@ const routeState = vi.hoisted(() => ({
 }))
 const routerPush = vi.hoisted(() => vi.fn())
 const getOrder = vi.hoisted(() => vi.fn())
+const authState = vi.hoisted(() => ({
+  user: { id: 7, email: 'payer@example.com', username: 'payer_name' } as { id: number; email?: string; username?: string } | null,
+}))
 const paymentStore = vi.hoisted(() => ({
   config: { stripe_publishable_key: 'pk_test' } as { stripe_publishable_key?: string },
   fetchConfig: vi.fn(),
@@ -48,6 +51,10 @@ vi.mock('vue-i18n', async () => {
 
 vi.mock('@/stores/payment', () => ({
   usePaymentStore: () => paymentStore,
+}))
+
+vi.mock('@/stores/auth', () => ({
+  useAuthStore: () => authState,
 }))
 
 vi.mock('@/api/payment', () => ({
@@ -100,6 +107,7 @@ describe('StripePaymentView', () => {
       order_id: '42',
       client_secret: 'pi_secret_42',
     }
+    authState.user = { id: 7, email: 'payer@example.com', username: 'payer_name' }
     routerPush.mockReset()
     getOrder.mockReset()
     paymentStore.config = { stripe_publishable_key: 'pk_test' }
@@ -130,6 +138,67 @@ describe('StripePaymentView', () => {
     expect(getOrder).toHaveBeenCalledWith(42)
     expect(loadStripe).toHaveBeenCalledWith('pk_test')
     expect(wrapper.text()).toContain(formatPaymentAmount(103, 'HKD', 'zh-CN'))
+    expect(stripeElements.create).toHaveBeenCalledWith('payment', expect.objectContaining({
+      defaultValues: {
+        billingDetails: {
+          email: 'payer@example.com',
+          name: 'payer_name',
+        },
+      },
+    }))
+  })
+
+  it('微信支付确认时透传用户邮箱与名称到 billing_details', async () => {
+    routeState.query = {
+      order_id: '42',
+      client_secret: 'pi_secret_42',
+      method: 'wechat_pay',
+    }
+    getOrder.mockResolvedValue({ data: orderFactory() })
+    stripeInstance.confirmWechatPayPayment.mockResolvedValue({
+      paymentIntent: {
+        status: 'requires_action',
+        next_action: { wechat_pay_display_qr_code: { image_data_url: 'data:image/png;base64,abc' } },
+      },
+    })
+
+    mountView()
+    await flushPromises()
+    await flushPromises()
+
+    expect(stripeInstance.confirmWechatPayPayment).toHaveBeenCalledWith('pi_secret_42', {
+      payment_method_options: { wechat_pay: { client: 'web' } },
+      payment_method: {
+        billing_details: {
+          email: 'payer@example.com',
+          name: 'payer_name',
+        },
+      },
+    })
+  })
+
+  it('支付宝确认时透传用户邮箱与名称到 billing_details', async () => {
+    routeState.query = {
+      order_id: '42',
+      client_secret: 'pi_secret_42',
+      method: 'alipay',
+    }
+    getOrder.mockResolvedValue({ data: orderFactory() })
+    stripeInstance.confirmAlipayPayment.mockResolvedValue({})
+
+    mountView()
+    await flushPromises()
+    await flushPromises()
+
+    expect(stripeInstance.confirmAlipayPayment).toHaveBeenCalledWith('pi_secret_42', {
+      return_url: `${window.location.origin}/payment/result?order_id=42&status=success`,
+      payment_method: {
+        billing_details: {
+          email: 'payer@example.com',
+          name: 'payer_name',
+        },
+      },
+    })
   })
 
   it('校验并编码 return_url 中的 order_id，且拒绝非法 order_id 参数', async () => {

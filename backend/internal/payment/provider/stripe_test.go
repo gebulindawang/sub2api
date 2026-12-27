@@ -5,7 +5,9 @@ package provider
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -168,4 +170,161 @@ func TestStripeRefundMapsProviderStatus(t *testing.T) {
 			require.Equal(t, tc.want, resp.Status)
 		})
 	}
+}
+
+type stripeCreatePaymentBackend struct {
+	existingCustomers []*stripe.Customer
+	listErr           error
+	createCustomerErr error
+	createdCustomer   *stripe.CustomerCreateParams
+	createdPI         *stripe.PaymentIntentCreateParams
+	customerListCalls int
+	customerCreateCnt int
+}
+
+func (b *stripeCreatePaymentBackend) Call(method, path, _ string, params stripe.ParamsContainer, v stripe.LastResponseSetter) error {
+	switch {
+	case method == http.MethodPost && path == "/v1/customers":
+		b.customerCreateCnt++
+		if b.createCustomerErr != nil {
+			return b.createCustomerErr
+		}
+		b.createdCustomer = params.(*stripe.CustomerCreateParams)
+		cust := v.(*stripe.Customer)
+		cust.ID = "cus_created_123"
+		return nil
+	case method == http.MethodPost && path == "/v1/payment_intents":
+		b.createdPI = params.(*stripe.PaymentIntentCreateParams)
+		pi := v.(*stripe.PaymentIntent)
+		pi.ID = "pi_created_123"
+		pi.ClientSecret = "pi_created_123_secret_abc"
+		return nil
+	default:
+		return fmt.Errorf("unexpected Call %s %s", method, path)
+	}
+}
+
+func (*stripeCreatePaymentBackend) CallStreaming(string, string, string, stripe.ParamsContainer, stripe.StreamingLastResponseSetter) error {
+	return nil
+}
+
+func (b *stripeCreatePaymentBackend) CallRaw(method, path, _ string, _ []byte, _ *stripe.Params, v stripe.LastResponseSetter) error {
+	if method == http.MethodGet && path == "/v1/customers" {
+		b.customerListCalls++
+		if b.listErr != nil {
+			return b.listErr
+		}
+		payload := map[string]any{
+			"object":   "list",
+			"data":     b.existingCustomers,
+			"has_more": false,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, v)
+	}
+	return fmt.Errorf("unexpected CallRaw %s %s", method, path)
+}
+
+func (*stripeCreatePaymentBackend) CallMultipart(string, string, string, string, *bytes.Buffer, *stripe.Params, stripe.LastResponseSetter) error {
+	return nil
+}
+
+func (*stripeCreatePaymentBackend) SetMaxNetworkRetries(int64) {}
+
+func TestStripeCreatePaymentAttachesExistingCustomerAndRiskSignals(t *testing.T) {
+	backend := &stripeCreatePaymentBackend{
+		existingCustomers: []*stripe.Customer{{ID: "cus_existing_42"}},
+	}
+	client := stripe.NewClient("sk_test", stripe.WithBackends(&stripe.Backends{API: backend}))
+	prov := &Stripe{
+		instanceID:  "stripe-1",
+		config:      map[string]string{"currency": "CNY"},
+		initialized: true,
+		sc:          client,
+	}
+
+	resp, err := prov.CreatePayment(context.Background(), payment.CreatePaymentRequest{
+		OrderID:            "ord_1001",
+		Amount:             "20.00",
+		Subject:            "Test Order",
+		UserID:             "77",
+		UserEmail:          "alice@example.com",
+		UserName:           "Alice",
+		ClientIP:           "203.0.113.10",
+		InstanceSubMethods: "card,wxpay,alipay",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "pi_created_123", resp.TradeNo)
+	require.Equal(t, 1, backend.customerListCalls)
+	require.Equal(t, 0, backend.customerCreateCnt)
+	require.NotNil(t, backend.createdPI)
+	require.Equal(t, "cus_existing_42", stripe.StringValue(backend.createdPI.Customer))
+	require.Equal(t, "alice@example.com", stripe.StringValue(backend.createdPI.ReceiptEmail))
+	require.Equal(t, "ord_1001", backend.createdPI.Metadata["orderId"])
+	require.Equal(t, "77", backend.createdPI.Metadata["userId"])
+	require.Equal(t, "alice@example.com", backend.createdPI.Metadata["userEmail"])
+	require.Equal(t, "203.0.113.10", backend.createdPI.Metadata["clientIp"])
+	require.NotNil(t, backend.createdPI.PaymentMethodOptions)
+	require.NotNil(t, backend.createdPI.PaymentMethodOptions.WeChatPay)
+	require.Equal(t, "web", stripe.StringValue(backend.createdPI.PaymentMethodOptions.WeChatPay.Client))
+	require.NotNil(t, backend.createdPI.PaymentMethodOptions.Card)
+	require.Equal(t, "automatic", stripe.StringValue(backend.createdPI.PaymentMethodOptions.Card.RequestThreeDSecure))
+}
+
+func TestStripeCreatePaymentCreatesCustomerWhenMissing(t *testing.T) {
+	backend := &stripeCreatePaymentBackend{}
+	client := stripe.NewClient("sk_test", stripe.WithBackends(&stripe.Backends{API: backend}))
+	prov := &Stripe{
+		instanceID:  "stripe-1",
+		config:      map[string]string{"currency": "CNY"},
+		initialized: true,
+		sc:          client,
+	}
+
+	_, err := prov.CreatePayment(context.Background(), payment.CreatePaymentRequest{
+		OrderID:            "ord_1002",
+		Amount:             "50.00",
+		Subject:            "New Customer Order",
+		UserID:             "88",
+		UserEmail:          "bob@example.com",
+		UserName:           "Bob",
+		InstanceSubMethods: "wxpay",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, backend.customerListCalls)
+	require.Equal(t, 1, backend.customerCreateCnt)
+	require.NotNil(t, backend.createdCustomer)
+	require.Equal(t, "bob@example.com", stripe.StringValue(backend.createdCustomer.Email))
+	require.Equal(t, "Bob", stripe.StringValue(backend.createdCustomer.Name))
+	require.Equal(t, "88", backend.createdCustomer.Metadata["userId"])
+	require.Equal(t, "cus_created_123", stripe.StringValue(backend.createdPI.Customer))
+	require.Nil(t, backend.createdPI.PaymentMethodOptions.Card)
+}
+
+func TestStripeCreatePaymentFallsBackWhenCustomerAPIFails(t *testing.T) {
+	backend := &stripeCreatePaymentBackend{
+		listErr:           fmt.Errorf("temporary stripe error"),
+		createCustomerErr: fmt.Errorf("temporary stripe error"),
+	}
+	client := stripe.NewClient("sk_test", stripe.WithBackends(&stripe.Backends{API: backend}))
+	prov := &Stripe{
+		instanceID:  "stripe-1",
+		config:      map[string]string{"currency": "CNY"},
+		initialized: true,
+		sc:          client,
+	}
+
+	resp, err := prov.CreatePayment(context.Background(), payment.CreatePaymentRequest{
+		OrderID:   "ord_1003",
+		Amount:    "10.00",
+		Subject:   "Fallback Order",
+		UserEmail: "carol@example.com",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "pi_created_123", resp.TradeNo)
+	require.Nil(t, backend.createdPI.Customer)
+	require.Equal(t, "carol@example.com", stripe.StringValue(backend.createdPI.ReceiptEmail))
 }
