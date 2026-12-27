@@ -1,8 +1,9 @@
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DataTable from '@/components/common/DataTable.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import SubsiteAdminView from '@/views/user/SubsiteAdminView.vue'
 
 const {
@@ -2203,10 +2204,13 @@ describe('SubsiteAdminView', () => {
     )
     expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.security.smtp.testSuccess')
 
-    // Switch custom email delivery to Cloudflare Email Service: tutorial renders, SMTP fields hide, Cloudflare payload saves & tests
+    // Switch custom email delivery to Cloudflare Email Service: tutorial renders collapsed by default and expands on click, SMTP fields hide, Cloudflare payload saves & tests
     wrapper.getComponent('[data-testid="security-smtp-provider-select"]').vm.$emit('update:modelValue', 'cloudflare')
     await flushPromises()
     expect(wrapper.find('[data-testid="cloudflare-email-guide"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cloudflare-email-guide-body"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="cloudflare-email-guide-toggle"]').trigger('click')
+    await flushPromises()
     expect(wrapper.find('[data-testid="cloudflare-email-guide-body"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="security-smtp-host"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="security-smtp-use-tls"]').exists()).toBe(false)
@@ -2388,11 +2392,18 @@ describe('SubsiteAdminView', () => {
     expect(wrapper.find('#subsite-group-form').exists()).toBe(true)
     expect(wrapper.find('[data-testid="edit-group-unconfigured-hint"]').exists()).toBe(true)
 
-    // Reset filter and search by display_name
+    // Reset filter and search by display_name (debounced 150ms for filteredGroups)
     await wrapper.get('[data-testid="owner-pricing-filter-reset"]').trigger('click')
-    await wrapper.get('[data-testid="owner-pricing-search"]').setValue('Gemini')
-    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+    vi.useFakeTimers()
+    try {
+      await wrapper.get('[data-testid="owner-pricing-search"]').setValue('Gemini')
+      vi.advanceTimersByTime(150)
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+    } finally {
+      vi.useRealTimers()
+    }
 
     // Configured hidden group with markup > floor publishes directly on one-click toggle
     await wrapper.get('[data-testid="toggle-group-visibility-12"]').trigger('click')
@@ -2986,12 +2997,15 @@ describe('SubsiteAdminView', () => {
       expect(wrapper.find('[data-testid="wizard-step3-troubleshoot-card"]').exists()).toBe(true)
       expect(wrapper.get('[data-testid="domain-wizard-card"]').text()).toContain('broken-apex.example')
 
-      // Mobile expanded DNS card shows explicit field labels + apex hint; disabled domain omits empty action row
+      // Mobile expanded DNS card shows explicit field labels + apex hint tooltip; disabled domain omits empty action row
       await wrapper.get('[data-testid="toggle-dns-domain-602"]').trigger('click')
-      const dnsPanelText = wrapper.get('[data-testid="domain-dns-details-602"]').text()
+      const dnsPanel = wrapper.get('[data-testid="domain-dns-details-602"]')
+      const dnsPanelText = dnsPanel.text()
       expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.name')
       expect(dnsPanelText).toContain('subsiteAdmin.domains.tableHeaders.value')
-      expect(dnsPanelText).toContain('subsiteAdmin.domains.apexRecordHint')
+      const apexTooltip = dnsPanel.findComponent(HelpTooltip)
+      expect(apexTooltip.exists()).toBe(true)
+      expect(apexTooltip.props('content')).toContain('subsiteAdmin.domains.apexRecordHint')
       expect(wrapper.find('[data-testid="mobile-domain-card-603"] .border-t').exists()).toBe(false)
 
       // Step 2 proactive apex tip shows on pending apex domain before verification fails
@@ -4400,6 +4414,43 @@ describe('SubsiteAdminView', () => {
     wrapper.unmount()
   })
 
+  it('supports hide-unrecharged toggle with persistence (#1406)', async () => {
+    apiMock.listUsers.mockResolvedValue({
+      items: [],
+      total: 0,
+      page: 1,
+      page_size: 20,
+      pages: 0,
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.users')
+
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ exclude_unrecharged: true }),
+    )
+
+    const toggle = wrapper.get('[data-testid="users-hide-unrecharged-toggle"]')
+    const switchBtn = toggle.find('button[role="switch"], input[type="checkbox"]')
+    expect(switchBtn.exists()).toBe(true)
+
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.objectContaining({ exclude_unrecharged: true }),
+    )
+    expect(localStorage.getItem('subsite-admin-users-hide-unrecharged')).toBe('true')
+
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.listUsers).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ exclude_unrecharged: true }),
+    )
+    expect(localStorage.getItem('subsite-admin-users-hide-unrecharged')).toBe('false')
+    wrapper.unmount()
+  })
+
   it('supports desktop header sort and mobile sort controls with page reset and filter preservation (#1203)', async () => {
     apiMock.listUsers.mockResolvedValue({
       items: [
@@ -4756,6 +4807,117 @@ describe('SubsiteAdminView', () => {
     expect(scrollWrap.exists()).toBe(true)
     const tabsRoot = scrollWrap.find('[role="tablist"]').element.parentElement
     expect(tabsRoot?.classList.contains('-mx-1')).toBe(false)
+
+    wrapper.unmount()
+  })
+
+  it('mounts non-overview tabs lazily on first visit and debounces ownerPricingSearch by 150ms', async () => {
+    apiMock.listGroups.mockResolvedValue({
+      items: [
+        {
+          group_id: 10,
+          group_name: 'Claude Pro',
+          display_name: 'Claude Pro',
+          platform: 'anthropic',
+          enabled: true,
+          floor_rate_multiplier: 1.0,
+          rate_multiplier: 1.5,
+          sort_order: 1,
+        },
+        {
+          group_id: 12,
+          group_name: 'Gemini Ultra',
+          display_name: 'Gemini Ultra',
+          platform: 'gemini',
+          enabled: true,
+          floor_rate_multiplier: 1.0,
+          rate_multiplier: 1.2,
+          sort_order: 2,
+        },
+      ],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    // On initial Overview load, heavy sibling tabs remain unmounted until first visit.
+    expect(wrapper.find('[data-testid="subsite-panel-overview"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="subsite-panel-domains"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-brand"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-pricing"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="subsite-panel-users"]').exists()).toBe(false)
+
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+    expect(wrapper.find('[data-testid="subsite-panel-pricing"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+
+    vi.useFakeTimers()
+    try {
+      const searchInput = wrapper.get('[data-testid="owner-pricing-search"]')
+      await searchInput.setValue('Gemini')
+      // Input value echoes immediately while filteredGroups waits 150ms.
+      expect((searchInput.element as HTMLInputElement).value).toBe('Gemini')
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+
+      vi.advanceTimersByTime(150)
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(false)
+
+      // Clearing search restores the full list immediately.
+      await searchInput.setValue('')
+      await nextTick()
+      expect(wrapper.find('[data-testid="edit-group-10"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="edit-group-12"]').exists()).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    wrapper.unmount()
+  })
+
+  it('toggles show_rate_change_hints from pricing tab and rolls back on failure', async () => {
+    apiMock.getOverview.mockResolvedValueOnce({
+      ...sampleOverview,
+      subsite: {
+        ...sampleOverview.subsite,
+        show_rate_change_hints: true,
+      },
+    })
+    apiMock.listGroups.mockResolvedValueOnce({ items: [] })
+    apiMock.updateBrand
+      .mockResolvedValueOnce({
+        site_name: sampleOverview.subsite.site_name,
+        logo_url: '',
+        contact_url: '',
+        footer_text: '',
+        show_rate_change_hints: false,
+      })
+      .mockRejectedValueOnce(new Error('network fail'))
+
+    const wrapper = mountView()
+    await flushPromises()
+    await clickTab(wrapper, 'subsiteAdmin.tabs.pricing')
+
+    const toggleWrap = wrapper.find('[data-testid="subsite-pricing-rate-change-hints-toggle"]')
+    expect(toggleWrap.exists()).toBe(true)
+
+    const switchBtn = wrapper.get('[data-testid="subsite-pricing-rate-change-hints-switch"]')
+    expect(switchBtn.attributes('aria-checked')).toBe('true')
+
+    // Turn off -> calls updateBrand({ show_rate_change_hints: false }) and persists false.
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenCalledWith({ show_rate_change_hints: false })
+    expect(switchBtn.attributes('aria-checked')).toBe('false')
+    expect(showSuccessMock).toHaveBeenCalledWith('subsiteAdmin.pricing.rateChangeHints.savedOff')
+
+    // Turn back on fails -> rolls back to false and shows error.
+    await switchBtn.trigger('click')
+    await flushPromises()
+    expect(apiMock.updateBrand).toHaveBeenLastCalledWith({ show_rate_change_hints: true })
+    expect(switchBtn.attributes('aria-checked')).toBe('false')
+    expect(showErrorMock).toHaveBeenCalled()
 
     wrapper.unmount()
   })

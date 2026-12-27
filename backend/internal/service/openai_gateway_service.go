@@ -1447,6 +1447,9 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 				if err != nil {
 					return "", "", err
 				}
+				if err := ctx.Err(); err != nil {
+					return "", "", err
+				}
 				return accessToken, "oauth", nil
 			}
 			accessToken := account.GetGrokAccessToken()
@@ -1459,6 +1462,9 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *Acco
 		if s.openAITokenProvider != nil {
 			accessToken, err := s.openAITokenProvider.GetAccessToken(ctx, account)
 			if err != nil {
+				return "", "", err
+			}
+			if err := ctx.Err(); err != nil {
 				return "", "", err
 			}
 			return accessToken, "oauth", nil

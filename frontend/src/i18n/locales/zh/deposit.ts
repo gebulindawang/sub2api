@@ -16,6 +16,16 @@ export default {
       // 没有新鲜证据不等于出问题：只说明还在检测，不吓用户。
       unknown: '状态检测中',
     },
+    // 紧凑网络胶囊仅在降级/异常时显示短提示，正常网络只留状态圆点避免满屏重复。
+    networkChipAlert: {
+      slow: '较慢',
+      delayed: '延迟',
+      paused: '暂停',
+      stalled: '异常',
+    },
+    sharedAddressRailEvm: 'EVM 同址',
+    sharedAddressRailCount: '{n} 链同址',
+    sharedAddressNote: '{chains} 通用此地址',
     // 徽标上的到账时间。有预估时间时把时间拼进来，别让用户再去别处找。
     networkStatusDetail: {
       availableEta: '可充值 · 约 {time}到账',
@@ -50,16 +60,16 @@ export default {
     copyAddress: '复制充值地址',
     copyFailed: '复制失败，请长按或选中上方地址复制。',
     qrFailed: '二维码暂不可用，请复制地址。',
-    networkNotice: '请通过 {network} 网络转入 {tokens}，并核对钱包中的网络与代币。',
-    nativeNotice: '请通过 {network} 网络转入 {asset}（该网络的原生主网币），并核对钱包中的网络与币种。',
+    networkNotice: '仅通过 {network} 转入 {tokens}，转账前请核对网络与币种。',
+    nativeNotice: '仅通过 {network} 转入原生币 {asset}，转账前请核对网络与币种。',
     creditDetails: '到账说明',
     creditDetailsHint: '核对汇率与入账限额',
     rateLabel: '入账汇率',
     rateBonusBadge: '含 +{percent}% 赠送',
     settlementBonusBadge: '充值加赠 +{percent}%',
-    rateSourceOkx: '币安 + 欧易 C2C 参考均价 · 每 10 分钟更新',
-    rateSourceOkxUpdated: '币安 + 欧易 C2C 参考均价 · 更新于 {time}',
-    settlementOkxPending: '按入账时币安 + 欧易 C2C 各最低 5 档均价自动结算',
+    rateSourceOkx: '币安/欧易 C2C 均价 · 10 分钟更新',
+    rateSourceOkxUpdated: '币安/欧易 C2C 均价 · {time} 更新',
+    settlementOkxPending: '按入账时币安 + 欧易 C2C 卖 U 最高 5 档去极值均价自动结算',
     balanceUnits: '余额单位',
     minLabel: '最小入账金额',
     maxLabel: '单笔自动入账上限',

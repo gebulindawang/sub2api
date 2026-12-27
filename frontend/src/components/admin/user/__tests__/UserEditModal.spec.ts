@@ -5,8 +5,9 @@ import type { AdminUser } from '@/types'
 import Select from '@/components/common/Select.vue'
 import UserEditModal from '../UserEditModal.vue'
 
-const { update, updateUserAttributeValues, listUserTeams, showSuccess, showError } = vi.hoisted(() => ({
+const { update, sendUserPasswordResetLink, updateUserAttributeValues, listUserTeams, showSuccess, showError } = vi.hoisted(() => ({
   update: vi.fn(),
+  sendUserPasswordResetLink: vi.fn(),
   updateUserAttributeValues: vi.fn(),
   listUserTeams: vi.fn(),
   showSuccess: vi.fn(),
@@ -15,7 +16,7 @@ const { update, updateUserAttributeValues, listUserTeams, showSuccess, showError
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    users: { update },
+    users: { update, sendUserPasswordResetLink },
     userAttributes: { updateUserAttributeValues },
     teams: { listUserTeams }
   }
@@ -41,36 +42,57 @@ vi.mock('vue-i18n', async (importOriginal) => ({
   })
 }))
 
-const mountModal = (concurrency: number, role: AdminUser['role'] = 'user', id = 7) => mount(UserEditModal, {
-  props: {
-    show: true,
-    user: { id, email: 'user@example.test', username: 'user', notes: '', role, concurrency, rpm_limit: 0 } as AdminUser
-  },
-  global: {
-    stubs: {
-      BaseDialog: {
-        props: ['show', 'title'],
-        template: '<div v-if="show"><slot /><slot name="footer" /></div>'
-      },
-      Select: true,
-      Icon: true,
-      UserAttributeForm: true,
-      TotpStepUpDialog: true
+const mountModal = (
+  concurrency: number,
+  roleOrOverrides: AdminUser['role'] | Record<string, unknown> = 'user',
+  id = 7
+) => {
+  const overrides = typeof roleOrOverrides === 'string'
+    ? { role: roleOrOverrides, id }
+    : roleOrOverrides
+  return mount(UserEditModal, {
+    props: {
+      show: true,
+      user: {
+        id: 7,
+        email: 'user@example.test',
+        username: 'user',
+        notes: '',
+        role: 'user',
+        status: 'active',
+        concurrency,
+        rpm_limit: 0,
+        ...overrides
+      } as AdminUser
+    },
+    global: {
+      stubs: {
+        BaseDialog: {
+          props: ['show', 'title'],
+          template: '<div v-if="show"><slot /><slot name="footer" /></div>'
+        },
+        Select: true,
+        Icon: true,
+        UserAttributeForm: true,
+        TotpStepUpDialog: true
+      }
     }
-  }
-})
+  })
+}
 
 describe('UserEditModal concurrency', () => {
   beforeEach(() => {
     auth.user.id = 1
     auth.isDelegatedAdmin = false
     update.mockReset()
+    sendUserPasswordResetLink.mockReset()
     updateUserAttributeValues.mockReset()
     listUserTeams.mockReset()
     showSuccess.mockReset()
     showError.mockReset()
     update.mockResolvedValue({})
     listUserTeams.mockResolvedValue([])
+    sendUserPasswordResetLink.mockResolvedValue({ user_id: 7, email_masked: 'u***r@example.test', expires_in_minutes: 30 })
   })
 
   // Regression coverage for issue #5977: the gateway treats concurrency <= 0 as
@@ -137,5 +159,23 @@ describe('UserEditModal concurrency', () => {
     await flushPromises()
 
     expect(update).toHaveBeenCalledWith(7, { username: 'user', notes: '' })
+  })
+
+  it('shows send-reset-link button only for active non-admin deliverable emails and invokes API', async () => {
+    const activeUser = mountModal(1)
+    const btn = activeUser.get('[data-testid="edit-user-send-reset-link-btn"]')
+    await btn.trigger('click')
+    await flushPromises()
+    expect(sendUserPasswordResetLink).toHaveBeenCalledWith(7)
+    expect(showSuccess).toHaveBeenCalled()
+
+    const adminUser = mountModal(1, { role: 'admin' })
+    expect(adminUser.find('[data-testid="edit-user-send-reset-link-btn"]').exists()).toBe(false)
+
+    const syntheticUser = mountModal(1, { email: 'linuxdo_12@linuxdo-connect.invalid' })
+    expect(syntheticUser.find('[data-testid="edit-user-send-reset-link-btn"]').exists()).toBe(false)
+
+    const disabledUser = mountModal(1, { status: 'disabled' })
+    expect(disabledUser.find('[data-testid="edit-user-send-reset-link-btn"]').exists()).toBe(false)
   })
 })

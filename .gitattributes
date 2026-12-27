@@ -19,3 +19,6 @@ Dockerfile text eol=lf
 .build-tmp/package-linux-sub2api-2.4.26/sub2api filter=lfs diff=lfs merge=lfs -text
 .build-tmp/package-sub2api-2.4.26/sub2api-linux-amd64 filter=lfs diff=lfs merge=lfs -text
 .build-tmp/server-linux-amd64 filter=lfs diff=lfs merge=lfs -text
+
+# Solidity 智能合约文件（确保跨平台编译字节码与 Sourcify 元数据哈希一致）
+*.sol text eol=lf

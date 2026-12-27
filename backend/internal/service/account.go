@@ -1482,6 +1482,57 @@ func ValidateAccountCircuitBreakerExtra(extra map[string]any) error {
 	return nil
 }
 
+// CountTokensRateLimitFallbackExtraKey is the accounts.extra key controlling
+// per-account fallback behavior for Anthropic /v1/messages/count_tokens when
+// upstream enforces strict rate limits (HTTP 429) or when local-only estimation
+// is desired.
+const (
+	CountTokensRateLimitFallbackExtraKey      = "count_tokens_rate_limit_fallback"
+	CountTokensRateLimitFallbackOff           = "off"
+	CountTokensRateLimitFallbackLocalEstimate = "local_estimate"
+	CountTokensRateLimitFallbackReturn404     = "return_404"
+	CountTokensRateLimitFallbackLocalOnly     = "local_only"
+)
+
+// ValidateCountTokensRateLimitFallbackExtra validates and canonicalizes
+// optional extra["count_tokens_rate_limit_fallback"].
+func ValidateCountTokensRateLimitFallbackExtra(extra map[string]any) error {
+	if extra == nil {
+		return nil
+	}
+	raw, exists := extra[CountTokensRateLimitFallbackExtraKey]
+	if !exists {
+		return nil
+	}
+	if raw == nil {
+		extra[CountTokensRateLimitFallbackExtraKey] = CountTokensRateLimitFallbackOff
+		return nil
+	}
+	str, ok := raw.(string)
+	if !ok {
+		return infraerrors.BadRequest(
+			"INVALID_COUNT_TOKENS_RATE_LIMIT_FALLBACK",
+			"count_tokens_rate_limit_fallback must be one of: off, local_estimate, return_404, local_only",
+		)
+	}
+	normalized := strings.TrimSpace(strings.ToLower(str))
+	switch normalized {
+	case "", CountTokensRateLimitFallbackOff:
+		extra[CountTokensRateLimitFallbackExtraKey] = CountTokensRateLimitFallbackOff
+		return nil
+	case CountTokensRateLimitFallbackLocalEstimate,
+		CountTokensRateLimitFallbackReturn404,
+		CountTokensRateLimitFallbackLocalOnly:
+		extra[CountTokensRateLimitFallbackExtraKey] = normalized
+		return nil
+	default:
+		return infraerrors.BadRequest(
+			"INVALID_COUNT_TOKENS_RATE_LIMIT_FALLBACK",
+			"count_tokens_rate_limit_fallback must be one of: off, local_estimate, return_404, local_only",
+		)
+	}
+}
+
 // IsRelayAPIKeyAccount reports whether this account is an API key that points at
 // a relay or aggregator (a custom base_url) rather than the vendor's own API.
 //
@@ -1853,6 +1904,14 @@ func (a *Account) GetOpenAIBaseURL() string {
 			if baseURL, ok := baseURLs[APIProtocolChatCompletions].(string); ok && strings.TrimSpace(baseURL) != "" {
 				return strings.TrimSpace(baseURL)
 			}
+			if a.Type == AccountTypeAPIKey || a.Type == AccountTypeUpstream {
+				if baseURL := strings.TrimSpace(a.GetCredential("base_url")); baseURL != "" {
+					return baseURL
+				}
+			}
+			if baseURL, ok := baseURLs[APIProtocolResponses].(string); ok && strings.TrimSpace(baseURL) != "" {
+				return strings.TrimSpace(baseURL)
+			}
 		}
 	}
 	if a.IsCloudflareOpenAI() {
@@ -2106,12 +2165,43 @@ func (a *Account) GetOpenAIFormatBaseURL() string {
 		}
 		return DefaultZhipuPayGBaseURL
 	case PlatformDeepseek:
+		if a.Type == AccountTypeAPIKey || a.Type == AccountTypeUpstream {
+			if customBase := strings.TrimSpace(a.GetCredential("base_url")); customBase != "" {
+				return deepSeekOpenAIFormatBaseURLFromAnthropic(customBase)
+			}
+		}
 		return DefaultDeepseekBaseURL
 	case PlatformMiniMax:
 		return DefaultMiniMaxBaseURL
 	default:
 		return a.GetOpenAIBaseURL()
 	}
+}
+
+// deepSeekOpenAIFormatBaseURLFromAnthropic derives an OpenAI-format base URL
+// from a DeepSeek api_protocol=anthropic account's base_url without ever falling
+// back to api.deepseek.com for third-party relays (preventing relay API key leaks).
+func deepSeekOpenAIFormatBaseURLFromAnthropic(rawBaseURL string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	if trimmed == "" {
+		return DefaultDeepseekBaseURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" {
+		return trimmed
+	}
+	if strings.EqualFold(parsed.Hostname(), "api.deepseek.com") {
+		return DefaultDeepseekBaseURL
+	}
+	lowerPath := strings.ToLower(parsed.Path)
+	switch {
+	case strings.HasSuffix(lowerPath, "/anthropic/v1"):
+		parsed.Path = parsed.Path[:len(parsed.Path)-len("/anthropic/v1")]
+	case strings.HasSuffix(lowerPath, "/anthropic"):
+		parsed.Path = parsed.Path[:len(parsed.Path)-len("/anthropic")]
+	}
+	parsed.RawPath = ""
+	return strings.TrimRight(parsed.String(), "/")
 }
 
 // GetCNAPIKey 返回国产 OpenAI 兼容供应商账号的 api_key 凭据（kimi/zhipu/deepseek）。
@@ -2895,6 +2985,29 @@ func (a *Account) IsAnthropicAPIKeyPassthroughEnabled() bool {
 	}
 	enabled, ok := a.Extra["anthropic_passthrough"].(bool)
 	return ok && enabled
+}
+
+// GetCountTokensRateLimitFallbackMode 返回 Anthropic API Key 账号在
+// /v1/messages/count_tokens 遇到上游 429 限流（或强制本地估算）时的降级模式。
+// 仅对 Anthropic API Key 账号生效；字段缺失或非法时回落 off（原样转发上游）。
+func (a *Account) GetCountTokensRateLimitFallbackMode() string {
+	if a == nil || a.Platform != PlatformAnthropic || a.Type != AccountTypeAPIKey || a.Extra == nil {
+		return CountTokensRateLimitFallbackOff
+	}
+	raw, ok := a.Extra[CountTokensRateLimitFallbackExtraKey].(string)
+	if !ok {
+		return CountTokensRateLimitFallbackOff
+	}
+	switch strings.TrimSpace(strings.ToLower(raw)) {
+	case CountTokensRateLimitFallbackLocalEstimate:
+		return CountTokensRateLimitFallbackLocalEstimate
+	case CountTokensRateLimitFallbackReturn404:
+		return CountTokensRateLimitFallbackReturn404
+	case CountTokensRateLimitFallbackLocalOnly:
+		return CountTokensRateLimitFallbackLocalOnly
+	default:
+		return CountTokensRateLimitFallbackOff
+	}
 }
 
 // WebSearch 模拟三态常量

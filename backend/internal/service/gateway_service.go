@@ -835,6 +835,9 @@ type UpstreamFailoverError struct {
 	// ErrUpstreamContextCanceled) for errors.Is inspection without altering
 	// legacy Error() formatting.
 	Cause error
+	// streamUsageLimitReached 标记流内 usage_limit_reached：账号未消耗同账号重试窗口
+	// 就直接切换，因此换号只受常规切换上限约束，不受 OAuth 429 的账号数上限约束。
+	streamUsageLimitReached bool
 }
 
 func (e *UpstreamFailoverError) Unwrap() error {
@@ -975,6 +978,10 @@ type GatewayService struct {
 	// asyncSessionWrites offloads best-effort sticky session bindings/TTL
 	// refreshes and failed-affinity writes in production Wire bootstrap.
 	asyncSessionWrites gatewayAsyncWritePool
+
+	// countTokensRateLimit tracks short per-account cooldowns exclusively for
+	// /v1/messages/count_tokens 429 fallback modes; never affects /v1/messages.
+	countTokensRateLimit countTokensRateLimitGuard
 }
 
 // EnableAsyncSessionWrites starts the bounded background pool for best-effort

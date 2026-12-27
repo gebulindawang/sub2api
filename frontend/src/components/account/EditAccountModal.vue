@@ -215,6 +215,7 @@
                 <p class="mt-2 wrap-anywhere rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
                   {{ t('admin.accounts.cnProviders.zhipuTeam.help.example') }}
                 </p>
+                <p class="mt-2 text-muted">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
               </HelpTooltip>
             </div>
             <div class="mt-2 grid gap-4 sm:grid-cols-2">
@@ -225,7 +226,6 @@
                 <UInput v-model="editZhipuProject" type="text" :placeholder="t('admin.accounts.cnProviders.zhipuTeam.projectPlaceholder')" class="w-full" />
               </UFormField>
             </div>
-            <p class="mt-1.5 text-xs text-muted mt-2">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
           </div>
   
           <UFormField :label="t('admin.accounts.apiKey')">
@@ -266,12 +266,12 @@
               v-if="formCaps.showOriginChangeSecretWarning && editSyncBlockedReason"
               color="warning"
               variant="subtle"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               data-testid="edit-account-origin-change-warning"
               :description="t('admin.accounts.originChangeSecretWarning')"
               class="mt-2"
             />
-            <template #help><span class="block">{{ t('admin.accounts.leaveEmptyToKeep') }}</span><span v-if="formCaps.showOriginChangeSecretWarning" class="block text-warning">{{ t('admin.accounts.originChangeSecretWarning') }}</span><span v-if="account.type === 'cloudflare'" class="block">{{ t('admin.accounts.openai.cloudflareApiTokenHint') }}</span></template>
+            <template #help><span class="block">{{ t('admin.accounts.leaveEmptyToKeep') }}</span><span v-if="formCaps.showOriginChangeSecretWarning && !editSyncBlockedReason" class="block text-warning">{{ t('admin.accounts.originChangeSecretWarning') }}</span><span v-if="account.type === 'cloudflare'" class="block">{{ t('admin.accounts.openai.cloudflareApiTokenHint') }}</span></template>
           </UFormField>
         </div>
 
@@ -307,7 +307,7 @@
               v-if="formCaps.showOriginChangeSecretWarning && editSyncBlockedReason"
               color="warning"
               variant="subtle"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               data-testid="edit-account-origin-change-warning"
               :description="t('admin.accounts.originChangeSecretWarning')"
               class="mt-2"
@@ -412,9 +412,9 @@
           </HintFormField>
   
           <!-- Shared: Force Global -->
-          <div>
+          <div class="flex items-center gap-1">
             <UCheckbox v-model="editBedrockForceGlobal" :label="t('admin.accounts.bedrockForceGlobal')" />
-            <p class="mt-1.5 text-xs text-muted mt-1">{{ t('admin.accounts.bedrockForceGlobalHint') }}</p>
+            <HelpTooltip trigger="auto" :content="t('admin.accounts.bedrockForceGlobalHint')" :aria-label="t('admin.accounts.bedrockForceGlobal')" />
           </div>
         </div>
 
@@ -656,9 +656,8 @@
                     · {{ t(`admin.accounts.grokMediaEligibility.reasons.${grokMediaEligibilityState.reason}`) }}
                   </span>
                 </div>
-                <UAlert v-if="grokMediaEligibilityMode === 'enabled'" color="warning" variant="subtle" icon="i-lucide-triangle-alert" :description="t('admin.accounts.grokMediaEligibility.forceEnableWarning')" />
-                <p v-else-if="grokMediaEligibilityMode === 'auto'" class="text-xs text-muted">
-                  {{ t('admin.accounts.grokMediaEligibility.autoHint') }}
+                <p v-if="grokMediaEligibilityMode === 'enabled'" class="text-xs text-warning">
+                  {{ t('admin.accounts.grokMediaEligibility.forceEnableWarning') }}
                 </p>
               </div>
             </div>
@@ -667,7 +666,7 @@
             <div v-if="headerOverrideCapable">
               <SettingRow
                 :label="t('admin.accounts.headerOverride.title')"
-                :hint="t('admin.accounts.headerOverride.hint')"
+                :hint="[t('admin.accounts.headerOverride.hint'), t('admin.accounts.headerOverride.info')]"
                 :on="headerOverrideEnabled"
               >
                 <template #control>
@@ -676,8 +675,6 @@
               </SettingRow>
 
               <div v-if="headerOverrideEnabled" class="space-y-3 pb-3 ps-4">
-                <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.headerOverride.info')" />
-
                 <HeaderOverrideEditor
                   :rows="headerOverrideRows"
                   :allow-variables="headerOverrideAllowVariables"
@@ -788,7 +785,7 @@
             <div v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isSparkShadow" data-testid="auto-reset-credit-settings">
               <SettingRow
                 :label="t('admin.accounts.autoResetCredit.title')"
-                :hint="t('admin.accounts.autoResetCredit.hint')"
+                :hint="[t('admin.accounts.autoResetCredit.hint'), t('admin.accounts.autoResetCredit.thresholdHint')]"
                 :on="autoResetCreditEnabled"
                 :summary="autoResetCreditSummary"
               >
@@ -837,15 +834,17 @@
                         />
                       </div>
                     </div>
-                    <p class="text-xs text-muted">{{ t('admin.accounts.autoResetCredit.thresholdHint') }}</p>
 
                     <div class="space-y-2 border-t border-default pt-3">
-                      <UCheckbox
-                        v-model="autoResetCreditExpiryEnabled"
-                        :disabled="!autoResetCreditEnabled"
-                        :label="t('admin.accounts.autoResetCredit.enableExpiry')"
-                        data-testid="auto-reset-credit-expiry-enabled"
-                      />
+                      <div class="flex items-center gap-1">
+                        <UCheckbox
+                          v-model="autoResetCreditExpiryEnabled"
+                          :disabled="!autoResetCreditEnabled"
+                          :label="t('admin.accounts.autoResetCredit.enableExpiry')"
+                          data-testid="auto-reset-credit-expiry-enabled"
+                        />
+                        <HelpTooltip trigger="auto" :content="t('admin.accounts.autoResetCredit.expiryHint')" :aria-label="t('admin.accounts.autoResetCredit.enableExpiry')" />
+                      </div>
                       <div class="grid grid-cols-2 gap-3">
                         <UFormField :label="t('admin.accounts.autoResetCredit.expiryLeadTime')">
                           <UInput
@@ -871,7 +870,6 @@
                           />
                         </UFormField>
                       </div>
-                      <p class="text-xs text-muted">{{ t('admin.accounts.autoResetCredit.expiryHint') }}</p>
                       <div
                         v-if="autoResetCreditEnabled && autoResetCreditExpiryEnabled"
                         class="mt-2 space-y-1 rounded-lg bg-elevated/60 p-3 text-sm"
@@ -1001,6 +999,7 @@
             v-model:open-a-i-image-size-tiers="openAIImageSizeTiers"
             v-model:anthropic-passthrough-enabled="anthropicPassthroughEnabled"
             v-model:anthropic-a-p-i-key-auth-scheme="anthropicAPIKeyAuthScheme"
+            v-model:anthropic-count-tokens-fallback-mode="anthropicCountTokensFallbackMode"
             v-model:web-search-emulation-mode="webSearchEmulationMode"
             v-model:codex-c-l-i-only-enabled="codexCLIOnlyEnabled"
             v-model:codex-c-l-i-only-app-server-enabled="codexCLIOnlyAppServerEnabled"
@@ -1094,9 +1093,9 @@
                   data-testid="upstream-billing-probe-intervals"
                 >
                   <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <UFormField
+                    <HintFormField
                       :label="t('admin.accounts.upstreamBilling.customRateInterval')"
-                      :help="t('admin.accounts.upstreamBilling.customIntervalHint')"
+                      :hint="t('admin.accounts.upstreamBilling.customIntervalHint')"
                     >
                       <UInput
                         v-model="upstreamBillingProbeIntervalInput"
@@ -1108,10 +1107,10 @@
                         data-testid="upstream-billing-probe-interval-input"
                         class="w-full"
                       />
-                    </UFormField>
-                    <UFormField
+                    </HintFormField>
+                    <HintFormField
                       :label="t('admin.accounts.upstreamBilling.customBalanceInterval')"
-                      :help="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
+                      :hint="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
                     >
                       <UInput
                         v-model="upstreamBillingProbeBalanceIntervalInput"
@@ -1123,7 +1122,7 @@
                         data-testid="upstream-billing-probe-balance-interval-input"
                         class="w-full"
                       />
-                    </UFormField>
+                    </HintFormField>
                   </div>
                 </div>
               </div>
@@ -1179,7 +1178,7 @@
                   </template>
                   <template v-if="showOpenAIIgnoreDefaultServiceTierDowngradeHint" #status>
                     <p
-                      class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+                      class="text-xs text-muted"
                       data-testid="openai-ignore-default-service-tier-downgrade-hint"
                     >
                       {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
@@ -1352,6 +1351,7 @@ import {
   useOpenAIEndpointCapabilities,
   useTempUnschedForm,
   type AnthropicAPIKeyAuthScheme,
+  type AnthropicCountTokensFallbackMode,
   type CodexFingerprintMode
 } from '@/components/account/sections/useAccountFormPayload'
 import BaseDialog from '@/components/common/BaseDialog.vue'
@@ -1427,6 +1427,7 @@ import { createStableObjectKeyResolver } from '@/utils/stableObjectKey'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import { allSelectedGroupsEnableLongContextPricing } from '@/components/account/longContextBilling'
 import { ensureSubmittableAccountConcurrency } from '@/components/account/accountConcurrency'
+import { normalizeAccountLoadFactor } from '@/components/account/accountLoadFactor'
 import {
   OPENAI_IGNORE_DEFAULT_SERVICE_TIER_DOWNGRADE_EXTRA_KEY,
   isCustomOpenAIBaseUrl
@@ -1442,7 +1443,9 @@ import {
   getPresetMappingsByPlatform,
   buildModelMappingObject,
   splitModelMappingObject,
-  dropMappingsShadowedByWhitelist
+  isValidWildcardPattern,
+  reconcileCombinedModelRestrictions,
+  type ModelRestrictionConflictWinner
 } from '@/composables/useModelWhitelist'
 import { getActivePinia } from 'pinia'
 import { useOnboardingStore } from '@/stores/onboarding'
@@ -2206,6 +2209,7 @@ type CodexImageToolMode = 'inherit' | 'enabled' | 'disabled' | 'block'
 const codexImageToolMode = ref<CodexImageToolMode>('inherit')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
+const anthropicCountTokensFallbackMode = ref<AnthropicCountTokensFallbackMode>('off')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
 const {
@@ -2636,22 +2640,91 @@ const expiresAtInput = computed({
 })
 
 // Watchers
+// Track per-key last-edited side so combined-mode saves honor both workflows:
+//   - Adding/editing a mapping `S -> T` when `S` is already in whitelist lets the
+//     new mapping win instead of being silently discarded (Issue #1417).
+//   - Adding/syncing `S` into whitelist when a stale mapping `S -> T` exists lets
+//     the freshly whitelisted identity entry win (commit 5e163e2f5).
+// Kept non-destructive: typing/deleting a mapping never mutates allowedModels.
+const modelRestrictionKeyWinners = new Map<string, ModelRestrictionConflictWinner>()
+let prevAllowedModelKeys = new Set<string>()
+let prevModelMappingTargets = new Map<string, string>()
+let resettingModelRestriction = false
+
+const snapshotAllowedKeys = (models: string[]) =>
+  new Set(models.map((m) => m.trim()).filter((m) => m.length > 0 && !m.includes('*')))
+
+const snapshotMappingTargets = (mappings: Array<{ from: string; to: string }>) => {
+  const out = new Map<string, string>()
+  for (const entry of mappings) {
+    const from = entry.from.trim()
+    const to = entry.to.trim()
+    if (from && to && isValidWildcardPattern(from) && !to.includes('*')) {
+      out.set(from, to)
+    }
+  }
+  return out
+}
+
+watch(
+  allowedModels,
+  () => {
+    const curr = snapshotAllowedKeys(allowedModels.value)
+    if (!resettingModelRestriction) {
+      for (const key of curr) {
+        if (!prevAllowedModelKeys.has(key)) {
+          modelRestrictionKeyWinners.set(key, 'whitelist')
+        }
+      }
+    }
+    prevAllowedModelKeys = curr
+  },
+  { deep: true, flush: 'sync' }
+)
+
+watch(
+  modelMappings,
+  () => {
+    const curr = snapshotMappingTargets(modelMappings.value)
+    if (!resettingModelRestriction) {
+      for (const [from, to] of curr) {
+        if (from !== to && prevModelMappingTargets.get(from) !== to) {
+          modelRestrictionKeyWinners.set(from, 'mapping')
+        }
+      }
+    }
+    prevModelMappingTargets = curr
+  },
+  { deep: true, flush: 'sync' }
+)
+
 const loadModelRestrictionFromMapping = (rawMapping?: Record<string, unknown>) => {
   const parsed = splitModelMappingObject(rawMapping)
-  allowedModels.value = parsed.allowedModels
-  modelMappings.value = parsed.modelMappings
+  resettingModelRestriction = true
+  try {
+    modelRestrictionKeyWinners.clear()
+    allowedModels.value = parsed.allowedModels
+    modelMappings.value = parsed.modelMappings
+    prevAllowedModelKeys = snapshotAllowedKeys(parsed.allowedModels)
+    prevModelMappingTargets = snapshotMappingTargets(parsed.modelMappings)
+  } finally {
+    resettingModelRestriction = false
+  }
   modelRestrictionMode.value =
     parsed.modelMappings.length > 0 && parsed.allowedModels.length === 0
       ? 'mapping'
       : 'whitelist'
 }
 
-const buildModelRestrictionMapping = () =>
-  buildModelMappingObject(
-    'combined',
+const buildModelRestrictionMapping = () => {
+  const reconciled = reconcileCombinedModelRestrictions(
     allowedModels.value,
-    dropMappingsShadowedByWhitelist(allowedModels.value, modelMappings.value)
+    modelMappings.value,
+    modelRestrictionKeyWinners,
+    modelRestrictionMode.value
   )
+  return buildModelMappingObject('combined', reconciled.allowedModels, reconciled.mappings)
+}
 
 const applyOpenAIModelMappingCredentials = (credentials: Record<string, unknown>) => {
   const shouldApplyModelMapping = !openaiPassthroughEnabled.value
@@ -2690,7 +2763,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   form.notes = newAccount.notes || ''
   form.proxy_id = newAccount.proxy_id
   form.concurrency = newAccount.concurrency
-  form.load_factor = newAccount.load_factor ?? null
+  form.load_factor = normalizeAccountLoadFactor(newAccount.load_factor)
   form.priority = newAccount.priority
   form.rate_multiplier = newAccount.rate_multiplier ?? 1
   rateMultiplierInput.value = String(newAccount.rate_multiplier ?? 1)
@@ -2829,6 +2902,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   codexImageToolMode.value = 'inherit'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+  anthropicCountTokensFallbackMode.value = 'off'
   webSearchEmulationMode.value = 'default'
   if (newAccount.platform === 'openai' && (newAccount.type === 'oauth' || newAccount.type === 'setup-token' || newAccount.type === 'apikey')) {
     openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
@@ -2928,6 +3002,11 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     anthropicAPIKeyAuthScheme.value = extra?.anthropic_apikey_auth_scheme === 'authorization_bearer'
       ? 'authorization_bearer'
       : 'x_api_key'
+    const ctFallback = extra?.count_tokens_rate_limit_fallback
+    anthropicCountTokensFallbackMode.value =
+      ctFallback === 'local_estimate' || ctFallback === 'return_404' || ctFallback === 'local_only'
+        ? ctFallback
+        : 'off'
     // 三态：string "default"/"enabled"/"disabled"，向后兼容旧 bool
     const wsVal = extra?.web_search_emulation
     if (wsVal === 'enabled' || wsVal === 'disabled') {
@@ -4026,6 +4105,11 @@ const handleSubmit = async () => {
         newExtra.anthropic_apikey_auth_scheme = 'authorization_bearer'
       } else {
         delete newExtra.anthropic_apikey_auth_scheme
+      }
+      if (anthropicCountTokensFallbackMode.value === 'off') {
+        delete newExtra.count_tokens_rate_limit_fallback
+      } else {
+        newExtra.count_tokens_rate_limit_fallback = anthropicCountTokensFallbackMode.value
       }
       if (webSearchEmulationMode.value === 'default') {
         delete newExtra.web_search_emulation

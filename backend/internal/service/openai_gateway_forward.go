@@ -166,6 +166,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// 显式为 null 的工具 Schema type，否则 upstream 的 400 会被归一成可重试的 502，
 	// 同一份坏定义在账号池里反复重放。
 	if sanitizedToolBody, toolSchemaSanitized, toolSchemaErr := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform); toolSchemaErr != nil {
+		if isOpenAIResponsesToolSchemaInputError(toolSchemaErr) {
+			MarkOpsRequestScopedError(c, "invalid_request_error")
+			if c != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
+					"type": "invalid_request_error", "message": openAIResponsesToolSchemaClientErrorMessage(toolSchemaErr),
+				}})
+			}
+		}
 		return nil, toolSchemaErr
 	} else if toolSchemaSanitized {
 		body = sanitizedToolBody
@@ -1536,7 +1544,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				)
 				continue
 			}
-			if shouldFallbackOpenAIResponsesToChatOnUnsupportedEndpoint(account, c, resp.StatusCode) {
+			if shouldFallbackOpenAIResponsesToChatOnUnsupportedEndpoint(account, c, resp.StatusCode, upstreamMsg, respBody) {
 				logger.LegacyPrintf(
 					"service.openai_gateway",
 					"[OpenAI] /v1/responses unsupported, falling back to /v1/chat/completions (account: %s, status: %d)",
@@ -1951,8 +1959,8 @@ func openAIStickyYieldsToNativeResponses(ctx context.Context, account *Account) 
 	return openAIPreferNativeResponses(ctx) && !openAIAccountServesInboundResponsesNatively(account)
 }
 
-func shouldFallbackOpenAIResponsesToChatOnUnsupportedEndpoint(account *Account, c *gin.Context, status int) bool {
-	if isResponsesEndpointSupportedByStatus(status) {
+func shouldFallbackOpenAIResponsesToChatOnUnsupportedEndpoint(account *Account, c *gin.Context, status int, upstreamMsg string, respBody []byte) bool {
+	if !isResponsesEndpointUnsupportedHTTPResponse(status, upstreamMsg, respBody) {
 		return false
 	}
 	if account == nil || account.Type != AccountTypeAPIKey {
@@ -1962,6 +1970,9 @@ func shouldFallbackOpenAIResponsesToChatOnUnsupportedEndpoint(account *Account, 
 		return false
 	}
 	if shouldPreemptivelyConvertInboundResponsesToChat(account) {
+		return false
+	}
+	if openai_compat.ResolveResponsesSupport(account.Extra) == openai_compat.ResponsesSupportYes {
 		return false
 	}
 	return true

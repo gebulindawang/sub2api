@@ -194,6 +194,12 @@ func (s *PaymentService) PrepareRefund(ctx context.Context, oid int64, amt float
 	if amt <= 0 || refundAmountExceedsClawbackAdjustedCapExact(decimal.NewFromFloat(amt), remainingRefundableExact, remainingBeforeClawbackExact, orderCurrency) {
 		return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
 	}
+	if amt > remainingRefundable {
+		amt = roundOrderAmountForCurrency(remainingRefundable, orderCurrency)
+		if amt <= 0 {
+			return nil, nil, infraerrors.BadRequest("REFUND_AMOUNT_EXCEEDED", "refund amount exceeds recharge")
+		}
+	}
 	ga := calculateGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
 	if clawbackReducedCap {
 		ga = calculateProportionalGatewayRefundAmount(o.Amount, o.PayAmount, amt, orderCurrency)
@@ -480,7 +486,7 @@ func calculateSubscriptionDaysToDeductFromSummary(o *PaymentOrder, p *RefundPlan
 	}
 	cumulative := refundPlanCumulativeRefunded(p)
 	targetCumulative := totalGrant
-	if cumulative < o.Amount-paymentAmountToleranceForCurrency(PaymentOrderCurrency(o)) {
+	if paymentAmountExceedsByMoreThanTolerance(o.Amount, cumulative, PaymentOrderCurrency(o)) {
 		ratio := cumulative / o.Amount
 		if ratio < 0 {
 			ratio = 0

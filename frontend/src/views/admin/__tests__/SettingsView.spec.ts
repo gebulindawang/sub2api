@@ -361,6 +361,7 @@ vi.mock("vue-i18n", async () => {
     "admin.settings.defaults.platformQuotaNotice": "月限额为 30 天滚动窗口，非自然月",
     "admin.settings.authSourceDefaults.platformQuotasOverride": "平台限额覆盖",
     "admin.settings.authSourceDefaults.platformQuotasOverrideHint": "留空的字段继承「系统默认平台限额」；填 0 表示禁止该窗口使用。",
+    "admin.settings.unsavedChangesCount": "有 {count} 项未保存修改",
   };
   return {
     ...actual,
@@ -1136,6 +1137,95 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
+  it("keeps backup and appearance panels mounted across tab switches with settings-tab-hidden so unsaved drafts and preview survive", async () => {
+    let backupMounts = 0;
+    let appearanceMounts = 0;
+    const BackupSpy = defineComponent({
+      name: "BackupSettings",
+      mounted() {
+        backupMounts += 1;
+      },
+      template: '<div data-testid="backup-spy">backup</div>',
+    });
+    const AppearanceSpy = defineComponent({
+      name: "ThemeCustomizer",
+      mounted() {
+        appearanceMounts += 1;
+      },
+      template: '<div data-testid="appearance-spy">appearance</div>',
+    });
+
+    const wrapper = mount(SettingsView, {
+      attachTo: document.body,
+      global: {
+        plugins: [specRouter()],
+        stubs: {
+          teleport: true,
+          ThemeCustomizer: AppearanceSpy,
+          AppLayout: AppLayoutStub,
+          Select: SelectStub,
+          Toggle: ToggleStub,
+          Icon: true,
+          ConfirmDialog: true,
+          PaymentProviderList: true,
+          PaymentProviderDialog: true,
+          GroupBadge: true,
+          GroupOptionItem: true,
+          ProxySelector: true,
+          ImageUpload: ImageUploadStub,
+          BackupSettings: BackupSpy,
+          GatewayIPNoticeSettings: true,
+        },
+      },
+    });
+    await flushPromises();
+
+    // Neither tab mounts eagerly before first visit
+    expect(backupMounts).toBe(0);
+    expect(appearanceMounts).toBe(0);
+
+    const clickTab = async (tabKey: string) => {
+      const btn = wrapper
+        .findAll("button")
+        .find((node) => node.text().includes(`admin.settings.tabs.${tabKey}`));
+      expect(btn, `tab ${tabKey}`).toBeDefined();
+      await btn!.trigger("mousedown");
+      await flushPromises();
+    };
+
+    // Visit backup -> mounts once
+    await clickTab("backup");
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(true);
+
+    // Visit appearance -> mounts once; backup stays mounted but hidden
+    await clickTab("appearance");
+    expect(appearanceMounts).toBe(1);
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(false);
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(true);
+
+    // Switch back to general, then back to backup and appearance -> zero remounts
+    await clickTab("general");
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(false);
+
+    await clickTab("backup");
+    expect(backupMounts).toBe(1);
+    expect(wrapper.get("#settings-backup").classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get("#settings-backup").isVisible()).toBe(true);
+
+    await clickTab("appearance");
+    expect(appearanceMounts).toBe(1);
+    expect(wrapper.get('[data-testid="settings-appearance"]').classes()).not.toContain("settings-tab-hidden");
+    expect(wrapper.get('[data-testid="settings-appearance"]').isVisible()).toBe(true);
+
+    wrapper.unmount();
+  });
+
   it("renders panel rate limit card and saves settings", async () => {
     getPanelRateLimitSettings.mockClear();
     updatePanelRateLimitSettings.mockClear();
@@ -1154,7 +1244,9 @@ describe("admin SettingsView payment visible method controls", () => {
 
     expect(getPanelRateLimitSettings).toHaveBeenCalled();
     expect(wrapper.text()).toContain("admin.settings.panelRateLimit.title");
-    expect(wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
+    await wrapper.get('[data-hint-trigger][aria-label="admin.settings.panelRateLimit.title"]').trigger("click");
+    await flushPromises();
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent ?? wrapper.text()).toContain("admin.settings.panelRateLimit.proxySafeNote");
 
     const userRpmInput = wrapper.find('[data-testid="panel-rate-limit-user-rpm"]');
     expect(userRpmInput.exists()).toBe(true);
@@ -3462,12 +3554,12 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(wrapper.find("#settings-dingtalk").exists()).toBe(true);
     expect(wrapper.find("#settings-oidc").exists()).toBe(true);
 
-    // Expanding reveals them and shows warning
+    // Expanding reveals them without duplicating an inner warning banner
     await secToggle.trigger("click");
     await flushPromises();
     expect(secToggle.attributes("aria-expanded")).toBe("true");
     expect(secContent.isVisible()).toBe(true);
-    expect(secContent.text()).toContain("admin.settings.advancedEngineering.warning");
+    expect(secContent.text()).not.toContain("admin.settings.advancedEngineering.warning");
     // Collapse back before save check
     await secToggle.trigger("click");
     await flushPromises();
@@ -3613,7 +3705,7 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     wrapper.unmount();
   });
 
-  it("renders auto-refund switch with always-visible risk warning, toggles optional max amount, and saves payload", async () => {
+  it("renders auto-refund switch with conditional risk warning when enabled, toggles optional max amount, and saves payload", async () => {
     const initialSettings = {
       ...baseSettingsResponse,
       payment_enabled: true,
@@ -3630,16 +3722,18 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     await flushPromises();
     await openPaymentTab(wrapper);
 
-    // Toggle defaults to false; warning alert is ALWAYS visible; max amount row hidden while off.
+    // Toggle defaults to false; max amount row stays hidden while off, and risk warning is folded into row hint.
     const toggle = wrapper.get('[data-testid="payment-auto-refund-toggle"]');
     expect((toggle.element as HTMLInputElement).checked).toBe(false);
-    expect(wrapper.find('[data-testid="payment-auto-refund-warning"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="payment-auto-refund-warning"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="payment-auto-refund-max-amount-row"]').exists()).toBe(false);
 
-    // Enable auto-refund and set an optional per-order cap.
+    // Enable auto-refund: optional per-order cap appears without an inline warning banner.
     await toggle.setValue(true);
     await flushPromises();
 
+    expect(wrapper.find('[data-testid="payment-auto-refund-warning"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="payment-auto-refund-row"]').text()).toContain("admin.settings.payment.autoRefundWarningDesc");
     expect(wrapper.find('[data-testid="payment-auto-refund-max-amount-row"]').exists()).toBe(true);
     formOf(wrapper).payment_auto_refund_max_amount = 120.5;
     await flushPromises();
@@ -3724,6 +3818,88 @@ describe("admin SettingsView Anthropic thinking rewrite toggle", () => {
     expect(wrapper.find('[data-testid="panel-rate-limit-load-error"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="panel-rate-limit-user-rpm"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="panel-rate-limit-save"]').attributes("disabled")).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it("does not report false unsaved changes on load when smtp_relays and openai_fast_policy_settings contain undefined optional fields, and resets on discard", async () => {
+    const initialSettings = {
+      ...baseSettingsResponse,
+      site_name: "Sub2API",
+      smtp_dispatch_strategy: "weighted_round_robin" as const,
+      smtp_relays: [
+        {
+          id: "relay-configured-pw",
+          name: "Primary Relay",
+          provider: "smtp" as const,
+          enabled: true,
+          priority: 10,
+          weight: 3,
+          host: "smtp.example.test",
+          port: 587,
+          username: "mailer",
+          password_configured: true,
+          from: "noreply@example.test",
+          from_name: "Sub2API",
+          use_tls: true,
+          max_per_minute: 60,
+          max_per_hour: 600,
+        },
+      ],
+      openai_fast_policy_settings: {
+        rules: [
+          {
+            service_tier: "priority" as const,
+            action: "pass" as const,
+            scope: "all" as const,
+            user_ids: [],
+            model_whitelist: [],
+          },
+          {
+            service_tier: "ultrafast" as const,
+            action: "filter" as const,
+            scope: "all" as const,
+            model_whitelist: ["gpt-5.6-sol"],
+            fallback_action: "pass" as const,
+          },
+        ],
+      },
+    };
+    getSettings.mockResolvedValueOnce(initialSettings);
+    updateSettings.mockImplementationOnce(async (payload) => ({
+      ...initialSettings,
+      ...payload,
+    }));
+
+    const wrapper = mountView();
+    await flushPromises();
+
+    const setupState = (wrapper.vm as unknown as { $?: { setupState?: { unsavedChangesCount?: number } } }).$?.setupState;
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
+
+    // Editing a single unrelated field reports exactly 1 unsaved change.
+    formOf(wrapper).site_name = "Sub2API Edited";
+    await flushPromises();
+    expect(setupState?.unsavedChangesCount).toBe(1);
+    const bar = wrapper.get('[data-testid="settings-unsaved-bar"]');
+    expect(bar.text()).toContain("有 1 项未保存修改");
+
+    // Clicking Discard resets the form and hides the unsaved banner completely.
+    await wrapper.get('[data-testid="settings-discard-btn"]').trigger("click");
+    await flushPromises();
+    expect(formOf(wrapper).site_name).toBe("Sub2API");
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
+
+    // Saving a single real change must not spuriously include smtp_relays or openai_fast_policy_settings.
+    formOf(wrapper).site_name = "Sub2API Saved";
+    await flushPromises();
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(settingsPayload()).toEqual({ site_name: "Sub2API Saved" });
+    expect(setupState?.unsavedChangesCount).toBe(0);
+    expect(wrapper.find('[data-testid="settings-unsaved-bar"]').exists()).toBe(false);
     wrapper.unmount();
   });
 });

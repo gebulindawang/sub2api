@@ -361,6 +361,9 @@ describe('local demo API contracts', () => {
     expect(() => api.handle('POST', '/api/v1/keys', query(), { name: 'demo', quota: -1 })).toThrow('额度')
     expect(() => api.handle('GET', '/api/v1/usage', query('timezone=invalid'))).toThrow('时区')
     expect(() => api.handle('GET', '/api/v1/usage', query('start_date=2026-10-01&end_date=2026-09-01'))).toThrow('开始日期')
+    expect(() => api.handle('GET', '/api/v1/usage', query('start_date=2026-10-01T12:00:00&end_date=2026-10-01T11:59:59'))).toThrow('开始日期')
+    const rolling24h = api.handle('GET', '/api/v1/usage', query('start_date=2026-09-14T12:00:00&end_date=2026-09-15T12:00:00&timezone=UTC')) as PaginatedResponse<UsageLog>
+    expect(Array.isArray(rolling24h.items)).toBe(true)
   })
 
   it('serves read-only mount contracts for key-rotation gate, deposit network status, crypto, risk control, upstream monitor and admin tables without fetch', () => {
@@ -385,20 +388,44 @@ describe('local demo API contracts', () => {
       expect(concurrency).toEqual({ queue_policy: { max_waiting: 8, timeout_seconds: 30 }, items: [] })
 
       // Legacy crypto { data: ... } envelope endpoints
+      const depositInfo = api.handle('GET', '/api/v1/crypto/deposit-info', query()) as {
+        data: { chains: Array<{ chain: string; address: string }>; rate_source?: string; rate_updated_at?: string }
+      }
+      expect(depositInfo.data.chains.map(c => c.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
+      expect(new Set(depositInfo.data.chains.slice(0, 4).map(c => c.address)).size).toBe(1)
+      expect(depositInfo.data.chains[4].address).not.toBe(depositInfo.data.chains[0].address)
+      expect(depositInfo.data.rate_source).toBe('okx_c2c')
+      expect(depositInfo.data.rate_updated_at).toBeTypeOf('string')
+
+      const userCreditRate = api.handle('GET', '/api/v1/crypto/credit-rate', query()) as {
+        data: { enabled: boolean; mode?: string; base_rate?: number; effective_rate?: number; observed_at?: string }
+      }
+      expect(userCreditRate.data.enabled).toBe(true)
+      expect(userCreditRate.data.mode).toBe('okx_c2c')
+      expect(userCreditRate.data.effective_rate).toBeGreaterThan(0)
+      expect(userCreditRate.data.observed_at).toBeTypeOf('string')
+
+      const adminCreditRate = api.handle('GET', '/api/v1/admin/crypto/rate', query('refresh=1')) as {
+        data: { mode: string; effective_rate?: number; cached: boolean }
+      }
+      expect(adminCreditRate.data.mode).toBe('okx_c2c')
+      expect(adminCreditRate.data.effective_rate).toBeGreaterThan(0)
+      expect(adminCreditRate.data.cached).toBe(false)
+
       const networkStatus = api.handle('GET', '/api/v1/crypto/deposit-network-status', query()) as { data: { networks: DepositNetworkStatus[] } }
-      expect(networkStatus.data.networks.map(n => n.chain)).toEqual(['ethereum', 'bsc', 'polygon', 'solana'])
+      expect(networkStatus.data.networks.map(n => n.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
       for (const row of networkStatus.data.networks) {
         expect(row.expires_at).toBeTypeOf('string')
         expect(Date.parse(row.expires_at!)).toBeGreaterThan(Date.now())
       }
 
       const chainReport = api.handle('GET', '/api/v1/admin/crypto/chains/status', query()) as { data: ChainStatusReport }
-      expect(chainReport.data.summary).toEqual({ enabled: 4, lagging: 0, stalled: 0, error: 0 })
-      expect(chainReport.data.chains.map(c => c.chain)).toEqual(['ethereum', 'bsc', 'polygon', 'solana'])
+      expect(chainReport.data.summary).toEqual({ enabled: 5, lagging: 0, stalled: 0, error: 0 })
+      expect(chainReport.data.chains.map(c => c.chain)).toEqual(['bsc', 'ethereum', 'polygon', 'plasma', 'solana'])
       expect(chainReport.data.chains.every(c => c.nodes.every(n => n.host.endsWith('.example.test')))).toBe(true)
 
       const cryptoCfg = api.handle('GET', '/api/v1/admin/crypto/config', query()) as { data: CryptoConfig }
-      expect(cryptoCfg.data).toMatchObject({ enabled: true, chains: ['ethereum', 'bsc', 'polygon', 'solana'], hot_index: 0 })
+      expect(cryptoCfg.data).toMatchObject({ enabled: true, chains: ['bsc', 'ethereum', 'polygon', 'plasma', 'solana'], hot_index: 0 })
       expect(api.handle('GET', '/api/v1/admin/crypto/addresses', query('page=1&page_size=50'))).toEqual({
         data: { items: [], total: 0, summary: { address_count: 0, deposit_count: 0, credited_total: 0, swept_total: 0 } },
       })
@@ -2129,6 +2156,9 @@ describe('local custom usage fixtures', () => {
       .toMatchObject({ status: 'below_min', chain: 'bsc', reason: 'below_min' })
     expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: '0x' + 'ab'.repeat(30) + '2222' }))
       .toMatchObject({ status: 'pending', chain: 'bsc', confirmations: 1, required_confirmations: 3 })
+    // Plasma shares the same 2222 fixture but advertises 5 confirmations in the preview config.
+    expect(api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'plasma', tx_hash: '0x' + 'ab'.repeat(30) + '2222' }))
+      .toMatchObject({ status: 'pending', chain: 'plasma', confirmations: 1, required_confirmations: 5 })
 
     const provisional = api.handle('POST', '/api/v1/crypto/deposits/verify-tx', query(), { chain: 'bsc', tx_hash: validHash }) as {
       status: string

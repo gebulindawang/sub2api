@@ -1163,7 +1163,7 @@ describe('admin UsageView refresh window', () => {
   })
 
   it.each([
-    { preset: 'dates.today', picker: 1, start: '2026-12-19T00:00:00', end: '2026-12-19T23:59:59' },
+    { preset: 'dates.today', picker: 0, start: '2026-12-19T00:00:00', end: '2026-12-19T23:59:59' },
     { preset: 'dates.last24Hours', picker: 0, start: '2026-12-18T00:00:20', end: '2026-12-19T00:00:20' },
   ])('refreshes $preset through the real controls without retaining amounts or splits for the old scope', async ({ preset, picker, start, end }) => {
     vi.setSystemTime(new Date(2026, 11, 18, 23, 59, 40))

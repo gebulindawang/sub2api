@@ -122,15 +122,15 @@ func (r *subsiteRepository) CreateSubsite(ctx context.Context, subsite *service.
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO subsites (
 			owner_user_id, status, site_name, site_subtitle, logo_url, contact_url, footer_text,
-			model_plaza_description, show_main_announcements, show_self_operated_monitor, usage_ranking_public_enabled, auto_approve_domains,
+			model_plaza_description, show_main_announcements, show_self_operated_monitor, show_rate_change_hints, usage_ranking_public_enabled, auto_approve_domains,
 			rebate_mode, main_site_aff_policy, invite_rebate_enabled, invite_rebate_rate_percent,
 			max_markup_ratio, commission_freeze_days, daily_transfer_limit, admin_note,
 			approved_at, approved_by
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
 		RETURNING id, created_at, updated_at`,
 		subsite.OwnerUserID, subsite.Status, subsite.SiteName, subsite.SiteSubtitle,
 		subsite.LogoURL, subsite.ContactURL, subsite.FooterText, subsite.ModelPlazaDescription,
-		subsite.ShowMainAnnouncements, subsite.ShowSelfOperatedMonitor, subsite.UsageRankingPublicEnabled, subsite.AutoApproveDomains,
+		subsite.ShowMainAnnouncements, subsite.ShowSelfOperatedMonitor, subsite.ShouldShowRateChangeHints(), subsite.UsageRankingPublicEnabled, subsite.AutoApproveDomains,
 		subsite.RebateMode, mainSiteAffPolicy, inviteRebateEnabled, subsite.InviteRebateRatePercent,
 		subsite.MaxMarkupRatio, subsite.CommissionFreezeDays,
 		subsite.DailyTransferLimit, subsite.AdminNote, subsite.ApprovedAt, subsite.ApprovedBy,
@@ -534,12 +534,13 @@ func scanSubsiteRow(scanner interface{ Scan(...any) error }) (*service.Subsite, 
 	var approvedAt, suspendedAt, closedAt sql.NullTime
 	var approvedBy sql.NullInt64
 	var inviteRebateEnabled bool
+	var showRateChangeHints bool
 	var inviteRebateRate sql.NullFloat64
 	var groupAutoSyncRuleRaw []byte
 	err := scanner.Scan(
 		&s.ID, &s.OwnerUserID, &s.OwnerEmail, &s.OwnerUsername, &s.Status,
 		&s.SiteName, &s.SiteSubtitle, &s.LogoURL, &s.ContactURL, &s.FooterText,
-		&s.ModelPlazaDescription, &s.ShowMainAnnouncements, &s.ShowSelfOperatedMonitor, &s.UsageRankingPublicEnabled, &s.AutoApproveDomains, &s.AllowOnlineBalanceClawback,
+		&s.ModelPlazaDescription, &s.ShowMainAnnouncements, &s.ShowSelfOperatedMonitor, &showRateChangeHints, &s.UsageRankingPublicEnabled, &s.AutoApproveDomains, &s.AllowOnlineBalanceClawback,
 		&s.RebateMode, &s.MainSiteAffPolicy, &inviteRebateEnabled, &inviteRebateRate, &s.MaxMarkupRatio, &s.CommissionFreezeDays, &s.DailyTransferLimit,
 		&groupAutoSyncRuleRaw,
 		&s.AdminNote, &approvedAt, &approvedBy, &suspendedAt, &closedAt,
@@ -557,6 +558,7 @@ func scanSubsiteRow(scanner interface{ Scan(...any) error }) (*service.Subsite, 
 	}
 	s.GroupAutoSyncRule = service.NormalizeSubsiteGroupAutoSyncRule(parsedRule)
 	s.MainSiteAffPolicy = s.EffectiveMainSiteAffPolicy()
+	s.ShowRateChangeHints = &showRateChangeHints
 	s.InviteRebateEnabled = &inviteRebateEnabled
 	if inviteRebateRate.Valid {
 		v := inviteRebateRate.Float64
@@ -584,7 +586,7 @@ func scanSubsiteRow(scanner interface{ Scan(...any) error }) (*service.Subsite, 
 const subsiteSelectCols = `
 	SELECT s.id, s.owner_user_id, COALESCE(u.email, ''), COALESCE(u.username, ''), s.status,
 	       s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
-	       s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
+	       s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.show_rate_change_hints, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
 	       s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 	       s.max_markup_ratio::double precision, s.commission_freeze_days,
 	       s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
@@ -642,6 +644,9 @@ func (r *subsiteRepository) UpdateSubsiteBranding(ctx context.Context, id int64,
 	if input.ShowSelfOperatedMonitor != nil {
 		add("show_self_operated_monitor", *input.ShowSelfOperatedMonitor)
 	}
+	if input.ShowRateChangeHints != nil {
+		add("show_rate_change_hints", *input.ShowRateChangeHints)
+	}
 	if input.UsageRankingPublicEnabled != nil {
 		add("usage_ranking_public_enabled", *input.UsageRankingPublicEnabled)
 	}
@@ -677,7 +682,7 @@ func (r *subsiteRepository) UpdateSubsiteGroupAutoSyncRule(ctx context.Context, 
 		            COALESCE((SELECT u.username FROM users u WHERE u.id = s.owner_user_id), ''),
 		            s.status,
 		            s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
-		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
+		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.show_rate_change_hints, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
 		            s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 		            s.max_markup_ratio::double precision, s.commission_freeze_days,
 		            s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
@@ -1398,13 +1403,14 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 	var t service.SubsiteTenant
 	var showMain bool
 	var showSelfOpMonitor bool
+	var showRateChangeHints bool
 	var usageRankingPublic bool
 	var inviteRate sql.NullFloat64
 	err := r.db.QueryRowContext(ctx,
 		`SELECT s.id, s.owner_user_id, s.status, d.domain, d.status,
 		        COALESCE(d.domain_type, 'custom'), COALESCE(d.wildcard_base_domain, ''),
 		        s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
-		        s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled,
+		        s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.show_rate_change_hints, s.usage_ranking_public_enabled,
 		        s.rebate_mode, s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 		        s.max_markup_ratio::double precision, s.commission_freeze_days,
 		        s.daily_transfer_limit::double precision
@@ -1416,7 +1422,7 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 		&t.ID, &t.OwnerUserID, &t.Status, &t.Domain, &t.DomainStatus,
 		&t.DomainType, &t.WildcardBaseDomain,
 		&t.SiteName, &t.SiteSubtitle, &t.LogoURL, &t.ContactURL, &t.FooterText,
-		&t.ModelPlazaDescription, &showMain, &showSelfOpMonitor, &usageRankingPublic,
+		&t.ModelPlazaDescription, &showMain, &showSelfOpMonitor, &showRateChangeHints, &usageRankingPublic,
 		&t.RebateMode, &t.InviteRebateEnabled, &inviteRate,
 		&t.MaxMarkupRatio, &t.CommissionFreezeDays, &t.DailyTransferLimit,
 	)
@@ -1437,6 +1443,7 @@ func (r *subsiteRepository) GetTenantByDomain(ctx context.Context, normalizedDom
 	}
 	t.ShowMainAnnouncements = &showMain
 	t.ShowSelfOperatedMonitor = &showSelfOpMonitor
+	t.ShowRateChangeHints = &showRateChangeHints
 	t.UsageRankingPublicEnabled = &usageRankingPublic
 	if inviteRate.Valid {
 		v := inviteRate.Float64
@@ -5046,11 +5053,14 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 		args = append(args, service.StatusDisabled)
 		where = append(where, fmt.Sprintf("u.status <> $%d", len(args)))
 	}
+	if filter.ExcludeUnrecharged {
+		where = append(where, `(GREATEST(COALESCE(u.total_recharged, 0) - COALESCE(refund_agg.refunded_amount, 0), 0) > 0 OR COALESCE(transfer_agg.owner_transfer_in, 0) > 0 OR COALESCE(redeem_agg.owner_redeem_in, 0) > 0)`)
+	}
 	if filter.BalanceDisabled != nil {
 		args = append(args, *filter.BalanceDisabled)
 		where = append(where, fmt.Sprintf("u.balance_disabled = $%d", len(args)))
 	}
-	joinSQL, baseOrderBy := subsiteUserListSortSQL(filter.SortBy, filter.SortOrder)
+	countJoinSQL, selectJoinSQL, baseOrderBy := subsiteUserListJoinsAndOrder(filter.SortBy, filter.SortOrder, filter.ExcludeUnrecharged)
 	orderBy := baseOrderBy
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		pattern := "%" + escapeSQLLike(search) + "%"
@@ -5068,7 +5078,7 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 	whereSQL := strings.Join(where, " AND ")
 
 	var total int64
-	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users u WHERE `+whereSQL, args...).Scan(&total); err != nil {
+	if err := r.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM users u%s WHERE %s`, countJoinSQL, whereSQL), args...).Scan(&total); err != nil {
 		return nil, nil, err
 	}
 	args = append(args, filter.Limit(), filter.Offset())
@@ -5081,7 +5091,7 @@ func (r *subsiteRepository) ListSubsiteUsers(ctx context.Context, subsiteID int6
 		               LEFT JOIN subsite_user_notes n ON n.subsite_id = $1 AND n.user_id = u.id%s
 		              WHERE %s
 		              ORDER BY %s
-		              LIMIT $%d OFFSET $%d`, joinSQL, whereSQL, orderBy, len(args)-1, len(args)),
+		              LIMIT $%d OFFSET $%d`, selectJoinSQL, whereSQL, orderBy, len(args)-1, len(args)),
 		args...,
 	)
 	if err != nil {
@@ -5348,7 +5358,7 @@ func (r *subsiteRepository) enrichSubsiteUserSummaries(ctx context.Context, subs
 	}
 }
 
-func subsiteUserListSortSQL(sortBy, sortOrder string) (string, string) {
+func subsiteUserListJoinsAndOrder(sortBy, sortOrder string, excludeUnrecharged bool) (countJoinSQL, selectJoinSQL, orderBy string) {
 	dir := "DESC"
 	if strings.EqualFold(strings.TrimSpace(sortOrder), pagination.SortOrderAsc) {
 		dir = "ASC"
@@ -5401,30 +5411,40 @@ func subsiteUserListSortSQL(sortBy, sortOrder string) (string, string) {
 		                    GROUP BY udhu.user_id
 		               ) spend_agg ON spend_agg.user_id = u.id`
 
+	if excludeUnrecharged {
+		countJoinSQL = totalFundedJoinSQL
+	}
+
 	switch strings.ToLower(strings.TrimSpace(sortBy)) {
 	case "id":
-		return "", "u.id " + dir
+		return countJoinSQL, countJoinSQL, "u.id " + dir
 	case "email", "user":
-		return "", fmt.Sprintf("u.email %s, u.id %s", dir, dir)
+		return countJoinSQL, countJoinSQL, fmt.Sprintf("u.email %s, u.id %s", dir, dir)
 	case "username":
-		return "", fmt.Sprintf("COALESCE(u.username, '') %s, u.id %s", dir, dir)
+		return countJoinSQL, countJoinSQL, fmt.Sprintf("COALESCE(u.username, '') %s, u.id %s", dir, dir)
 	case "status":
-		return "", fmt.Sprintf("u.status %s, u.id %s", dir, dir)
+		return countJoinSQL, countJoinSQL, fmt.Sprintf("u.status %s, u.id %s", dir, dir)
 	case "balance":
-		return "", fmt.Sprintf("u.balance %s, u.id %s", dir, dir)
+		return countJoinSQL, countJoinSQL, fmt.Sprintf("u.balance %s, u.id %s", dir, dir)
 	case "created_at":
-		return "", fmt.Sprintf("u.created_at %s, u.id %s", dir, dir)
+		return countJoinSQL, countJoinSQL, fmt.Sprintf("u.created_at %s, u.id %s", dir, dir)
 	case "total_recharged":
 		expr := "GREATEST(COALESCE(u.total_recharged, 0) - COALESCE(refund_agg.refunded_amount, 0), 0)"
-		return refundJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+		if excludeUnrecharged {
+			return countJoinSQL, totalFundedJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+		}
+		return "", refundJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
 	case "total_funded", "funding_breakdown":
 		expr := "(GREATEST(GREATEST(COALESCE(u.total_recharged, 0) - COALESCE(refund_agg.refunded_amount, 0), 0) - COALESCE(redeem_agg.owner_redeem_in, 0), 0) + COALESCE(transfer_agg.owner_transfer_in, 0) + COALESCE(redeem_agg.owner_redeem_in, 0))"
-		return totalFundedJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+		return countJoinSQL, totalFundedJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
 	case "total_spent", "usage":
 		expr := "COALESCE(spend_agg.total_spent, 0)"
-		return totalSpentJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+		if excludeUnrecharged {
+			return countJoinSQL, totalFundedJoinSQL + totalSpentJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
+		}
+		return "", totalSpentJoinSQL, fmt.Sprintf("%s %s, u.id %s", expr, dir, dir)
 	default:
-		return "", "u.id " + dir
+		return countJoinSQL, countJoinSQL, "u.id " + dir
 	}
 }
 
@@ -7765,7 +7785,7 @@ func (r *subsiteRepository) CloseSubsiteAtomic(ctx context.Context, subsiteID, a
 		            COALESCE((SELECT u.username FROM users u WHERE u.id = s.owner_user_id), ''),
 		            s.status,
 		            s.site_name, s.site_subtitle, s.logo_url, s.contact_url, s.footer_text,
-		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
+		            s.model_plaza_description, s.show_main_announcements, s.show_self_operated_monitor, s.show_rate_change_hints, s.usage_ranking_public_enabled, s.auto_approve_domains, s.allow_online_balance_clawback,
 		            s.rebate_mode, COALESCE(s.main_site_aff_policy, 'keep_main_site'), s.invite_rebate_enabled, s.invite_rebate_rate_percent::double precision,
 		            s.max_markup_ratio::double precision, s.commission_freeze_days,
 		            s.daily_transfer_limit::double precision, COALESCE(s.group_auto_sync_rule, '{}'::jsonb),
@@ -8337,12 +8357,14 @@ func (r *subsiteRepository) ApproveApplicationAtomic(ctx context.Context, appID,
 		approver := adminUserID
 		approvedByPtr = &approver
 	}
+	showRateHintsDefault := true
 	sub := &service.Subsite{
 		OwnerUserID:             applicantID,
 		Status:                  service.SubsiteStatusActive,
 		SiteName:                siteName,
 		ShowMainAnnouncements:   true,
 		ShowSelfOperatedMonitor: true,
+		ShowRateChangeHints:     &showRateHintsDefault,
 		AutoApproveDomains:      autoApprove,
 		RebateMode:              rebateMode,
 		MaxMarkupRatio:          maxMarkup,
@@ -8354,14 +8376,14 @@ func (r *subsiteRepository) ApproveApplicationAtomic(ctx context.Context, appID,
 	err = tx.QueryRowContext(ctx,
 		`INSERT INTO subsites (
 			owner_user_id, status, site_name, site_subtitle, logo_url, contact_url, footer_text,
-			show_main_announcements, show_self_operated_monitor, auto_approve_domains,
+			show_main_announcements, show_self_operated_monitor, show_rate_change_hints, auto_approve_domains,
 			rebate_mode, invite_rebate_enabled, invite_rebate_rate_percent,
 			max_markup_ratio, commission_freeze_days, daily_transfer_limit, admin_note,
 			approved_at, approved_by
-		) VALUES ($1, $2, $3, '', '', '', '', $4, $5, $6, $7, $8, $9, $10, $11, $12, '', $13, $14)
+		) VALUES ($1, $2, $3, '', '', '', '', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15)
 		RETURNING id, created_at, updated_at`,
 		sub.OwnerUserID, sub.Status, sub.SiteName,
-		sub.ShowMainAnnouncements, sub.ShowSelfOperatedMonitor, sub.AutoApproveDomains,
+		sub.ShowMainAnnouncements, sub.ShowSelfOperatedMonitor, sub.ShouldShowRateChangeHints(), sub.AutoApproveDomains,
 		sub.RebateMode, sub.IsInviteRebateEnabled(), sub.InviteRebateRatePercent,
 		sub.MaxMarkupRatio, sub.CommissionFreezeDays,
 		sub.DailyTransferLimit, sub.ApprovedAt, sub.ApprovedBy,

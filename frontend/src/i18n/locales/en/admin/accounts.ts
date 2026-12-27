@@ -893,6 +893,8 @@ export default {
       vertexSaJsonSelectBtn: 'Select JSON',
       vertexSaJsonUploadHint: 'After uploading or dropping a JSON file, the project_id will be auto-extracted. Key content is only used for account creation.',
       vertexSaJsonEditHint: 'Service Account JSON is not shown on the edit page; to change the JSON, delete the account and recreate it.',
+      vertexProjectIdLabel: 'Project ID',
+      vertexClientEmailLabel: 'Service Account Email',
       vertexProjectIdPlaceholder: 'Auto-extracted from JSON',
       vertexLocationHint: 'Available locations vary by Vertex model. Select the default endpoint location for this account.',
       vertexLocationRequired: 'Please enter a Vertex location',
@@ -1221,6 +1223,13 @@ export default {
         apiKeyAuthSchemeDesc: 'Choose the API key auth header used when forwarding to an Anthropic-compatible upstream. Ollama Cloud uses Authorization: Bearer.',
         apiKeyAuthSchemeXApiKey: 'x-api-key',
         apiKeyAuthSchemeBearer: 'Authorization: Bearer',
+        countTokensRateLimitFallback: 'count_tokens 429 fallback',
+        countTokensRateLimitFallbackDesc:
+          'Controls how Anthropic API Key /v1/messages/count_tokens handles upstream HTTP 429 rate limits. Fallback and its short 15–60s cooldown apply only to count_tokens and never affect normal /v1/messages scheduling.',
+        countTokensRateLimitFallbackOff: 'Forward to upstream (Default)',
+        countTokensRateLimitFallbackLocalEstimate: 'Local estimate (200) on 429',
+        countTokensRateLimitFallbackReturn404: 'Return 404 on 429 (client fallback)',
+        countTokensRateLimitFallbackLocalOnly: 'Always estimate locally',
         webSearchEmulation: 'Web Search Emulation',
         webSearchEmulationDesc:
           'Enable web search emulation for this API Key account. When a pure web_search request is detected, the gateway calls a third-party search API and constructs the response locally. Default follows channel config.',
@@ -1723,6 +1732,7 @@ export default {
         generateAuthUrl: 'Generate Auth URL',
         generating: 'Generating...',
         regenerate: 'Regenerate',
+        copyUrl: 'Copy authorization URL',
         step2OpenUrl: 'Open the URL in your browser and complete authorization',
         openUrlDesc:
           'Open the authorization URL in a new tab, log in to your Claude account and authorize.',

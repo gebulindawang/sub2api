@@ -16,6 +16,16 @@ export default {
       // Missing evidence is not a problem: say we are still checking.
       unknown: 'Checking status',
     },
+    // Compact micro-badge shown on network chips only when degraded/blocked.
+    networkChipAlert: {
+      slow: 'Slow',
+      delayed: 'Delayed',
+      paused: 'Paused',
+      stalled: 'Issue',
+    },
+    sharedAddressRailEvm: 'Shared EVM',
+    sharedAddressRailCount: '{n} shared',
+    sharedAddressNote: 'Shared by {chains}',
     // The badge carries the arrival time, so users do not have to look elsewhere.
     networkStatusDetail: {
       availableEta: 'Available · about {time} to credit',
@@ -51,16 +61,16 @@ export default {
     copyAddress: 'Copy deposit address',
     copyFailed: 'Could not copy. Select or press and hold the address to copy it.',
     qrFailed: 'QR code unavailable. Copy the address instead.',
-    networkNotice: 'Send {tokens} using {network}. Check both the network and token in your wallet.',
-    nativeNotice: 'Send {asset}, the native mainnet coin of {network}. Check both the network and the currency in your wallet.',
+    networkNotice: 'Send {tokens} via {network} only; verify network and token before sending.',
+    nativeNotice: 'Send native {asset} on {network} only; verify network and asset before sending.',
     creditDetails: 'Credit details',
     creditDetailsHint: 'Check rate and credit limits',
     rateLabel: 'Credit rate',
     rateBonusBadge: 'Includes +{percent}% bonus',
     settlementBonusBadge: '+{percent}% deposit bonus',
-    rateSourceOkx: 'Binance & OKX C2C reference avg · 10 min refresh',
-    rateSourceOkxUpdated: 'Binance & OKX C2C reference avg · updated {time}',
-    settlementOkxPending: 'Settled automatically at the Binance & OKX C2C lowest-5 avg when credited',
+    rateSourceOkx: 'Binance/OKX C2C avg · 10m refresh',
+    rateSourceOkxUpdated: 'Binance/OKX C2C avg · {time}',
+    settlementOkxPending: 'Settled automatically at the Binance & OKX C2C sell-USDT top-5 trimmed avg when credited',
     balanceUnits: 'balance units',
     minLabel: 'Minimum credit amount',
     maxLabel: 'Automatic credit limit per transfer',

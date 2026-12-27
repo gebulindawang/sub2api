@@ -20,7 +20,7 @@
               color="warning"
               variant="subtle"
               size="sm"
-              icon="i-lucide-triangle-alert"
+              icon="i-kubai-triangle-alert"
               class="shrink-0"
               :title="t('channelMonitorV3.partialCoverage')"
               :aria-label="t('channelMonitorV3.partialCoverage')"
@@ -34,7 +34,7 @@
             color="neutral"
             variant="outline"
             size="sm"
-            icon="i-lucide-activity"
+            icon="i-kubai-activity"
             class="shrink-0 whitespace-nowrap sm:h-8"
             data-testid="channel-status-vendor-btn"
             :title="t('vendorStatus.buttonTitle')"
@@ -65,7 +65,7 @@
             size="sm"
             square
             class="shrink-0 justify-center sm:h-8 sm:w-8"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             :ui="{ leadingIcon: refreshing ? 'animate-spin motion-reduce:animate-none' : '' }"
             :disabled="loading || refreshing"
             :title="t('common.refresh')"
@@ -79,7 +79,6 @@
         <div class="channel-range-switch rounded-xl" role="group" :aria-label="t('channelMonitorV2.timeRange')">
           <button v-for="option in ranges" :key="option.value" type="button" :aria-pressed="filter.range === option.value" @click="setRange(option.value)">{{ option.label }}</button>
         </div>
-        <span class="text-xs text-muted">{{ t('channelMonitorV3.description') }}</span>
         <span v-if="snapshot" class="ml-auto text-xs font-medium tabular-nums text-muted">{{ t('channelMonitorV3.summary', { success: summarySuccessText, cache: summaryCacheText }) }}</span>
       </section>
 
@@ -94,7 +93,7 @@
           color="neutral"
           variant="subtle"
           size="xs"
-          icon="i-lucide-refresh-cw"
+          icon="i-kubai-rotate-cw"
           :label="t('channelMonitorV3.watchSubscriptionsRetry')"
           @click="loadWatchSubscriptions()"
         />

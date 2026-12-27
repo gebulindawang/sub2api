@@ -1577,7 +1577,7 @@ type GatewayConfig struct {
 	ClientIdleTTLSeconds int `mapstructure:"client_idle_ttl_seconds"`
 	// UpstreamRequestGzipAuto: 自动探测并开启上游请求体 gzip 压缩（默认 true）。
 	// 对可重放的大 JSON 请求按 origin（scheme://host:port）自动试探一次 gzip：
-	// 2xx 按长 TTL 缓存为支持；gzip 明确拒绝时同请求回退明文，普通 400/422 不重放并负缓存。
+	// 上游接受后按长 TTL 缓存为支持；若上游拒绝或解码失败，同请求透明回退明文并负缓存，
 	// 无需逐个上游手动配置白名单。设为 false 可退回仅对 UpstreamRequestGzipHosts 启用。
 	UpstreamRequestGzipAuto bool `mapstructure:"upstream_request_gzip_auto"`
 	// UpstreamRequestGzipHosts: 允许发送 Content-Encoding: gzip 压缩 JSON 请求体的上游主机白名单

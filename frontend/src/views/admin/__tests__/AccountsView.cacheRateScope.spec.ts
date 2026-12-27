@@ -196,6 +196,8 @@ describe('delegated account cache rate filters', () => {
       await vi.advanceTimersByTimeAsync(300)
       await flushPromises()
       await refresh(wrapper)
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
       expect(getGroupCacheSummary).toHaveBeenLastCalledWith(7, expect.objectContaining({ etag: group.etag }))
       expect(wrapper.get('[data-testid="group-cache-weighted-rate"]').text()).toBe('80.0%')
       expect(wrapper.get('[data-row-id="31"] [data-testid="cache-rate-value"]').text()).toBe('80.0%')

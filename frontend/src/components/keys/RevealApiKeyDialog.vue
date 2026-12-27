@@ -13,8 +13,16 @@
         ? t('keys.reveal.revealedDescription')
         : pendingOldPasswordSeal
           ? t('keys.reveal.oldPasswordDescription')
+          : undefined
+    "
+    :help="
+      plaintext
+        ? undefined
+        : pendingOldPasswordSeal
+          ? t('keys.reveal.oldPasswordNotice')
           : t('keys.reveal.description')
     "
+    help-width-class="w-72"
     width="normal"
     @close="close"
   >
@@ -29,7 +37,7 @@
         data-test="api-key-reveal-identity"
       >
         <div class="flex min-w-0 items-center gap-2 text-sm">
-          <UIcon name="i-lucide-key-round" class="size-4 shrink-0 text-dimmed" aria-hidden="true" />
+          <UIcon name="i-kubai-key-round" class="size-4 shrink-0 text-dimmed" aria-hidden="true" />
           <span class="truncate font-medium text-highlighted">{{ apiKey?.name || '-' }}</span>
         </div>
         <UBadge
@@ -37,7 +45,7 @@
           color="success"
           variant="subtle"
           size="xs"
-          icon="i-lucide-lock-open"
+          icon="i-kubai-lock-open"
           class="shrink-0"
           data-test="api-key-reveal-unlocked-badge"
         >
@@ -67,15 +75,18 @@
               ref="verificationRef"
               :factors="factors"
               mode="reveal"
+              hide-description
               :preferred-factor="preferredFactor"
               :loading="loading"
             />
             <p
               v-if="factorUnavailable"
-              class="rounded-xl border border-warning/30 bg-warning/10 p-3 text-xs leading-5 text-warning"
+              class="flex items-start gap-1.5 text-xs leading-5 text-warning"
+              role="status"
               data-test="api-key-reveal-factor-unavailable"
             >
-              {{ t('keys.reveal.factorUnavailable', { factor: factorLabel(apiKey?.seal_auth_factor || '') }) }}
+              <UIcon name="i-kubai-triangle-alert" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{{ t('keys.reveal.factorUnavailable', { factor: factorLabel(apiKey?.seal_auth_factor || '') }) }}</span>
             </p>
           </template>
 
@@ -85,7 +96,7 @@
             role="alert"
             data-test="api-key-reveal-error"
           >
-            <UIcon name="i-lucide-circle-alert" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <UIcon name="i-kubai-circle-alert" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span>{{ error }}</span>
           </p>
         </div>
@@ -96,17 +107,18 @@
           class="space-y-3"
           data-test="api-key-reveal-old-password-panel"
         >
-          <UAlert
-            color="warning"
-            variant="subtle"
-            icon="i-lucide-key-round"
-            :description="t('keys.reveal.oldPasswordNotice')"
-          />
-
           <div class="space-y-1.5">
-            <label for="api-key-reveal-old-password" class="block text-sm font-medium text-default">
-              {{ t('keys.reveal.oldPasswordLabel') }}
-            </label>
+            <div class="flex items-center gap-1">
+              <label for="api-key-reveal-old-password" class="block text-sm font-medium text-default">
+                {{ t('keys.reveal.oldPasswordLabel') }}
+              </label>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('keys.reveal.oldPasswordHint')"
+                :aria-label="t('keys.reveal.oldPasswordLabel')"
+              />
+            </div>
             <UInput
               id="api-key-reveal-old-password"
               v-model="oldPasswordInput"
@@ -120,7 +132,6 @@
               :placeholder="t('keys.reveal.oldPasswordPlaceholder')"
               data-test="api-key-reveal-old-password-input"
             />
-            <p class="text-xs text-muted">{{ t('keys.reveal.oldPasswordHint') }}</p>
           </div>
 
           <p
@@ -129,7 +140,7 @@
             role="alert"
             data-test="api-key-reveal-old-password-error"
           >
-            <UIcon name="i-lucide-circle-alert" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <UIcon name="i-kubai-circle-alert" class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span>{{ oldPasswordError }}</span>
           </p>
         </div>
@@ -148,7 +159,7 @@
                   v-if="copied"
                   class="inline-flex items-center gap-1 truncate text-[11px] font-medium text-success"
                 >
-                  <UIcon name="i-lucide-check" class="size-3 shrink-0" aria-hidden="true" />
+                  <UIcon name="i-kubai-check" class="size-3 shrink-0" aria-hidden="true" />
                   {{ t('keys.reveal.autoCopiedHint') }}
                 </span>
               </div>
@@ -157,7 +168,7 @@
                 :color="copied ? 'success' : 'neutral'"
                 variant="soft"
                 size="xs"
-                :icon="copied ? 'i-lucide-check' : 'i-lucide-copy'"
+                :icon="copied ? 'i-kubai-check' : 'i-kubai-copy'"
                 :label="copied ? t('keys.reveal.copied') : t('keys.reveal.copy')"
                 class="shrink-0 transition-transform duration-150 active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100"
                 data-test="api-key-reveal-copy"
@@ -171,14 +182,6 @@
               >{{ plaintext }}</code>
             </div>
           </div>
-
-          <p
-            class="flex items-start gap-2 rounded-xl bg-muted/50 px-3 py-2 text-xs leading-5 text-muted ring-1 ring-inset ring-default/70"
-            data-test="api-key-reveal-only-this-time"
-          >
-            <UIcon name="i-lucide-shield-check" class="mt-0.5 size-3.5 shrink-0 text-primary" aria-hidden="true" />
-            <span>{{ t('keys.reveal.onlyThisTime') }}</span>
-          </p>
 
           <p
             v-if="resealState !== 'idle'"
@@ -196,10 +199,10 @@
             <UIcon
               :name="
                 resealState === 'saved'
-                  ? 'i-lucide-circle-check'
+                  ? 'i-kubai-circle-check'
                   : resealState === 'failed'
-                    ? 'i-lucide-triangle-alert'
-                    : 'i-lucide-loader-circle'
+                    ? 'i-kubai-triangle-alert'
+                    : 'i-kubai-loader-circle'
               "
               class="mt-0.5 size-3.5 shrink-0"
               :class="resealState === 'saving' ? 'animate-spin' : ''"
@@ -228,7 +231,7 @@
             color="neutral"
             variant="ghost"
             size="sm"
-            icon="i-lucide-upload"
+            icon="i-kubai-upload"
             :label="t('keys.secretDialog.importCcs')"
             class="transition-transform duration-150 active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100"
             data-test="api-key-reveal-import-ccs"
@@ -239,7 +242,7 @@
             color="neutral"
             variant="ghost"
             size="sm"
-            icon="i-lucide-square-terminal"
+            icon="i-kubai-square-terminal"
             :label="t('keys.secretDialog.use')"
             class="transition-transform duration-150 active:scale-[0.97] motion-reduce:transition-none motion-reduce:active:scale-100"
             data-test="api-key-reveal-use"
@@ -261,7 +264,7 @@
             type="button"
             color="primary"
             :ui="quietPrimaryUi"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             :label="t('keys.reveal.rotate')"
             data-test="api-key-reveal-rotate"
             @click="emit('rotate')"
@@ -293,7 +296,7 @@
             type="button"
             color="primary"
             :ui="quietPrimaryUi"
-            icon="i-lucide-check"
+            icon="i-kubai-check"
             :label="t('keys.reveal.done')"
             data-test="api-key-reveal-done"
             @click="close"
@@ -309,6 +312,7 @@ import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { ApiKey, ApiKeySecretSeal, ApiKeyVerificationFactors, ApiKeyVerificationMethod } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
 import KeyFactorVerification from './KeyFactorVerification.vue'
 import { quietPrimaryUi } from './quietUi'
 import { useClipboard } from '@/composables/useClipboard'

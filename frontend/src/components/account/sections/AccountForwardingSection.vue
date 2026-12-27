@@ -127,13 +127,13 @@
             >
               <span class="font-medium">{{ t(openAIResponsesStatusKey) }}</span>
             </div>
-            <div
+            <p
               v-else-if="!openAITextGenerationCapabilityEnabled"
-              class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+              class="text-xs text-muted"
               data-testid="openai-responses-mode-not-applicable"
             >
               {{ t('admin.accounts.openai.responsesModeTextDisabledHint') }}
-            </div>
+            </p>
             <div>
               <label class="mb-2 block text-sm font-medium text-default">
                 {{ t('admin.accounts.openai.endpointCapabilities') }}
@@ -231,6 +231,31 @@
                   label: t('admin.accounts.anthropic.apiKeyAuthSchemeBearer')
                 }
               ]"
+            />
+          </div>
+        </template>
+      </SettingRow>
+    </div>
+
+    <!-- Anthropic API Key: count_tokens 429 fallback mode -->
+    <div v-if="showAnthropicAPIKeySettings">
+      <SettingRow
+        :label="t('admin.accounts.anthropic.countTokensRateLimitFallback')"
+        :hint="t('admin.accounts.anthropic.countTokensRateLimitFallbackDesc')"
+        :on="anthropicCountTokensFallbackMode !== 'off'"
+        :summary="
+          anthropicCountTokensFallbackOptions.find(
+            (opt) => opt.value === anthropicCountTokensFallbackMode
+          )?.label ?? ''
+        "
+        :persistent-summary="true"
+        :test-id="`${mode}-anthropic-count-tokens-fallback`"
+      >
+        <template #control>
+          <div class="w-44 max-w-full sm:w-52">
+            <Select
+              v-model="anthropicCountTokensFallbackMode"
+              :options="anthropicCountTokensFallbackOptions"
             />
           </div>
         </template>
@@ -404,7 +429,7 @@
                     variant="ghost"
                     square
                     size="sm"
-                    icon="i-lucide-trash-2"
+                    icon="i-kubai-trash"
                     :aria-label="t('admin.accounts.formActions.remove')"
                     type="button"
                     @click="emit('remove-openai-compact-mapping', index)"
@@ -503,7 +528,7 @@
                 variant="outline"
                 size="xs"
                 type="button"
-                icon="i-lucide-scan-search"
+                icon="i-kubai-scan-search"
                 :loading="openAIMultimodalProbing"
                 :disabled="openAIMultimodalProbing"
                 data-testid="edit-openai-multimodal-probe-btn"
@@ -555,6 +580,7 @@ import type {
 import type {
   AccountModelMapping,
   AnthropicAPIKeyAuthScheme,
+  AnthropicCountTokensFallbackMode,
   CodexFingerprintMode
 } from './useAccountFormPayload'
 
@@ -642,6 +668,10 @@ const anthropicPassthroughEnabled = defineModel<boolean>('anthropicPassthroughEn
 const anthropicAPIKeyAuthScheme = defineModel<AnthropicAPIKeyAuthScheme>(
   'anthropicAPIKeyAuthScheme',
   { default: 'x_api_key' }
+)
+const anthropicCountTokensFallbackMode = defineModel<AnthropicCountTokensFallbackMode>(
+  'anthropicCountTokensFallbackMode',
+  { default: 'off' }
 )
 const webSearchEmulationMode = defineModel<string>('webSearchEmulationMode', {
   default: 'default'
@@ -753,5 +783,24 @@ const openAIMultimodalModeOptions = computed(() => [
   { value: 'auto', label: t('admin.accounts.openai.multimodalModeAuto') },
   { value: 'force_on', label: t('admin.accounts.openai.multimodalModeForceOn') },
   { value: 'force_off', label: t('admin.accounts.openai.multimodalModeForceOff') }
+])
+
+const anthropicCountTokensFallbackOptions = computed(() => [
+  {
+    value: 'off' as AnthropicCountTokensFallbackMode,
+    label: t('admin.accounts.anthropic.countTokensRateLimitFallbackOff')
+  },
+  {
+    value: 'local_estimate' as AnthropicCountTokensFallbackMode,
+    label: t('admin.accounts.anthropic.countTokensRateLimitFallbackLocalEstimate')
+  },
+  {
+    value: 'return_404' as AnthropicCountTokensFallbackMode,
+    label: t('admin.accounts.anthropic.countTokensRateLimitFallbackReturn404')
+  },
+  {
+    value: 'local_only' as AnthropicCountTokensFallbackMode,
+    label: t('admin.accounts.anthropic.countTokensRateLimitFallbackLocalOnly')
+  }
 ])
 </script>

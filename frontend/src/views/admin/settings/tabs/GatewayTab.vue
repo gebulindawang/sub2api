@@ -200,7 +200,7 @@
                 v-if="openaiFastPolicyForm.rules.length === 0"
                 class="flex flex-col items-center gap-1 rounded-lg border border-dashed border-default px-4 py-6 text-center"
               >
-                <UIcon name="i-lucide-list-filter" class="size-5 text-dimmed" />
+                <UIcon name="i-kubai-filter" class="size-5 text-dimmed" />
                 <p class="text-sm text-muted">{{ t("admin.settings.openaiFastPolicy.empty") }}</p>
               </div>
               <!-- Rule Rows: the row line carries the rule's own summary; tier / action / scope and the rest unfold. -->
@@ -248,7 +248,7 @@
                   </template>
                   <template #control>
                     <UButton
-                      icon="i-lucide-trash-2"
+                      icon="i-kubai-trash"
                       square
                       :aria-label="t('admin.settings.openaiFastPolicy.removeRule')"
                       @click="removeOpenAIFastPolicyRule(ruleIndex)"
@@ -310,10 +310,10 @@
                     </div>
 
                     <!-- Error Message (only when action=block) -->
-                    <UFormField
+                    <HintFormField
                       v-if="rule.action === 'block'"
                       :label="t('admin.settings.openaiFastPolicy.errorMessage')"
-                      :description="t('admin.settings.openaiFastPolicy.errorMessageHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.errorMessageHint')"
                     >
                       <UInput
                         v-model="rule.error_message"
@@ -325,31 +325,36 @@
                         "
                         class="w-full"
                       />
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- User Scope -->
-                    <UFormField
+                    <HintFormField
                       :label="t('admin.settings.openaiFastPolicy.userIds')"
-                      :description="t('admin.settings.openaiFastPolicy.userIdsHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.userIdsHint')"
                     >
                       <OpenAIFastPolicyUserSelector
                         :model-value="rule.user_ids || []"
                         @update:model-value="rule.user_ids = $event"
                       />
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- Target Models -->
                     <UFormField
                       role="group"
                       :aria-labelledby="`openai-fast-policy-models-label-${ruleIndex}`"
-                      :aria-describedby="`openai-fast-policy-models-hint-${ruleIndex}`"
                       :ui="{ container: 'grid gap-1.5 w-full' }"
                     >
                       <template #label>
-                        <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
-                      </template>
-                      <template #description>
-                        <span :id="`openai-fast-policy-models-hint-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}</span>
+                        <span class="inline-flex items-center">
+                          <span :id="`openai-fast-policy-models-label-${ruleIndex}`">{{ t("admin.settings.openaiFastPolicy.modelWhitelist") }}</span>
+                          <HelpTooltip
+                            trigger="auto"
+                            :aria-label="t('admin.settings.openaiFastPolicy.modelWhitelist')"
+                            width-class="w-72"
+                          >
+                            {{ t("admin.settings.openaiFastPolicy.modelWhitelistHint") }}
+                          </HelpTooltip>
+                        </span>
                       </template>
                       <div
                         v-for="(_, patternIdx) in rule.model_whitelist || []"
@@ -368,7 +373,7 @@
                           class="min-w-0 flex-1 font-mono"
                         />
                         <UButton
-                          icon="i-lucide-x"
+                          icon="i-kubai-x"
                           square
                           @click="
                             removeOpenAIFastPolicyModelPattern(rule, patternIdx)
@@ -380,7 +385,7 @@
                         />
                       </div>
                       <UButton
-                        icon="i-lucide-plus"
+                        icon="i-kubai-plus"
                         @click="addOpenAIFastPolicyModelPattern(rule)"
                         color="neutral"
                         variant="outline"
@@ -392,10 +397,10 @@
                     </UFormField>
 
                     <!-- Other Models Action (only when target models are non-empty) -->
-                    <UFormField
+                    <HintFormField
                       v-if="hasOpenAIFastPolicyTargetModels(rule)"
                       :label="t('admin.settings.openaiFastPolicy.fallbackAction')"
-                      :description="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
+                      :hint="t('admin.settings.openaiFastPolicy.fallbackActionHint')"
                     >
                       <Select
                         :modelValue="rule.fallback_action || 'pass'"
@@ -421,14 +426,14 @@
                           class="w-full"
                         />
                       </div>
-                    </UFormField>
+                    </HintFormField>
                   </template>
                 </SettingRow>
               </SettingGroup>
               <!-- Add Rule Button -->
               <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <UButton
-                  icon="i-lucide-plus"
+                  icon="i-kubai-plus"
                   @click="addOpenAIFastPolicyRule"
                   color="neutral"
                   variant="outline"
@@ -436,9 +441,6 @@
                 >
                   {{ t("admin.settings.openaiFastPolicy.addRule") }}
                 </UButton>
-                <p class="text-xs text-dimmed">
-                  {{ t("admin.settings.openaiFastPolicy.saveHint") }}
-                </p>
               </div>
             </SettingPanel>
           </SettingsSection>
@@ -1101,6 +1103,12 @@
                     <span class="block mt-1">
                       {{ t( "admin.settings.scheduling.accountSchedulingThresholdsGlobalHint", ) }}
                     </span>
+                    <span class="block mt-1">
+                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsRangeHint", ) }}
+                    </span>
+                    <span class="block mt-1 text-warning">
+                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsDisabledHint", ) }}
+                    </span>
                   </template>
                   <template #fields>
                     <div class="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3">
@@ -1125,12 +1133,6 @@
                         </span>
                       </label>
                     </div>
-                    <p class="text-xs text-muted">
-                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsRangeHint", ) }}
-                    </p>
-                    <p class="text-xs text-warning">
-                      {{ t( "admin.settings.scheduling.accountSchedulingThresholdsDisabledHint", ) }}
-                    </p>
                   </template>                </SettingRow>
                 <SettingRow
                   v-if="!form.openai_advanced_scheduler_enabled"
@@ -1282,7 +1284,7 @@
                     class="flex items-center justify-between gap-4 border-t border-default py-2"
                     :ui="{ label: 'text-[11px] font-semibold tracking-[0.06em] text-dimmed' }"
                   >
-                    <UButton @click="addWebSearchProvider" icon="i-lucide-plus" color="neutral" variant="outline" size="xs">
+                    <UButton @click="addWebSearchProvider" icon="i-kubai-plus" color="neutral" variant="outline" size="xs">
                       {{ t("admin.settings.webSearchEmulation.addProvider") }}
                     </UButton>
                   </UFormField>
@@ -1304,7 +1306,7 @@
                     >
                       <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-2.5 gap-y-1 py-1.5">
                         <UIcon
-                          name="i-lucide-chevron-right"
+                          name="i-kubai-chevron-right"
                           class="size-3.5 shrink-0 text-dimmed transition-[rotate] duration-150 motion-reduce:transition-none"
                           :class="expandedProviders[pIdx] ? 'rotate-90' : ''"
                         />
@@ -1387,11 +1389,11 @@
                                   color="neutral"
                                   variant="ghost"
                                 >
-                                  <UIcon v-if="!apiKeyVisible[pIdx]" name="i-lucide-eye" class="size-4" />
-                                  <UIcon v-else name="i-lucide-eye-off" class="size-4" />
+                                  <UIcon v-if="!apiKeyVisible[pIdx]" name="i-kubai-eye" class="size-4" />
+                                  <UIcon v-else name="i-kubai-eye-off" class="size-4" />
                                 </UButton>
                                 <UButton
-                                  icon="i-lucide-copy"
+                                  icon="i-kubai-copy"
                                   square
                                   :aria-label="
                                     t('admin.settings.webSearchEmulation.copyApiKey')
@@ -1749,6 +1751,7 @@
                 </SettingRow>
                 <SettingRow
                   :label="t('admin.settings.gatewayForwarding.codexOverdraftBusinessInjection')"
+                  :hint="t('admin.settings.gatewayForwarding.codexOverdraftBusinessInjectionHint')"
                   :on="form.codex_quota_overdraft_business_injection_enabled">
                   <template #control>
                     <Toggle
@@ -1756,12 +1759,6 @@
                       :disabled="!form.codex_quota_overdraft_enabled"
                       data-testid="codex-quota-overdraft-business-toggle"
                     />
-                  </template>
-                  <template #status>
-                    <p class="flex items-start gap-1.5 pb-2.5 text-xs text-warning">
-                      <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0" />
-                      <span>{{ t("admin.settings.gatewayForwarding.codexOverdraftBusinessInjectionHint") }}</span>
-                    </p>
                   </template>
                 </SettingRow>
                 </SettingGroup>
@@ -1778,7 +1775,10 @@
                 <SettingGroup flush>
                   <SettingRow
                     :label="t('admin.settings.gatewayForwarding.pricingGuardMode')"
-                    :hint="t('admin.settings.gatewayForwarding.pricingGuardModeHint')"
+                    :hint="[
+                      t('admin.settings.gatewayForwarding.pricingGuardModeHint'),
+                      t('admin.settings.gatewayForwarding.pricingGuardRejectWarning'),
+                    ]"
                     :on="form.billing_pricing_guard_settings.mode !== 'legacy'"
                     :in-summary="false"
                   >
@@ -1789,16 +1789,6 @@
                           :options="pricingGuardModeOptions"
                           :searchable="false"
                         />
-                      </div>
-                    </template>
-                    <template #status>
-                      <div
-                        v-if="form.billing_pricing_guard_settings.mode === 'reject'"
-                        data-testid="pricing-guard-reject-warning"
-                        class="mb-2 flex items-start gap-2 rounded-xl border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-default"
-                      >
-                        <UIcon name="i-lucide-triangle-alert" class="mt-0.5 size-3.5 shrink-0 text-warning" />
-                        <span>{{ t('admin.settings.gatewayForwarding.pricingGuardRejectWarning') }}</span>
                       </div>
                     </template>
                   </SettingRow>
@@ -2125,10 +2115,10 @@
                               variant="outline"
                               size="sm"
                             >
-                              <UIcon :name="block.expanded ? 'i-lucide-eye-off' : 'i-lucide-eye'" class="size-3 shrink-0" />
+                              <UIcon :name="block.expanded ? 'i-kubai-eye-off' : 'i-kubai-eye'" class="size-3 shrink-0" />
                             </UButton>
                             <UButton
-                              icon="i-lucide-arrow-up"
+                              icon="i-kubai-arrow-up"
                               square
                               :disabled="index === 0"
                               @click="moveClaudeOAuthSystemPromptBlock(index, -1)"
@@ -2137,7 +2127,7 @@
                               size="sm"
                             />
                             <UButton
-                              icon="i-lucide-arrow-down"
+                              icon="i-kubai-arrow-down"
                               square
                               :disabled="
                                 index === claudeOAuthSystemPromptBlocks.length - 1
@@ -2149,7 +2139,7 @@
                             />
                             <Toggle v-model="block.enabled" />
                             <UButton
-                              icon="i-lucide-trash-2"
+                              icon="i-kubai-trash"
                               square
                               @click="removeClaudeOAuthSystemPromptBlock(index)"
                               color="error"
@@ -2246,7 +2236,7 @@
                     </div>
                     <div class="mt-3 flex flex-wrap gap-2">
                       <UButton
-                        icon="i-lucide-plus"
+                        icon="i-kubai-plus"
                         @click="addClaudeOAuthSystemPromptBlock"
                         color="neutral"
                         variant="outline"
@@ -2255,7 +2245,7 @@
                         {{ t("admin.settings.gatewayForwarding.addSystemBlock") }}
                       </UButton>
                       <UButton
-                        icon="i-lucide-refresh-cw"
+                        icon="i-kubai-rotate-cw"
                         @click="resetClaudeOAuthSystemPromptBlocks"
                         color="neutral"
                         variant="outline"
@@ -2613,10 +2603,10 @@
                       <Toggle v-model="rectifierForm.apikey_signature_enabled" />
                     </template>
                     <template #fields>
-                      <UFormField
+                      <HintFormField
                         v-if="rectifierForm.apikey_signature_enabled"
                         :label="t('admin.settings.rectifier.apikeyPatterns')"
-                        :description="t('admin.settings.rectifier.apikeyPatternsHint')"
+                        :hint="t('admin.settings.rectifier.apikeyPatternsHint')"
                         :ui="{ container: 'grid gap-2 w-full' }"
                       >
                         <div
@@ -2636,7 +2626,7 @@
                             class="min-w-0 flex-1 font-mono"
                           />
                           <UButton
-                            icon="i-lucide-x"
+                            icon="i-kubai-x"
                             square
                             @click="
                               rectifierForm.apikey_signature_patterns.splice(
@@ -2652,7 +2642,7 @@
                         </div>
                         <UButton
                           @click="rectifierForm.apikey_signature_patterns.push('')"
-                          icon="i-lucide-plus"
+                          icon="i-kubai-plus"
                           color="neutral"
                           variant="outline"
                           size="xs"
@@ -2660,7 +2650,7 @@
                         >
                           {{ t("admin.settings.rectifier.addPattern") }}
                         </UButton>
-                      </UFormField>
+                      </HintFormField>
                     </template>
                   </SettingRow>
                 </template>
@@ -2735,10 +2725,10 @@
                       </UFormField>
 
                       <!-- Error Message (only when action=block) -->
-                      <UFormField
+                      <HintFormField
                         v-if="rule.action === 'block'"
                         :label="t('admin.settings.betaPolicy.errorMessage')"
-                        :description="t('admin.settings.betaPolicy.errorMessageHint')"
+                        :hint="t('admin.settings.betaPolicy.errorMessageHint')"
                       >
                         <UInput
                           v-model="rule.error_message"
@@ -2748,7 +2738,7 @@
                           "
                           class="w-full"
                         />
-                      </UFormField>
+                      </HintFormField>
                     </div>
 
                     <!-- Quick Presets (only for tokens with presets) -->
@@ -2772,9 +2762,9 @@
                     </UFormField>
 
                     <!-- Model Whitelist -->
-                    <UFormField
+                    <HintFormField
                       :label="t('admin.settings.betaPolicy.modelWhitelist')"
-                      :description="t('admin.settings.betaPolicy.modelWhitelistHint')"
+                      :hint="t('admin.settings.betaPolicy.modelWhitelistHint')"
                       :ui="{ container: 'grid gap-1.5 w-full' }"
                     >
                       <div
@@ -2792,7 +2782,7 @@
                           class="min-w-0 flex-1 font-mono"
                         />
                         <UButton
-                          icon="i-lucide-x"
+                          icon="i-kubai-x"
                           square
                           @click="rule.model_whitelist!.splice(index, 1)"
                           color="error"
@@ -2803,7 +2793,7 @@
                       </div>
                       <div class="flex flex-wrap items-center gap-1.5">
                         <UButton
-                          icon="i-lucide-plus"
+                          icon="i-kubai-plus"
                           @click="
                             if (!rule.model_whitelist) rule.model_whitelist = [];
                             rule.model_whitelist.push('');
@@ -2827,15 +2817,15 @@
                           {{ pattern }}
                         </UButton>
                       </div>
-                    </UFormField>
+                    </HintFormField>
 
                     <!-- Fallback Action (only when model_whitelist is non-empty) -->
-                    <UFormField
+                    <HintFormField
                       v-if="
                         rule.model_whitelist && rule.model_whitelist.length > 0
                       "
                       :label="t('admin.settings.betaPolicy.fallbackAction')"
-                      :description="t('admin.settings.betaPolicy.fallbackActionHint')"
+                      :hint="t('admin.settings.betaPolicy.fallbackActionHint')"
                     >
                       <Select
                         :modelValue="rule.fallback_action || 'pass'"
@@ -2854,11 +2844,8 @@
                           "
                           class="w-full"
                         />
-                        <p class="mt-1 text-xs text-dimmed">
-                          {{ t("admin.settings.betaPolicy.errorMessageHint") }}
-                        </p>
                       </div>
-                    </UFormField>
+                    </HintFormField>
                   </template>
                 </SettingRow>
               </SettingGroup>
@@ -2874,6 +2861,8 @@ import { computed, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import AdvancedEngineeringPanel from "@/views/admin/settings/AdvancedEngineeringPanel.vue";
 import BaseDialog from "@/components/common/BaseDialog.vue";
+import HelpTooltip from "@/components/common/HelpTooltip.vue";
+import HintFormField from "@/components/common/HintFormField.vue";
 import OpenAIFastPolicyUserSelector from "@/views/admin/settings/OpenAIFastPolicyUserSelector.vue";
 import ProxySelector from "@/components/common/ProxySelector.vue";
 import Select from "@/components/common/Select.vue";

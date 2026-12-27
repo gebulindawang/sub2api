@@ -147,7 +147,7 @@
               variant="outline"
               :highlight="form.platform === 'typesafe'"
               :aria-pressed="form.platform === 'typesafe'"
-              icon="i-lucide-shield-check"
+              icon="i-kubai-shield-check"
               title="TypeSafe / Jev"
               :ui="choiceCardUi"
               @click="selectTypeSafePlatform()"
@@ -166,7 +166,7 @@
               variant="outline"
               :highlight="accountCategory === 'oauth-based'"
               :aria-pressed="accountCategory === 'oauth-based'"
-              icon="i-lucide-sparkles"
+              icon="i-kubai-sparkles"
               :title="t('admin.accounts.claudeCode')"
               :description="t('admin.accounts.oauthSetupToken')"
               :ui="choiceCardUi"
@@ -179,7 +179,7 @@
               variant="outline"
               :highlight="accountCategory === 'apikey'"
               :aria-pressed="accountCategory === 'apikey'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="t('admin.accounts.claudeConsole')"
               :description="t('admin.accounts.apiKey')"
               :ui="choiceCardUi"
@@ -192,7 +192,7 @@
               variant="outline"
               :highlight="accountCategory === 'bedrock'"
               :aria-pressed="accountCategory === 'bedrock'"
-              icon="i-lucide-cloud"
+              icon="i-kubai-cloud"
               :title="t('admin.accounts.bedrockLabel')"
               :description="t('admin.accounts.bedrockDesc')"
               :ui="choiceCardUi"
@@ -205,7 +205,7 @@
               variant="outline"
               :highlight="accountCategory === 'service_account'"
               :aria-pressed="accountCategory === 'service_account'"
-              icon="i-lucide-cloud"
+              icon="i-kubai-cloud"
               :title="'Vertex'"
               :description="'Service Account'"
               :ui="choiceCardUi"
@@ -213,8 +213,6 @@
             />
   
           </div>
-  
-          <UAlert v-if="accountCategory === 'service_account'" color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.vertexAnthropicHint')" class="mt-3" />
         </div>
 
         <!-- Account Type Selection (OpenAI) -->
@@ -228,7 +226,7 @@
               variant="outline"
               :highlight="accountCategory === 'oauth-based'"
               :aria-pressed="accountCategory === 'oauth-based'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="'OAuth'"
               :description="t('admin.accounts.types.chatgptOauth')"
               :ui="choiceCardUi"
@@ -241,7 +239,7 @@
               variant="outline"
               :highlight="accountCategory === 'apikey'"
               :aria-pressed="accountCategory === 'apikey'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="'API Key'"
               :description="t('admin.accounts.types.responsesApi')"
               :ui="choiceCardUi"
@@ -254,7 +252,7 @@
               variant="outline"
               :highlight="accountCategory === 'cloudflare'"
               :aria-pressed="accountCategory === 'cloudflare'"
-              icon="i-lucide-cloud"
+              icon="i-kubai-cloud"
               :title="'Cloudflare'"
               :description="t('admin.accounts.types.cloudflareWorkers')"
               :ui="choiceCardUi"
@@ -289,7 +287,7 @@
               variant="outline"
               :highlight="accountCategory === 'apikey'"
               :aria-pressed="accountCategory === 'apikey'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="'API Key'"
               :description="t('admin.accounts.types.responsesApi')"
               :ui="choiceCardUi"
@@ -310,7 +308,7 @@
               variant="outline"
               :highlight="accountMode === 'payg'"
               :aria-pressed="accountMode === 'payg'"
-              icon="i-lucide-credit-card"
+              icon="i-kubai-credit-card"
               :title="t('admin.accounts.cnProviders.accountMode.payg')"
               :description="t('admin.accounts.cnProviders.accountMode.paygDesc')"
               :ui="choiceCardUi"
@@ -323,7 +321,7 @@
               variant="outline"
               :highlight="accountMode === 'coding'"
               :aria-pressed="accountMode === 'coding'"
-              icon="i-lucide-zap"
+              icon="i-kubai-zap"
               :title="t('admin.accounts.cnProviders.accountMode.coding')"
               :description="t('admin.accounts.cnProviders.accountMode.codingDesc')"
               :ui="choiceCardUi"
@@ -363,7 +361,7 @@
               color="primary"
               variant="link"
               size="xs"
-              icon="i-lucide-circle-help"
+              icon="i-kubai-circle-help"
               type="button"
               @click="showGeminiHelpDialog = true"
             >{{ t('admin.accounts.gemini.helpButton') }}</UButton>
@@ -376,7 +374,7 @@
               variant="outline"
               :highlight="accountCategory === 'oauth-based'"
               :aria-pressed="accountCategory === 'oauth-based'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="t('admin.accounts.gemini.accountType.oauthTitle')"
               :description="t('admin.accounts.gemini.accountType.oauthDesc')"
               :ui="choiceCardUi"
@@ -389,7 +387,7 @@
               variant="outline"
               :highlight="accountCategory === 'apikey'"
               :aria-pressed="accountCategory === 'apikey'"
-              icon="i-lucide-key-round"
+              icon="i-kubai-key-round"
               :title="t('admin.accounts.gemini.accountType.apiKeyTitle')"
               :description="t('admin.accounts.gemini.accountType.apiKeyDesc')"
               :ui="choiceCardUi"
@@ -402,7 +400,7 @@
               variant="outline"
               :highlight="accountCategory === 'service_account'"
               :aria-pressed="accountCategory === 'service_account'"
-              icon="i-lucide-cloud"
+              icon="i-kubai-cloud"
               :title="'Vertex'"
               :description="'Service Account'"
               :ui="choiceCardUi"
@@ -427,8 +425,6 @@
             </div>
           </div>
   
-          <UAlert v-if="accountCategory === 'service_account'" color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.vertexGeminiHint')" class="mt-3" />
-  
           <!-- OAuth Type Selection (only show when oauth-based is selected) -->
           <div v-if="accountCategory === 'oauth-based'" class="mt-4">
             <label class="mb-1.5 block text-sm font-medium text-default">{{ t('admin.accounts.oauth.gemini.oauthTypeLabel') }}</label>
@@ -440,7 +436,7 @@
                 variant="outline"
                 :highlight="geminiOAuthType === 'google_one'"
                 :aria-pressed="geminiOAuthType === 'google_one'"
-                icon="i-lucide-user"
+                icon="i-kubai-user"
                 :title="'Google One'"
                 :description="t('admin.accounts.gemini.oauthType.googleOneDesc')"
                 :ui="choiceCardUi"
@@ -463,7 +459,7 @@
                 variant="outline"
                 :highlight="geminiOAuthType === 'code_assist'"
                 :aria-pressed="geminiOAuthType === 'code_assist'"
-                icon="i-lucide-cloud"
+                icon="i-kubai-cloud"
                 :title="'GCP Code Assist'"
                 :description="t('admin.accounts.gemini.oauthType.codeAssistDesc')"
                 :ui="choiceCardUi"
@@ -501,7 +497,7 @@
                 type="button"
                 @click="showAdvancedOAuth = !showAdvancedOAuth"
               >
-                <UIcon name="i-lucide-chevron-right" :class="['size-4 transition-transform', showAdvancedOAuth ? 'rotate-90' : '']" />
+                <UIcon name="i-kubai-chevron-right" :class="['size-4 transition-transform', showAdvancedOAuth ? 'rotate-90' : '']" />
                 <span>
                   {{
                     showAdvancedOAuth
@@ -520,7 +516,7 @@
                 variant="outline"
                 :highlight="geminiOAuthType === 'ai_studio'"
                 :aria-pressed="geminiOAuthType === 'ai_studio'"
-                icon="i-lucide-sparkles"
+                icon="i-kubai-sparkles"
                 :title="t('admin.accounts.gemini.oauthType.customTitle')"
                 :description="t('admin.accounts.gemini.oauthType.customDesc')"
                 :ui="choiceCardUi"
@@ -603,7 +599,7 @@
               variant="outline"
               :highlight="antigravityAccountType === 'oauth'"
               :aria-pressed="antigravityAccountType === 'oauth'"
-              icon="i-lucide-key"
+              icon="i-kubai-key"
               :title="'OAuth'"
               :description="t('admin.accounts.types.antigravityOauth')"
               :ui="choiceCardUi"
@@ -616,7 +612,7 @@
               variant="outline"
               :highlight="antigravityAccountType === 'upstream'"
               :aria-pressed="antigravityAccountType === 'upstream'"
-              icon="i-lucide-cloud"
+              icon="i-kubai-cloud"
               :title="'API Key'"
               :description="t('admin.accounts.types.antigravityApikey')"
               :ui="choiceCardUi"
@@ -687,6 +683,7 @@
               <p class="mt-2 wrap-anywhere rounded-sm bg-inverted p-1.5 font-mono text-[11px] leading-relaxed">
                 {{ t('admin.accounts.cnProviders.zhipuTeam.help.example') }}
               </p>
+              <p class="mt-2 text-muted">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
             </HelpTooltip>
           </div>
           <div class="mt-2 grid gap-4 sm:grid-cols-2">
@@ -697,7 +694,6 @@
               <UInput v-model="zhipuProject" type="text" :placeholder="t('admin.accounts.cnProviders.zhipuTeam.projectPlaceholder')" class="w-full" />
             </UFormField>
           </div>
-          <p class="mt-1.5 text-xs text-muted mt-2">{{ t('admin.accounts.cnProviders.zhipuTeam.hint') }}</p>
         </div>
 
         <!-- Upstream config (only for Antigravity upstream type) -->
@@ -737,9 +733,9 @@
               v-if="upstreamBillingAutoProbeEnabled"
               class="grid grid-cols-1 gap-3 border-s border-default ps-3 sm:grid-cols-2"
             >
-              <UFormField
+              <HintFormField
                 :label="t('admin.accounts.upstreamBilling.customRateInterval')"
-                :help="t('admin.accounts.upstreamBilling.customIntervalHint')"
+                :hint="t('admin.accounts.upstreamBilling.customIntervalHint')"
               >
                 <UInput
                   v-model="upstreamBillingProbeIntervalInput"
@@ -750,10 +746,10 @@
                   :placeholder="probeRateIntervalPlaceholder"
                   class="w-full"
                 />
-              </UFormField>
-              <UFormField
+              </HintFormField>
+              <HintFormField
                 :label="t('admin.accounts.upstreamBilling.customBalanceInterval')"
-                :help="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
+                :hint="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
               >
                 <UInput
                   v-model="upstreamBillingProbeBalanceIntervalInput"
@@ -764,7 +760,7 @@
                   :placeholder="probeBalanceIntervalPlaceholder"
                   class="w-full"
                 />
-              </UFormField>
+              </HintFormField>
             </div>
           </div>
         </div>
@@ -772,7 +768,15 @@
         <!-- Vertex Service Account -->
         <div v-if="(form.platform === 'gemini' || form.platform === 'anthropic') && accountCategory === 'service_account'" class="space-y-4">
           <div>
-            <label class="mb-1.5 block text-sm font-medium text-default">Service Account JSON</label>
+            <label class="mb-1.5 flex items-center text-sm font-medium text-default">
+              <span>{{ t('admin.accounts.vertexSaJsonLabel') }}</span>
+              <HelpTooltip
+                trigger="auto"
+                width-class="w-72"
+                :content="`${form.platform === 'anthropic' ? t('admin.accounts.vertexAnthropicHint') : t('admin.accounts.vertexGeminiHint')} ${t('admin.accounts.vertexSaJsonUploadHint')}`"
+                :aria-label="t('admin.accounts.vertexSaJsonLabel')"
+              />
+            </label>
             <input
               ref="vertexServiceAccountFileInput"
               type="file"
@@ -817,11 +821,10 @@
                 v-if="vertexClientEmail"
                 class="mt-3 rounded-md border border-default bg-default px-3 py-2 text-xs text-highlighted"
               >
-                <div class="truncate">Project ID: <span class="font-mono">{{ vertexProjectId }}</span></div>
-                <div class="truncate">Client Email: <span class="font-mono">{{ vertexClientEmail }}</span></div>
+                <div class="truncate">{{ t('admin.accounts.vertexProjectIdLabel') }}: <span class="font-mono">{{ vertexProjectId }}</span></div>
+                <div class="truncate">{{ t('admin.accounts.vertexClientEmailLabel') }}: <span class="font-mono">{{ vertexClientEmail }}</span></div>
               </div>
             </div>
-            <p class="mt-1.5 text-xs text-muted">{{ t('admin.accounts.vertexSaJsonUploadHint') }}</p>
           </div>
   
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -917,7 +920,7 @@
           >
             <div class="flex items-center justify-between gap-4">
               <div>
-                <label class="block text-sm font-medium text-default">{{ t('admin.accounts.upstreamBilling.autoProbe') }}<HelpTooltip trigger="auto" :aria-label="t('admin.accounts.upstreamBilling.autoProbe')"><span class="block">{{ t('admin.accounts.upstreamBilling.autoProbeHint') }}</span></HelpTooltip><HelpTooltip trigger="auto" :aria-label="t('admin.accounts.upstreamBilling.autoProbe')"><span class="block">{{ t('admin.accounts.bedrockForceGlobalHint') }}</span></HelpTooltip></label>
+                <label class="block text-sm font-medium text-default">{{ t('admin.accounts.upstreamBilling.autoProbe') }}<HelpTooltip trigger="auto" :aria-label="t('admin.accounts.upstreamBilling.autoProbe')"><span class="block">{{ t('admin.accounts.upstreamBilling.autoProbeHint') }}</span></HelpTooltip></label>
               </div>
               <Toggle
                 :model-value="upstreamBillingAutoProbeEnabled"
@@ -931,9 +934,9 @@
               class="grid grid-cols-1 gap-3 border-s border-default ps-3 sm:grid-cols-2"
               data-testid="create-upstream-billing-probe-intervals"
             >
-              <UFormField
+              <HintFormField
                 :label="t('admin.accounts.upstreamBilling.customRateInterval')"
-                :help="t('admin.accounts.upstreamBilling.customIntervalHint')"
+                :hint="t('admin.accounts.upstreamBilling.customIntervalHint')"
               >
                 <UInput
                   v-model="upstreamBillingProbeIntervalInput"
@@ -945,10 +948,10 @@
                   data-testid="create-upstream-billing-probe-interval-input"
                   class="w-full"
                 />
-              </UFormField>
-              <UFormField
+              </HintFormField>
+              <HintFormField
                 :label="t('admin.accounts.upstreamBilling.customBalanceInterval')"
-                :help="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
+                :hint="t('admin.accounts.upstreamBilling.customBalanceIntervalHint')"
               >
                 <UInput
                   v-model="upstreamBillingProbeBalanceIntervalInput"
@@ -960,7 +963,7 @@
                   data-testid="create-upstream-billing-probe-balance-interval-input"
                   class="w-full"
                 />
-              </UFormField>
+              </HintFormField>
             </div>
           </div>
   
@@ -1339,7 +1342,7 @@
           >
             <SettingRow
               :label="t('admin.accounts.headerOverride.title')"
-              :hint="t('admin.accounts.headerOverride.hint')"
+              :hint="[t('admin.accounts.headerOverride.hint'), t('admin.accounts.headerOverride.info')]"
               :on="headerOverrideEnabled"
             >
               <template #control>
@@ -1348,8 +1351,6 @@
             </SettingRow>
   
             <div v-if="headerOverrideEnabled" class="space-y-3 pb-3 ps-4">
-              <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.headerOverride.info')" />
-  
               <HeaderOverrideEditor
                 :rows="headerOverrideRows"
                 @update:rows="headerOverrideRows = $event"
@@ -1375,7 +1376,7 @@
         >
           <SettingRow
             :label="t('admin.accounts.headerOverride.title')"
-            :hint="t('admin.accounts.headerOverride.hint')"
+            :hint="[t('admin.accounts.headerOverride.hint'), t('admin.accounts.headerOverride.info')]"
             :on="headerOverrideEnabled"
           >
             <template #control>
@@ -1384,8 +1385,6 @@
           </SettingRow>
   
           <div v-if="headerOverrideEnabled" class="space-y-3 pb-3 ps-4">
-            <UAlert color="neutral" variant="subtle" icon="i-lucide-info" :description="t('admin.accounts.headerOverride.info')" />
-  
             <HeaderOverrideEditor
               :rows="headerOverrideRows"
               :allow-variables="false"
@@ -1419,7 +1418,7 @@
         />
 
         <UCollapsible>
-          <UButton type="button" color="neutral" variant="ghost" data-testid="create-advanced-options-toggle" :label="t('admin.accounts.advancedOptions')" trailing-icon="i-lucide-chevron-down" class="group -ms-2.5 font-semibold text-highlighted" :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }" />
+          <UButton type="button" color="neutral" variant="ghost" data-testid="create-advanced-options-toggle" :label="t('admin.accounts.advancedOptions')" trailing-icon="i-kubai-chevron-down" class="group -ms-2.5 font-semibold text-highlighted" :ui="{ trailingIcon: 'transition-transform duration-200 group-data-[state=open]:rotate-180' }" />
           <template #content>
             <div class="grid min-w-0 gap-[18px] pt-4">
               <SettingGroup :title="t('admin.accounts.formSections.scheduling')">
@@ -1486,6 +1485,7 @@
                 v-model:open-a-i-image-size-tiers="openAIImageSizeTiers"
                 v-model:anthropic-passthrough-enabled="anthropicPassthroughEnabled"
                 v-model:anthropic-a-p-i-key-auth-scheme="anthropicAPIKeyAuthScheme"
+                v-model:anthropic-count-tokens-fallback-mode="anthropicCountTokensFallbackMode"
                 v-model:web-search-emulation-mode="webSearchEmulationMode"
                 v-model:codex-c-l-i-only-enabled="codexCLIOnlyEnabled"
                 v-model:codex-c-l-i-only-app-server-enabled="codexCLIOnlyAppServerEnabled"
@@ -1541,7 +1541,7 @@
                   </template>
                   <template v-if="showOpenAIIgnoreDefaultServiceTierDowngradeHint" #status>
                     <p
-                      class="rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning"
+                      class="text-xs text-muted"
                       data-testid="openai-ignore-default-service-tier-downgrade-hint"
                     >
                       {{ t('admin.accounts.openai.ignoreDefaultServiceTierDowngradeCustomBaseUrlHint') }}
@@ -1639,7 +1639,7 @@
           v-if="!wizardOnLastStep && !wizardShowsAll"
           color="primary"
           type="button"
-          trailing-icon="i-lucide-arrow-right"
+          trailing-icon="i-kubai-arrow-right"
           data-testid="wizard-next"
           @click="wizardNext"
         >
@@ -1650,7 +1650,7 @@
           v-show="wizardOnLastStep || wizardShowsAll"
           color="primary"
           variant="soft"
-          icon="i-lucide-play"
+          icon="i-kubai-play"
           type="button"
           :disabled="submitting || Boolean(createAccountRateMultiplierError)"
           :loading="submitting && pendingSaveAndTest"
@@ -1926,6 +1926,7 @@ import {
   useOpenAIEndpointCapabilities,
   useTempUnschedForm,
   type AnthropicAPIKeyAuthScheme,
+  type AnthropicCountTokensFallbackMode,
   type CodexFingerprintMode
 } from '@/components/account/sections/useAccountFormPayload'
 import { adminAPI } from '@/api/admin'
@@ -2736,6 +2737,7 @@ const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexVideoReadBridgeMode = ref<OpenAIVideoReadBridgeMode>('auto')
 const anthropicPassthroughEnabled = ref(false)
 const anthropicAPIKeyAuthScheme = ref<AnthropicAPIKeyAuthScheme>('x_api_key')
+const anthropicCountTokensFallbackMode = ref<AnthropicCountTokensFallbackMode>('off')
 const webSearchEmulationMode = ref('default')
 const webSearchGlobalEnabled = ref(false)
 
@@ -3195,6 +3197,7 @@ watch(
     if (newPlatform !== 'anthropic') {
       anthropicPassthroughEnabled.value = false
       anthropicAPIKeyAuthScheme.value = 'x_api_key'
+      anthropicCountTokensFallbackMode.value = 'off'
       webSearchEmulationMode.value = 'default'
     }
     // 请求头覆写为平台相关配置（常用头集合不同），切换平台时清空，
@@ -3227,6 +3230,7 @@ watch(
     if (platform !== 'anthropic' || category !== 'apikey') {
       anthropicPassthroughEnabled.value = false
       anthropicAPIKeyAuthScheme.value = 'x_api_key'
+      anthropicCountTokensFallbackMode.value = 'off'
       webSearchEmulationMode.value = 'default'
     }
   }
@@ -3545,6 +3549,7 @@ const resetForm = () => {
   codexVideoReadBridgeMode.value = 'auto'
   anthropicPassthroughEnabled.value = false
   anthropicAPIKeyAuthScheme.value = 'x_api_key'
+  anthropicCountTokensFallbackMode.value = 'off'
   webSearchEmulationMode.value = 'default'
   // Reset quota control state
   resetAnthropicOAuthQuotaState(oauthQuota)
@@ -3711,6 +3716,11 @@ const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unk
     extra.anthropic_apikey_auth_scheme = 'authorization_bearer'
   } else {
     delete extra.anthropic_apikey_auth_scheme
+  }
+  if (anthropicCountTokensFallbackMode.value === 'off') {
+    delete extra.count_tokens_rate_limit_fallback
+  } else {
+    extra.count_tokens_rate_limit_fallback = anthropicCountTokensFallbackMode.value
   }
   if (webSearchEmulationMode.value === 'default') {
     delete extra.web_search_emulation

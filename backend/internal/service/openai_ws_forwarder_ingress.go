@@ -1216,6 +1216,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			})
 			return result, nil
 		}
+		nativeReasoning := s.newDeepSeekNativeReasoningRecorder(c, account)
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(upstreamCtx, s.openAIWSReadTimeout())
 			if readErr != nil {
@@ -1248,6 +1249,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			}
 
 			eventType, eventResponseID, _ := parseOpenAIWSEventEnvelope(upstreamMessage)
+			if nativeReasoning != nil {
+				nativeReasoning.ObserveFrame(parseOpenAISSEDataFrame(upstreamMessage, eventType))
+			}
 			responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 			turnOutput.ObserveEvent(eventType, upstreamMessage)
 			if turnCap != nil {
@@ -1278,7 +1282,8 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
-					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(
+					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBodyForAccount(
+						account,
 						statusCode,
 						payload,
 						upstreamMessage,

@@ -11,6 +11,7 @@
             :color="subsiteStatusColor(overview.subsite.status)"
             variant="subtle"
             size="sm"
+            class="shrink-0"
             data-testid="subsite-status-badge"
           >
             {{ t(`subsiteAdmin.status.${overview.subsite.status}`) }}
@@ -20,7 +21,7 @@
           <UButton
             color="neutral"
             variant="outline"
-            icon="i-lucide-refresh-cw"
+            icon="i-kubai-rotate-cw"
             square
             :disabled="refreshingCurrentTab"
             :ui="{ leadingIcon: refreshingCurrentTab ? 'animate-spin motion-reduce:animate-none' : '' }"
@@ -35,9 +36,9 @@
       <!-- Initial Loading Skeleton -->
       <div v-if="showInitialSkeleton" class="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4" data-testid="subsite-loading">
         <div v-for="n in 4" :key="n" class="surface-card space-y-3 p-5">
-          <Skeleton variant="text" width="48%" height="14px" />
-          <Skeleton variant="text" width="64%" height="28px" />
-          <Skeleton variant="text" width="76%" height="12px" />
+          <USkeleton class="h-3.5 w-[48%] rounded-md" />
+          <USkeleton class="h-7 w-[64%] rounded-md" />
+          <USkeleton class="h-3 w-[76%] rounded-md" />
         </div>
       </div>
 
@@ -50,7 +51,7 @@
         data-testid="subsite-not-owner"
       >
         <div class="icon-orb-primary flex size-12 items-center justify-center" aria-hidden="true">
-          <UIcon name="i-lucide-store" class="size-6" />
+          <UIcon name="i-kubai-store" class="size-6" />
         </div>
         <div class="space-y-1.5">
           <h2 class="text-lg font-semibold text-highlighted">{{ t('subsiteAdmin.states.notOwnerTitle') }}</h2>
@@ -64,7 +65,7 @@
         v-else-if="loadError && !overview"
         color="error"
         variant="subtle"
-        icon="i-lucide-circle-alert"
+        icon="i-kubai-circle-alert"
         :title="loadError"
         data-testid="subsite-load-error"
       >
@@ -79,7 +80,7 @@
           v-if="overview.subsite.status === 'pending'"
           color="primary"
           variant="subtle"
-          icon="i-lucide-clock-3"
+          icon="i-kubai-clock"
           :title="t('subsiteAdmin.states.pendingNotice')"
           data-testid="subsite-pending-alert"
         />
@@ -87,7 +88,7 @@
           v-else-if="overview.subsite.status === 'suspended'"
           color="warning"
           variant="subtle"
-          icon="i-lucide-triangle-alert"
+          icon="i-kubai-triangle-alert"
           :title="t('subsiteAdmin.states.suspendedNotice')"
           data-testid="subsite-suspended-alert"
         />
@@ -95,7 +96,7 @@
           v-else-if="overview.subsite.status === 'closed'"
           color="neutral"
           variant="subtle"
-          icon="i-lucide-lock"
+          icon="i-kubai-lock"
           :title="t('subsiteAdmin.states.closedNotice')"
           data-testid="subsite-closed-alert"
         />
@@ -105,7 +106,9 @@
             <div class="flex w-full min-w-0 items-center gap-1.5">
               <div
                 ref="tabsScrollRef"
-                class="min-w-0 flex-1 overflow-x-auto overflow-y-hidden scrollbar-hide max-md:pr-5 max-md:[mask-image:linear-gradient(to_right,black_calc(100%-20px),transparent)]"
+                v-bind="mainTabsFadeAttrs"
+                :style="mainTabsFadeMaskStyle"
+                class="min-w-0 flex-1 overflow-x-auto overflow-y-hidden scrollbar-hide"
               >
                 <UTabs
                   v-model="activeTab"
@@ -115,24 +118,25 @@
                   class="w-max"
                   :ui="{
                     list: 'border-b-0 flex-nowrap w-max',
-                    trigger: 'shrink-0 grow-0 whitespace-nowrap',
+                    trigger: 'shrink-0 grow-0 whitespace-nowrap max-sm:min-h-11',
                     indicator: 'bottom-0',
                   }"
                 />
               </div>
 
-              <!-- Compact Mobile Section Switcher so users never miss off-screen tabs -->
-              <UPopover
+              <!-- Mobile Section Switcher upgraded to Bottom Drawer with 44px tap targets -->
+              <UDrawer
                 v-if="!isDesktopViewport"
                 v-model:open="mobileNavOpen"
-                :content="{ align: 'end', sideOffset: 6 }"
+                direction="bottom"
+                :title="t('subsiteAdmin.mobileNav.sectionsTitle')"
               >
                 <UButton
-                  size="xs"
+                  size="sm"
                   color="neutral"
                   variant="outline"
-                  icon="i-lucide-layout-grid"
-                  class="relative shrink-0"
+                  icon="i-kubai-layout-grid"
+                  class="relative min-h-11 shrink-0"
                   :label="t('subsiteAdmin.mobileNav.allSections')"
                   data-testid="mobile-section-switcher-btn"
                 >
@@ -140,18 +144,18 @@
                     <span class="size-1.5 rounded-full bg-error" aria-hidden="true" />
                   </template>
                 </UButton>
-                <template #content>
-                  <div class="w-72 space-y-2.5 p-3" data-testid="mobile-section-switcher-panel">
-                    <p class="px-1 text-xs font-semibold text-muted">
-                      {{ t('subsiteAdmin.mobileNav.sectionsTitle') }}
-                    </p>
-                    <div class="grid grid-cols-2 gap-1.5">
+                <template #body>
+                  <div
+                    class="space-y-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+                    data-testid="mobile-section-switcher-panel"
+                  >
+                    <div class="grid grid-cols-2 gap-2">
                       <button
                         v-for="tab in tabItems"
                         :key="tab.value"
                         type="button"
                         :class="[
-                          'flex min-h-9 cursor-pointer items-center justify-between gap-1.5 rounded-xl border px-2.5 py-2 text-left text-xs font-medium transition-colors',
+                          'flex min-h-11 cursor-pointer items-center justify-between gap-1.5 rounded-xl border px-3 py-2 text-left text-xs font-medium transition-colors',
                           activeTab === tab.value
                             ? 'border-primary/50 bg-primary/10 text-primary dark:bg-primary/15'
                             : 'border-default bg-default text-default hover:border-accented hover:bg-elevated/60',
@@ -160,7 +164,7 @@
                         @click="selectMobileSection(tab.value as MainTab)"
                       >
                         <span class="flex min-w-0 items-center gap-1.5">
-                          <UIcon :name="tab.icon" class="size-3.5 shrink-0" aria-hidden="true" />
+                          <UIcon :name="tab.icon" class="size-4 shrink-0" aria-hidden="true" />
                           <span class="truncate">{{ tab.label }}</span>
                         </span>
                         <span
@@ -172,16 +176,16 @@
                     </div>
                   </div>
                 </template>
-              </UPopover>
+              </UDrawer>
 
               <UButton
                 v-if="!isWideNavbar && overview?.subsite"
-                size="xs"
+                size="sm"
                 color="neutral"
                 variant="outline"
-                icon="i-lucide-refresh-cw"
+                icon="i-kubai-rotate-cw"
                 square
-                class="shrink-0"
+                class="min-h-11 min-w-11 shrink-0 justify-center"
                 :disabled="refreshingCurrentTab"
                 :ui="{ leadingIcon: refreshingCurrentTab ? 'animate-spin motion-reduce:animate-none' : '' }"
                 :title="t('common.refresh')"
@@ -194,13 +198,13 @@
         </PageToolbar>
 
         <!-- ==================== TAB 1: OVERVIEW & WALLET ==================== -->
-        <section v-show="activeTab === 'overview'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-overview">
+        <section v-if="mountedTabs.overview" v-show="activeTab === 'overview'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-overview">
           <!-- Actionable Domain Error Alert on Overview (available on initial load via overview.errored_domains_count) -->
           <UAlert
             v-if="effectiveErroredDomainsCount > 0"
             color="error"
             variant="subtle"
-            icon="i-lucide-shield-alert"
+            icon="i-kubai-shield-alert"
             :title="t('subsiteAdmin.overview.domainErrorAlertTitle', { count: effectiveErroredDomainsCount })"
             :description="t('subsiteAdmin.overview.domainErrorAlertDesc')"
             data-testid="overview-domain-error-alert"
@@ -210,7 +214,8 @@
                 size="xs"
                 color="error"
                 variant="soft"
-                icon="i-lucide-wrench"
+                icon="i-kubai-wrench"
+                class="max-sm:min-h-11 max-sm:px-3.5"
                 :label="t('subsiteAdmin.overview.fixDomainNow')"
                 data-testid="overview-fix-domain-btn"
                 @click="jumpToFirstErroredDomain"
@@ -258,7 +263,7 @@
                   @click="handleOnboardingStepClick(item.key)"
                 >
                   <UIcon
-                    :name="item.done ? 'i-lucide-check-circle-2' : 'i-lucide-circle'"
+                    :name="item.done ? 'i-kubai-circle-check' : 'i-kubai-circle'"
                     :class="['size-4 shrink-0', item.done ? 'text-success' : 'text-muted']"
                   />
                   <span :class="['truncate text-xs font-medium', item.done ? 'text-muted line-through' : 'text-highlighted']">
@@ -270,7 +275,7 @@
                   size="xs"
                   color="primary"
                   variant="soft"
-                  icon="i-lucide-copy"
+                  icon="i-kubai-copy"
                   class="shrink-0"
                   :label="t('subsiteAdmin.overview.onboarding.copyLink')"
                   data-testid="onboarding-copy-share-btn"
@@ -278,7 +283,7 @@
                 />
                 <UIcon
                   v-else
-                  name="i-lucide-chevron-right"
+                  name="i-kubai-chevron-right"
                   class="size-3.5 shrink-0 text-muted"
                 />
               </div>
@@ -289,7 +294,7 @@
             <div class="surface-card flex min-w-0 flex-col p-3.5 sm:p-5">
               <div class="flex items-center justify-between gap-1.5">
                 <p class="flex min-w-0 items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted sm:text-xs">
-                  <UIcon name="i-lucide-users" class="size-3.5 shrink-0 text-primary sm:size-4" />
+                  <UIcon name="i-kubai-users" class="size-3.5 shrink-0 text-primary sm:size-4" />
                   <span class="truncate">{{ t('subsiteAdmin.overview.totalUsers') }}</span>
                 </p>
                 <UBadge
@@ -313,7 +318,7 @@
 
             <div class="surface-card flex min-w-0 flex-col p-3.5 sm:p-5">
               <p class="flex min-w-0 items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted sm:text-xs">
-                <UIcon name="i-lucide-wallet" class="size-3.5 shrink-0 text-success sm:size-4" />
+                <UIcon name="i-kubai-wallet" class="size-3.5 shrink-0 text-success sm:size-4" />
                 <span class="truncate">{{ t('subsiteAdmin.overview.availableCommission') }}</span>
               </p>
               <p class="amount amount-positive mt-2 whitespace-normal break-words text-xl sm:text-2xl">
@@ -338,7 +343,7 @@
                     size="xs"
                     color="success"
                     variant="soft"
-                    icon="i-lucide-banknote-arrow-up"
+                    icon="i-kubai-banknote"
                     class="shrink-0"
                     :label="t('subsiteAdmin.overview.applyWithdrawal')"
                     data-testid="open-withdrawals-shortcut-btn"
@@ -350,7 +355,7 @@
 
             <div class="surface-card flex min-w-0 flex-col p-3.5 sm:p-5">
               <p class="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted sm:text-xs">
-                <UIcon name="i-lucide-clock-3" class="size-3.5 shrink-0 text-warning sm:size-4" />
+                <UIcon name="i-kubai-clock" class="size-3.5 shrink-0 text-warning sm:size-4" />
                 <span class="truncate">{{ t('subsiteAdmin.overview.frozenCommission') }}</span>
               </p>
               <p class="amount amount-pending mt-2 whitespace-normal break-words text-xl sm:text-2xl">
@@ -363,7 +368,7 @@
 
             <div class="surface-card flex min-w-0 flex-col p-3.5 sm:p-5">
               <p class="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-muted sm:text-xs">
-                <UIcon name="i-lucide-trending-up" class="size-3.5 shrink-0 text-primary sm:size-4" />
+                <UIcon name="i-kubai-trending-up" class="size-3.5 shrink-0 text-primary sm:size-4" />
                 <span class="truncate">{{ t('subsiteAdmin.overview.totalEarned') }}</span>
               </p>
               <p class="amount mt-2 whitespace-normal break-words text-xl text-highlighted sm:text-2xl">
@@ -379,7 +384,7 @@
             v-if="overview.wallet.debt_balance > 0"
             color="error"
             variant="subtle"
-            icon="i-lucide-alert-octagon"
+            icon="i-kubai-octagon-alert"
             :title="t('subsiteAdmin.overview.debtWarning', { amount: formatSubsiteUsd(overview.wallet.debt_balance, 4) })"
           >
             <template #description>
@@ -463,7 +468,7 @@
               </div>
               <EmptyState
                 v-else
-                icon="i-lucide-bar-chart-3"
+                icon="i-kubai-chart-bar-increasing"
                 :title="t('subsiteAdmin.overview.trendEmpty')"
               />
             </div>
@@ -481,7 +486,7 @@
                     @click="activeTab = 'domains'"
                   >
                     <span>{{ t('subsiteAdmin.overview.goBindDomain') }}</span>
-                    <UIcon name="i-lucide-chevron-right" class="size-3.5" />
+                    <UIcon name="i-kubai-chevron-right" class="size-3.5" />
                   </button>
                   <div v-else class="flex min-w-0 items-center gap-1">
                     <button
@@ -555,7 +560,7 @@
         </section>
 
         <!-- ==================== TAB 2: DOMAINS & HTTPS ==================== -->
-        <section v-show="activeTab === 'domains'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-domains">
+        <section v-if="mountedTabs.domains" v-show="activeTab === 'domains'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-domains">
           <!-- Compact Domain Health Summary Strip -->
           <div
             v-if="domains.length > 0"
@@ -583,7 +588,7 @@
               size="xs"
               color="neutral"
               variant="ghost"
-              icon="i-lucide-circle-help"
+              icon="i-kubai-circle-help"
               :label="t('subsiteAdmin.domains.summary.faqShortcut')"
               data-testid="domain-faq-shortcut-btn"
               @click="scrollToDomainFaq"
@@ -624,7 +629,7 @@
                 size="xs"
                 color="neutral"
                 variant="ghost"
-                icon="i-lucide-plus"
+                icon="i-kubai-plus"
                 class="shrink-0"
                 :label="t('subsiteAdmin.domains.newDomainReset')"
                 data-testid="wizard-reset-btn"
@@ -636,7 +641,7 @@
               v-if="activeWizardDomain?.status === 'disabled'"
               color="error"
               variant="subtle"
-              icon="i-lucide-ban"
+              icon="i-kubai-ban"
               :title="t('subsiteAdmin.domains.disabledDomainHint')"
               data-testid="wizard-domain-disabled-alert"
             />
@@ -658,7 +663,7 @@
                 >
                   <UIcon
                     v-if="wizardStep > stepItem.step"
-                    name="i-lucide-check-circle-2"
+                    name="i-kubai-circle-check"
                     class="size-3.5 shrink-0"
                     aria-hidden="true"
                   />
@@ -685,7 +690,7 @@
               v-if="pendingDraftBanner"
               color="primary"
               variant="subtle"
-              icon="i-lucide-file-clock"
+              icon="i-kubai-history"
               :title="t('subsiteAdmin.domains.draftBanner', { domain: pendingDraftBanner.domain })"
               data-testid="domain-draft-banner"
             >
@@ -719,14 +724,22 @@
             >
               <div class="space-y-2">
                 <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
-                  <UInput
-                    v-model.trim="newDomainInput"
-                    class="min-w-0 flex-1"
-                    size="md"
-                    icon="i-lucide-globe"
-                    :placeholder="t('subsiteAdmin.domains.domainPlaceholder')"
-                    data-testid="add-domain-input"
-                  />
+                  <div class="flex min-w-0 flex-1 items-center gap-1.5">
+                    <UInput
+                      v-model.trim="newDomainInput"
+                      class="min-w-0 flex-1"
+                      size="md"
+                      icon="i-kubai-globe"
+                      :placeholder="t('subsiteAdmin.domains.domainPlaceholder')"
+                      data-testid="add-domain-input"
+                    />
+                    <HelpTooltip
+                      trigger="auto"
+                      side="bottom"
+                      :content="t('subsiteAdmin.domains.recommendedFormatHint')"
+                      width-class="w-72"
+                    />
+                  </div>
                   <UFormField
                     :label="t('subsiteAdmin.domains.setAsPrimary')"
                     class="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-default bg-elevated/30 px-3 py-2 sm:border-0 sm:bg-transparent sm:p-0"
@@ -734,10 +747,6 @@
                     <USwitch v-model="newDomainPrimary" />
                   </UFormField>
                 </div>
-
-                <p class="text-xs leading-relaxed text-muted">
-                  {{ t('subsiteAdmin.domains.recommendedFormatHint') }}
-                </p>
 
                 <!-- Smart URL-Paste Cleaner Chip (e.g. https://api.foo.com/path -> api.foo.com) -->
                 <div
@@ -763,19 +772,25 @@
                 <!-- Smart Apex / Root Domain Tip with 1-click subdomain suggestion -->
                 <div
                   v-else-if="inputIsApexDomain && inputSuggestedSubdomain"
-                  class="flex flex-col gap-2 rounded-xl border border-warning/35 bg-warning/[0.07] px-3 py-2.5 text-xs sm:flex-row sm:items-center sm:justify-between"
+                  class="flex flex-col gap-2 rounded-xl border border-default bg-elevated/40 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                   data-testid="domain-apex-input-hint"
                 >
-                  <div class="flex items-start gap-2">
-                    <UIcon name="i-lucide-lightbulb" class="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
-                    <span class="leading-relaxed text-default">
-                      {{ t('subsiteAdmin.domains.apexInputNotice', { suggested: inputSuggestedSubdomain }) }}
+                  <div class="flex items-center gap-1.5">
+                    <span class="font-medium text-highlighted">
+                      {{ t('subsiteAdmin.domains.troubleshoot.apexWarningTitle') }}
                     </span>
+                    <HelpTooltip
+                      trigger="auto"
+                      side="bottom"
+                      width-class="w-72"
+                      :content="t('subsiteAdmin.domains.apexInputNotice', { suggested: inputSuggestedSubdomain })"
+                      :aria-label="t('subsiteAdmin.domains.troubleshoot.apexWarningTitle')"
+                    />
                   </div>
                   <UButton
                     type="button"
                     size="xs"
-                    color="warning"
+                    color="primary"
                     variant="soft"
                     class="w-full shrink-0 justify-center sm:w-auto"
                     :label="t('subsiteAdmin.domains.useSuggestedSubdomain', { suggested: inputSuggestedSubdomain })"
@@ -869,7 +884,7 @@
                 v-if="!effectiveWizardCnameTarget(activeWizardDomain)"
                 color="warning"
                 variant="subtle"
-                icon="i-lucide-triangle-alert"
+                icon="i-kubai-triangle-alert"
                 :title="t('subsiteAdmin.domains.cnameUnsetHint')"
                 data-testid="wizard-cname-unset-alert"
               />
@@ -900,7 +915,7 @@
                             color="neutral"
                             variant="ghost"
                             square
-                            :icon="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                            :icon="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                             :class="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'text-success' : ''"
                             :aria-label="t('common.copy')"
                             data-testid="copy-cname-host-btn"
@@ -919,7 +934,7 @@
                             color="neutral"
                             variant="ghost"
                             square
-                            :icon="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                            :icon="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                             :class="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'text-success' : ''"
                             :aria-label="t('common.copy')"
                             data-testid="copy-cname-value-btn"
@@ -928,9 +943,17 @@
                         </div>
                       </td>
                       <td class="px-3 py-2.5 align-top">
-                        <UBadge color="warning" variant="subtle" size="xs" data-testid="cname-proxy-off-badge">
-                          {{ t('subsiteAdmin.domains.proxyOffBadge') }}
-                        </UBadge>
+                        <div class="flex items-center gap-1.5">
+                          <UBadge color="warning" variant="subtle" size="xs" data-testid="cname-proxy-off-badge">
+                            {{ t('subsiteAdmin.domains.proxyOffBadge') }}
+                          </UBadge>
+                          <HelpTooltip
+                            trigger="auto"
+                            side="bottom"
+                            :content="t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(activeWizardDomain) || t('subsiteAdmin.domains.cnameTargetFallback') })"
+                            width-class="w-72"
+                          />
+                        </div>
                       </td>
                     </tr>
                   </tbody>
@@ -941,9 +964,18 @@
               <div class="space-y-3 rounded-xl border border-default bg-default p-3.5 text-xs sm:hidden">
                 <div class="flex flex-wrap items-center justify-between gap-2">
                   <UBadge color="primary" variant="subtle" size="xs">CNAME</UBadge>
-                  <UBadge color="warning" variant="subtle" size="xs">
-                    {{ t('subsiteAdmin.domains.proxyOffBadge') }}
-                  </UBadge>
+                  <div class="flex items-center gap-1.5">
+                    <UBadge color="warning" variant="subtle" size="xs">
+                      {{ t('subsiteAdmin.domains.proxyOffBadge') }}
+                    </UBadge>
+                    <HelpTooltip
+                      trigger="auto"
+                      side="bottom"
+                      :content="t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(activeWizardDomain) || t('subsiteAdmin.domains.cnameTargetFallback') })"
+                      width-class="w-72"
+                      data-testid="wizard-apex-record-hint"
+                    />
+                  </div>
                 </div>
                 <div class="space-y-1.5">
                   <span class="block text-[11px] font-medium text-muted">{{ t('subsiteAdmin.domains.tableHeaders.name') }}</span>
@@ -956,7 +988,7 @@
                       :color="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'success' : 'primary'"
                       variant="soft"
                       class="shrink-0"
-                      :icon="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                      :icon="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                       :label="copiedFieldKey === `cname-host-${activeWizardDomain.id}` ? t('subsiteAdmin.domains.copied') : t('common.copy')"
                       @click="copyDnsField(`cname-host-${activeWizardDomain.id}`, formatSubsiteDnsHost(activeWizardDomain.domain, dnsHostMode))"
                     />
@@ -974,7 +1006,7 @@
                       :color="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'success' : 'primary'"
                       variant="soft"
                       class="shrink-0"
-                      :icon="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                      :icon="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                       :label="copiedFieldKey === `cname-val-${activeWizardDomain.id}` ? t('subsiteAdmin.domains.copied') : t('common.copy')"
                       @click="copyDnsField(`cname-val-${activeWizardDomain.id}`, effectiveWizardCnameTarget(activeWizardDomain))"
                     />
@@ -994,35 +1026,37 @@
               <!-- Proactive Apex Domain Tip on Step 2 (shown before failure; hidden once troubleshoot card already renders it) -->
               <div
                 v-if="isSubsiteApexDomain(activeWizardDomain.domain) && !verifyFailureMessages[activeWizardDomain.id]"
-                class="flex flex-col gap-2 rounded-xl border border-warning/35 bg-warning/[0.07] p-3 text-xs sm:flex-row sm:items-center sm:justify-between dark:bg-warning/[0.12]"
+                class="flex flex-col gap-2 rounded-xl border border-default bg-elevated/40 px-3 py-2 text-xs sm:flex-row sm:items-center sm:justify-between"
                 data-testid="wizard-step2-apex-tip"
               >
-                <div class="flex items-start gap-2">
-                  <UIcon name="i-lucide-lightbulb" class="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
-                  <span class="leading-relaxed text-default">
-                    {{
+                <div class="flex items-center gap-1.5">
+                  <span class="font-medium text-highlighted">
+                    {{ t('subsiteAdmin.domains.troubleshoot.apexWarningTitle') }}
+                  </span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    width-class="w-72"
+                    :content="
                       t('subsiteAdmin.domains.apexInputNotice', {
                         suggested: suggestSubsiteSubdomain(activeWizardDomain.domain, 'api'),
                       })
-                    }}
-                  </span>
+                    "
+                    :aria-label="t('subsiteAdmin.domains.troubleshoot.apexWarningTitle')"
+                  />
                 </div>
                 <UButton
                   v-if="suggestSubsiteSubdomain(activeWizardDomain.domain, 'api')"
                   size="xs"
-                  color="warning"
+                  color="primary"
                   variant="soft"
-                  icon="i-lucide-sparkles"
+                  icon="i-kubai-sparkles"
                   class="w-full shrink-0 justify-center sm:w-auto"
                   :label="t('subsiteAdmin.domains.troubleshoot.switchToSubdomain', { suggested: suggestSubsiteSubdomain(activeWizardDomain.domain, 'api') })"
                   data-testid="step2-switch-subdomain-btn"
                   @click="switchToSuggestedSubdomain(suggestSubsiteSubdomain(activeWizardDomain.domain, 'api'))"
                 />
               </div>
-
-              <p class="text-xs leading-relaxed text-muted">
-                {{ t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(activeWizardDomain) || t('subsiteAdmin.domains.cnameTargetFallback') }) }}
-              </p>
 
               <!-- Live DNS Check Result Banner -->
               <UAlert
@@ -1033,7 +1067,7 @@
                 "
                 :color="cnameCheckResults[activeWizardDomain.id].matched ? 'success' : 'warning'"
                 variant="subtle"
-                :icon="cnameCheckResults[activeWizardDomain.id].matched ? 'i-lucide-check-circle-2' : 'i-lucide-info'"
+                :icon="cnameCheckResults[activeWizardDomain.id].matched ? 'i-kubai-circle-check' : 'i-kubai-info'"
                 :title="cnameCheckResultTitle(cnameCheckResults[activeWizardDomain.id])"
                 data-testid="wizard-cname-check-result"
               />
@@ -1136,7 +1170,7 @@
                   <UButton
                     size="md"
                     color="primary"
-                    icon="i-lucide-refresh-cw"
+                    icon="i-kubai-rotate-cw"
                     class="w-full justify-center sm:order-2 sm:w-auto"
                     :loading="checkingHttpsDomainId === activeWizardDomain.id"
                     :label="t('subsiteAdmin.domains.troubleshoot.recheckHttps')"
@@ -1148,7 +1182,7 @@
                       size="sm"
                       color="neutral"
                       variant="outline"
-                      icon="i-lucide-arrow-left"
+                      icon="i-kubai-arrow-left"
                       class="justify-center"
                       :label="t('subsiteAdmin.domains.backStep')"
                       data-testid="wizard-step3-back-btn"
@@ -1162,37 +1196,32 @@
                       class="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-default bg-default px-3 text-xs font-medium text-muted transition-colors hover:bg-elevated hover:text-highlighted"
                       data-testid="wizard-visit-https-link"
                     >
-                      <UIcon name="i-lucide-external-link" class="size-3.5" />
+                      <UIcon name="i-kubai-external-link" class="size-3.5" />
                       {{ t('subsiteAdmin.domains.troubleshoot.tryOpenDomain') }}
                     </a>
                   </div>
                 </div>
               </template>
 
-              <!-- State B: Pending First-Visit Cert Issuance -> Clear 2-Step Activation Guide -->
+              <!-- State B: Pending First-Visit Cert Issuance -> Compact 2-Step Activation Guide -->
               <template v-else-if="activeWizardDomain.cert_status !== 'active'">
-                <UAlert
-                  color="primary"
-                  variant="subtle"
-                  icon="i-lucide-globe"
-                  :title="t('subsiteAdmin.domains.httpsPendingDesc')"
+                <div
+                  class="flex items-center gap-2 text-sm font-medium text-highlighted"
                   data-testid="wizard-step3-status-alert"
-                />
-
-                <div class="rounded-xl border border-default bg-elevated/35 p-3.5 space-y-2.5">
-                  <p class="text-xs font-semibold text-highlighted">
-                    {{ t('subsiteAdmin.domains.httpsGuide.title') }}
-                  </p>
-                  <ol class="space-y-2">
-                    <li class="flex items-start gap-2.5 text-xs leading-relaxed text-default">
-                      <span class="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold tabular-nums text-primary" aria-hidden="true">1</span>
-                      <span class="min-w-0 flex-1">{{ t('subsiteAdmin.domains.httpsGuide.step1') }}</span>
-                    </li>
-                    <li class="flex items-start gap-2.5 text-xs leading-relaxed text-default">
-                      <span class="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/12 text-[11px] font-semibold tabular-nums text-primary" aria-hidden="true">2</span>
-                      <span class="min-w-0 flex-1">{{ t('subsiteAdmin.domains.httpsGuide.step2') }}</span>
-                    </li>
-                  </ol>
+                >
+                  <UIcon name="i-kubai-globe" class="size-4 shrink-0 text-primary" aria-hidden="true" />
+                  <span>{{ t('subsiteAdmin.domains.httpsPendingDesc') }}</span>
+                  <HelpTooltip
+                    trigger="auto"
+                    side="bottom"
+                    width-class="w-72"
+                    :aria-label="t('subsiteAdmin.domains.httpsPendingDesc')"
+                  >
+                    <ol class="space-y-1 text-xs leading-relaxed">
+                      <li>1. {{ t('subsiteAdmin.domains.httpsGuide.step1') }}</li>
+                      <li>2. {{ t('subsiteAdmin.domains.httpsGuide.step2') }}</li>
+                    </ol>
+                  </HelpTooltip>
                 </div>
 
                 <div class="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between">
@@ -1205,7 +1234,7 @@
                       class="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-default bg-default px-3 text-xs font-medium text-primary hover:bg-elevated"
                       data-testid="wizard-visit-https-link"
                     >
-                      <UIcon name="i-lucide-external-link" class="size-3.5" />
+                      <UIcon name="i-kubai-external-link" class="size-3.5" />
                       {{ t('subsiteAdmin.domains.visitHttps') }}
                     </a>
                     <UButton
@@ -1232,13 +1261,13 @@
 
               <!-- State C: HTTPS Live -> Celebratory Confirmation + Next Steps -->
               <template v-else>
-                <UAlert
-                  color="success"
-                  variant="subtle"
-                  icon="i-lucide-shield-check"
-                  :title="t('subsiteAdmin.domains.httpsLiveDesc')"
+                <div
+                  class="flex items-center gap-2 text-sm font-medium text-success"
                   data-testid="wizard-step3-status-alert"
-                />
+                >
+                  <UIcon name="i-kubai-shield-check" class="size-4 shrink-0" aria-hidden="true" />
+                  <span>{{ t('subsiteAdmin.domains.httpsLiveDesc') }}</span>
+                </div>
 
                 <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <a
@@ -1249,7 +1278,7 @@
                     class="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl bg-primary px-4 text-xs font-semibold text-inverted transition-opacity hover:opacity-90 sm:flex-initial"
                     data-testid="wizard-visit-https-link"
                   >
-                    <UIcon name="i-lucide-external-link" class="size-3.5" />
+                    <UIcon name="i-kubai-external-link" class="size-3.5" />
                     {{ t('subsiteAdmin.domains.visitHttps') }}
                   </a>
                   <UButton
@@ -1257,7 +1286,7 @@
                     size="md"
                     color="neutral"
                     variant="outline"
-                    icon="i-lucide-copy"
+                    icon="i-kubai-copy"
                     class="w-full justify-center sm:w-auto"
                     :label="t('subsiteAdmin.domains.copySubsiteLink')"
                     @click="copyValue(safeDomainHttpsHref(activeWizardDomain.domain))"
@@ -1270,7 +1299,7 @@
                     size="xs"
                     color="neutral"
                     variant="soft"
-                    icon="i-lucide-palette"
+                    icon="i-kubai-palette"
                     :label="t('subsiteAdmin.domains.httpsGuide.goBrandSetup')"
                     @click="activeTab = 'brand'"
                   />
@@ -1278,7 +1307,7 @@
                     size="xs"
                     color="neutral"
                     variant="soft"
-                    icon="i-lucide-percent"
+                    icon="i-kubai-percent"
                     :label="t('subsiteAdmin.domains.httpsGuide.goPricingSetup')"
                     @click="activeTab = 'pricing'"
                   />
@@ -1361,14 +1390,14 @@
                     class="flex items-center gap-1.5 text-xs text-muted"
                     :data-testid="`domain-wildcard-dns-${row.id}`"
                   >
-                    <UIcon name="i-lucide-sparkles" class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+                    <UIcon name="i-kubai-sparkles" class="size-3.5 shrink-0 text-primary" aria-hidden="true" />
                     <span>{{ t('subsiteAdmin.domains.wildcard.managedNoDns') }}</span>
                   </div>
                   <div
                     v-else
                     :class="[
                       'space-y-2 whitespace-normal break-words text-xs',
-                      isDomainDnsExpanded(row.id) ? 'w-full min-w-[290px] sm:min-w-[340px] max-w-[420px]' : 'max-w-48',
+                      isDomainDnsExpanded(row.id) ? 'w-full min-w-0 max-w-full sm:min-w-[340px] sm:max-w-[420px]' : 'max-w-48',
                     ]"
                   >
                     <div class="flex items-center gap-1.5">
@@ -1377,7 +1406,7 @@
                         color="neutral"
                         variant="ghost"
                         class="shrink-0"
-                        :icon="isDomainDnsExpanded(row.id) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+                        :icon="isDomainDnsExpanded(row.id) ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
                         :label="isDomainDnsExpanded(row.id) ? t('subsiteAdmin.domains.hideDns') : t('subsiteAdmin.domains.viewDns')"
                         :data-testid="`toggle-dns-domain-${row.id}`"
                         @click="toggleDomainDnsDetails(row.id)"
@@ -1400,9 +1429,17 @@
                       <div class="space-y-2 p-3">
                         <div class="flex flex-wrap items-center justify-between gap-2">
                           <UBadge color="primary" variant="subtle" size="xs">CNAME</UBadge>
-                          <UBadge color="warning" variant="subtle" size="xs">
-                            {{ t('subsiteAdmin.domains.proxyOffBadge') }}
-                          </UBadge>
+                          <div class="flex items-center gap-1.5">
+                            <UBadge color="warning" variant="subtle" size="xs">
+                              {{ t('subsiteAdmin.domains.proxyOffBadge') }}
+                            </UBadge>
+                            <HelpTooltip
+                              trigger="auto"
+                              side="bottom"
+                              :content="t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(row) || t('subsiteAdmin.domains.cnameTargetFallback') })"
+                              width-class="w-72"
+                            />
+                          </div>
                         </div>
                         <div class="space-y-1.5">
                           <div class="flex items-center justify-between gap-2 rounded-lg border border-default/70 bg-default px-2.5 py-1.5">
@@ -1418,7 +1455,7 @@
                               variant="ghost"
                               square
                               class="shrink-0"
-                              :icon="copiedFieldKey === `row-cname-host-${row.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                              :icon="copiedFieldKey === `row-cname-host-${row.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                               :class="copiedFieldKey === `row-cname-host-${row.id}` ? 'text-success' : ''"
                               :aria-label="t('common.copy')"
                               @click="copyDnsField(`row-cname-host-${row.id}`, formatSubsiteDnsHost(row.domain, dnsHostMode))"
@@ -1439,16 +1476,13 @@
                               variant="ghost"
                               square
                               class="shrink-0"
-                              :icon="copiedFieldKey === `row-cname-val-${row.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                              :icon="copiedFieldKey === `row-cname-val-${row.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                               :class="copiedFieldKey === `row-cname-val-${row.id}` ? 'text-success' : ''"
                               :aria-label="t('common.copy')"
                               @click="copyDnsField(`row-cname-val-${row.id}`, effectiveWizardCnameTarget(row))"
                             />
                           </div>
                         </div>
-                        <p class="text-[11px] leading-relaxed text-muted">
-                          {{ t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(row) || t('subsiteAdmin.domains.cnameTargetFallback') }) }}
-                        </p>
                       </div>
                     </div>
                   </div>
@@ -1561,7 +1595,7 @@
                 </template>
 
                 <template #empty>
-                  <EmptyState icon="i-lucide-globe" :title="t('subsiteAdmin.domains.empty')" />
+                  <EmptyState icon="i-kubai-globe" :title="t('subsiteAdmin.domains.empty')" />
                 </template>
               </DataTable>
             </div>
@@ -1570,14 +1604,14 @@
             <div v-else class="space-y-3" data-testid="mobile-domains-list">
               <template v-if="domainsLoading && domains.length === 0">
                 <div v-for="n in 2" :key="n" class="surface-card space-y-3 p-4">
-                  <Skeleton variant="text" width="58%" height="18px" />
-                  <Skeleton variant="text" width="84%" height="14px" />
-                  <Skeleton variant="text" width="100%" height="36px" />
+                  <USkeleton class="h-4.5 w-[58%] rounded-md" />
+                  <USkeleton class="h-3.5 w-[84%] rounded-md" />
+                  <USkeleton class="h-9 w-full rounded-md" />
                 </div>
               </template>
 
               <div v-else-if="domains.length === 0" class="surface-card p-6">
-                <EmptyState icon="i-lucide-globe" :title="t('subsiteAdmin.domains.empty')" />
+                <EmptyState icon="i-kubai-globe" :title="t('subsiteAdmin.domains.empty')" />
               </div>
 
               <div
@@ -1696,7 +1730,7 @@
                       size="xs"
                       color="error"
                       variant="soft"
-                      icon="i-lucide-arrow-up"
+                      icon="i-kubai-arrow-up"
                       :label="t('subsiteAdmin.domains.jumpToWizard')"
                       @click="resumeDomainInWizard(row)"
                     />
@@ -1718,11 +1752,11 @@
                     @click="toggleDomainDnsDetails(row.id)"
                   >
                     <span class="flex items-center gap-1.5">
-                      <UIcon name="i-lucide-network" class="size-3.5 text-primary" aria-hidden="true" />
+                      <UIcon name="i-kubai-network" class="size-3.5 text-primary" aria-hidden="true" />
                       <span>{{ isDomainDnsExpanded(row.id) ? t('subsiteAdmin.domains.hideDns') : t('subsiteAdmin.domains.viewDns') }}</span>
                     </span>
                     <UIcon
-                      :name="isDomainDnsExpanded(row.id) ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+                      :name="isDomainDnsExpanded(row.id) ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
                       class="size-4 text-muted"
                       aria-hidden="true"
                     />
@@ -1735,9 +1769,17 @@
                   >
                     <div class="flex flex-wrap items-center justify-between gap-1.5">
                       <UBadge color="primary" variant="subtle" size="xs">CNAME</UBadge>
-                      <UBadge color="warning" variant="subtle" size="xs">
-                        {{ t('subsiteAdmin.domains.proxyOffBadge') }}
-                      </UBadge>
+                      <div class="flex items-center gap-1.5">
+                        <UBadge color="warning" variant="subtle" size="xs">
+                          {{ t('subsiteAdmin.domains.proxyOffBadge') }}
+                        </UBadge>
+                        <HelpTooltip
+                          trigger="auto"
+                          side="bottom"
+                          :content="t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(row) || t('subsiteAdmin.domains.cnameTargetFallback') })"
+                          width-class="w-72"
+                        />
+                      </div>
                     </div>
                     <div class="space-y-1">
                       <span class="block text-[11px] font-medium text-muted">{{ t('subsiteAdmin.domains.tableHeaders.name') }}</span>
@@ -1750,7 +1792,7 @@
                           color="neutral"
                           variant="soft"
                           class="shrink-0"
-                          :icon="copiedFieldKey === `row-cname-host-${row.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                          :icon="copiedFieldKey === `row-cname-host-${row.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                           :label="copiedFieldKey === `row-cname-host-${row.id}` ? t('subsiteAdmin.domains.copied') : t('common.copy')"
                           :aria-label="t('common.copy')"
                           @click="copyDnsField(`row-cname-host-${row.id}`, formatSubsiteDnsHost(row.domain, dnsHostMode))"
@@ -1769,16 +1811,13 @@
                           color="neutral"
                           variant="soft"
                           class="shrink-0"
-                          :icon="copiedFieldKey === `row-cname-val-${row.id}` ? 'i-lucide-check' : 'i-lucide-copy'"
+                          :icon="copiedFieldKey === `row-cname-val-${row.id}` ? 'i-kubai-check' : 'i-kubai-copy'"
                           :label="copiedFieldKey === `row-cname-val-${row.id}` ? t('subsiteAdmin.domains.copied') : t('common.copy')"
                           :aria-label="t('common.copy')"
                           @click="copyDnsField(`row-cname-val-${row.id}`, effectiveWizardCnameTarget(row))"
                         />
                       </div>
                     </div>
-                    <p class="text-[11px] leading-relaxed text-muted">
-                      {{ t('subsiteAdmin.domains.apexRecordHint', { target: effectiveWizardCnameTarget(row) || t('subsiteAdmin.domains.cnameTargetFallback') }) }}
-                    </p>
                   </div>
                 </div>
 
@@ -1845,7 +1884,7 @@
                       size="sm"
                       color="error"
                       variant="outline"
-                      icon="i-lucide-wrench"
+                      icon="i-kubai-wrench"
                       class="justify-center"
                       :label="t('subsiteAdmin.domains.viewFixSteps')"
                       :data-testid="`resume-domain-${row.id}`"
@@ -1861,7 +1900,7 @@
                       class="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-default bg-default px-3 text-xs font-medium text-primary hover:bg-elevated"
                       :data-testid="`visit-domain-${row.id}`"
                     >
-                      <UIcon name="i-lucide-external-link" class="size-3.5" />
+                      <UIcon name="i-kubai-external-link" class="size-3.5" />
                       {{ t('subsiteAdmin.domains.visitHttps') }}
                     </a>
                     <UButton
@@ -1884,7 +1923,7 @@
                       class="inline-flex h-9 items-center justify-center gap-1 rounded-lg border border-primary/35 bg-primary/8 px-3 text-xs font-medium text-primary hover:bg-primary/15"
                       :data-testid="`visit-domain-${row.id}`"
                     >
-                      <UIcon name="i-lucide-external-link" class="size-3.5" />
+                      <UIcon name="i-kubai-external-link" class="size-3.5" />
                       {{ t('subsiteAdmin.domains.visitHttps') }}
                     </a>
                     <UButton
@@ -1892,7 +1931,7 @@
                       size="sm"
                       color="neutral"
                       variant="outline"
-                      icon="i-lucide-copy"
+                      icon="i-kubai-copy"
                       class="justify-center"
                       :label="t('subsiteAdmin.domains.copySubsiteLink')"
                       @click="copyValue(safeDomainHttpsHref(row.domain))"
@@ -1921,7 +1960,7 @@
         </section>
 
         <!-- ==================== TAB 3: BRAND & ANNOUNCEMENTS ==================== -->
-        <section v-show="activeTab === 'brand'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-brand">
+        <section v-if="mountedTabs.brand" v-show="activeTab === 'brand'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-brand">
           <div class="surface-card space-y-4 p-4 sm:p-5">
             <div>
               <h2 class="text-base font-semibold text-highlighted">{{ t('subsiteAdmin.brand.title') }}</h2>
@@ -1950,9 +1989,10 @@
                   />
                 </UFormField>
 
-                <UFormField
+                <HintFormField
                   :label="t('subsiteAdmin.brand.contactUrl')"
                   :hint="t('subsiteAdmin.brand.contactUrlHint')"
+                  hint-width-class="w-72"
                   class="md:col-span-2"
                 >
                   <UInput
@@ -1965,7 +2005,7 @@
                   <p v-if="brandContactError" class="mt-1.5 text-xs text-error" data-testid="brand-contact-error">
                     {{ brandContactError }}
                   </p>
-                </UFormField>
+                </HintFormField>
 
                 <UFormField :label="t('subsiteAdmin.brand.logoUrl')" class="md:col-span-2">
                   <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -1990,7 +2030,7 @@
                       />
                       <UIcon
                         v-else
-                        name="i-lucide-image-off"
+                        name="i-kubai-image-off"
                         class="size-5 text-warning"
                         :title="t('subsiteAdmin.brand.logoLoadError')"
                         data-testid="brand-logo-load-fallback"
@@ -2031,6 +2071,12 @@
                             : t('subsiteAdmin.brand.modelPlazaDescriptionInheritBadge')
                         }}
                       </UBadge>
+                      <HelpTooltip
+                        trigger="auto"
+                        side="bottom"
+                        :content="t('subsiteAdmin.brand.modelPlazaDescriptionHint')"
+                        width-class="w-72"
+                      />
                     </div>
                     <div class="flex items-center gap-1.5">
                       <div class="inline-flex items-center rounded-lg border border-default bg-elevated/60 p-0.5">
@@ -2039,7 +2085,7 @@
                           size="xs"
                           :color="brandPlazaDescMode === 'edit' ? 'primary' : 'neutral'"
                           :variant="brandPlazaDescMode === 'edit' ? 'soft' : 'ghost'"
-                          icon="i-lucide-pencil"
+                          icon="i-kubai-pencil"
                           :label="t('subsiteAdmin.brand.modelPlazaDescriptionEdit')"
                           data-testid="brand-model-plaza-desc-edit-btn"
                           @click="brandPlazaDescMode = 'edit'"
@@ -2049,7 +2095,7 @@
                           size="xs"
                           :color="brandPlazaDescMode === 'preview' ? 'primary' : 'neutral'"
                           :variant="brandPlazaDescMode === 'preview' ? 'soft' : 'ghost'"
-                          icon="i-lucide-eye"
+                          icon="i-kubai-eye"
                           :label="t('subsiteAdmin.brand.modelPlazaDescriptionPreview')"
                           data-testid="brand-model-plaza-desc-preview-btn"
                           @click="brandPlazaDescMode = 'preview'"
@@ -2061,7 +2107,7 @@
                         size="xs"
                         color="neutral"
                         variant="ghost"
-                        icon="i-lucide-x"
+                        icon="i-kubai-x"
                         :label="t('subsiteAdmin.brand.modelPlazaDescriptionClear')"
                         data-testid="brand-model-plaza-desc-clear-btn"
                         @click="brandForm.model_plaza_description = ''"
@@ -2093,8 +2139,7 @@
                     </p>
                   </div>
 
-                  <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
-                    <span>{{ t('subsiteAdmin.brand.modelPlazaDescriptionHint') }}</span>
+                  <div class="flex justify-end text-xs text-muted">
                     <span class="shrink-0 tabular-nums" :class="brandPlazaDescCharCount > 10000 ? 'text-error' : ''">
                       {{ brandPlazaDescCharCount }} / 10000
                     </span>
@@ -2124,29 +2169,53 @@
         </section>
 
         <!-- ==================== TAB 4: GROUP PRICING ==================== -->
-        <section v-show="activeTab === 'pricing'" class="space-y-5" data-testid="subsite-panel-pricing">
-          <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <UAlert
-              class="min-w-0 flex-1"
-              color="primary"
-              variant="subtle"
-              icon="i-lucide-shield-check"
-              :title="t('subsiteAdmin.pricing.guardrailTitle')"
-              :description="t('subsiteAdmin.pricing.guardrailDescription', {
-                freezeDays: overview.subsite.commission_freeze_days
-              })"
-            />
-            <UButton
-              type="button"
-              size="sm"
-              color="neutral"
-              variant="outline"
-              icon="i-lucide-history"
-              class="w-full justify-center sm:w-auto"
-              :label="t('subsiteAdmin.pricing.toggleHistory.button')"
-              data-testid="open-subsite-group-toggle-history-btn"
-              @click="toggleHistoryModalOpen = true"
-            />
+        <section v-if="mountedTabs.pricing" v-show="activeTab === 'pricing'" class="space-y-4" data-testid="subsite-panel-pricing">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 text-sm font-medium text-highlighted">
+              <UIcon name="i-kubai-shield-check" class="size-4 shrink-0 text-primary" aria-hidden="true" />
+              <span>{{ t('subsiteAdmin.pricing.guardrailTitle') }}</span>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.pricing.guardrailDescription', {
+                  freezeDays: overview.subsite.commission_freeze_days
+                })"
+                width-class="w-80"
+                data-testid="pricing-guardrail-tooltip"
+              />
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <div
+                class="inline-flex items-center gap-2 rounded-lg border border-default bg-default px-2.5 py-1"
+                data-testid="subsite-pricing-rate-change-hints-toggle"
+              >
+                <span class="text-xs font-medium text-default">{{ t('subsiteAdmin.pricing.rateChangeHints.label') }}</span>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="t('subsiteAdmin.pricing.rateChangeHints.hint')"
+                  width-class="w-72"
+                />
+                <USwitch
+                  :model-value="showRateChangeHints"
+                  :disabled="isSubsiteReadOnly || savingRateChangeHints"
+                  :aria-label="t('subsiteAdmin.pricing.rateChangeHints.label')"
+                  data-testid="subsite-pricing-rate-change-hints-switch"
+                  @update:model-value="onToggleRateChangeHints"
+                />
+              </div>
+              <UButton
+                type="button"
+                size="sm"
+                color="neutral"
+                variant="outline"
+                icon="i-kubai-history"
+                class="shrink-0 justify-center"
+                :label="t('subsiteAdmin.pricing.toggleHistory.button')"
+                data-testid="open-subsite-group-toggle-history-btn"
+                @click="toggleHistoryModalOpen = true"
+              />
+            </div>
           </div>
 
           <div class="surface-card overflow-hidden">
@@ -2245,7 +2314,7 @@
                 <UInput
                   v-model="ownerPricingSearch"
                   size="sm"
-                  icon="i-lucide-search"
+                  icon="i-kubai-search"
                   class="min-w-0 flex-1 sm:min-w-56"
                   :placeholder="t('subsiteAdmin.pricing.filters.searchPlaceholder')"
                   data-testid="owner-pricing-search"
@@ -2257,7 +2326,7 @@
                       :aria-label="t('subsiteAdmin.pricing.filters.reset')"
                       @click="ownerPricingSearch = ''"
                     >
-                      <UIcon name="i-lucide-x" class="h-3.5 w-3.5" />
+                      <UIcon name="i-kubai-x" class="h-3.5 w-3.5" />
                     </button>
                   </template>
                 </UInput>
@@ -2287,7 +2356,7 @@
                   size="sm"
                   color="neutral"
                   variant="outline"
-                  icon="i-lucide-arrow-up-down"
+                  icon="i-kubai-arrow-up-down"
                   class="w-full justify-center sm:w-auto"
                   :disabled="isSubsiteReadOnly"
                   :label="t('subsiteAdmin.pricing.sortOrder.button')"
@@ -2301,7 +2370,7 @@
                   size="sm"
                   color="neutral"
                   variant="subtle"
-                  icon="i-lucide-rotate-ccw"
+                  icon="i-kubai-rotate-ccw"
                   class="w-full justify-center sm:w-auto"
                   :label="t('subsiteAdmin.pricing.filters.reset')"
                   data-testid="owner-pricing-filter-reset"
@@ -2326,8 +2395,14 @@
               <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div class="flex flex-wrap items-center gap-2.5">
                   <span class="inline-flex items-center gap-1.5 text-xs font-semibold text-highlighted">
-                    <UIcon name="i-lucide-sparkles" class="h-3.5 w-3.5 text-primary" />
+                    <UIcon name="i-kubai-sparkles" class="h-3.5 w-3.5 text-primary" />
                     {{ t('subsiteAdmin.pricing.quickSetup.title') }}
+                    <HelpTooltip
+                      trigger="auto"
+                      side="bottom"
+                      :content="t('subsiteAdmin.pricing.quickSetup.hint')"
+                      width-class="w-72"
+                    />
                   </span>
 
                   <div class="grid w-full grid-cols-2 gap-2 sm:contents">
@@ -2384,7 +2459,7 @@
                 <UButton
                   color="primary"
                   size="sm"
-                  icon="i-lucide-wand-sparkles"
+                  icon="i-kubai-wand-sparkles"
                   class="w-full sm:w-auto shrink-0"
                   :loading="batchSavingGroups"
                   :disabled="savingGroup || batchSavingGroups || togglingGroupId !== null || ownerQuickTargetGroups.length === 0"
@@ -2398,12 +2473,11 @@
                 />
               </div>
 
-              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
-                <span>
-                  {{ t('subsiteAdmin.pricing.quickSetup.hint') }}
-                </span>
+              <div
+                v-if="hasActiveOwnerPricingFilter"
+                class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted"
+              >
                 <span
-                  v-if="hasActiveOwnerPricingFilter"
                   class="font-medium text-primary"
                   data-testid="owner-pricing-filtered-scope-hint"
                 >
@@ -2507,7 +2581,7 @@
                         type="button"
                         size="xs"
                         color="primary"
-                        icon="i-lucide-check"
+                        icon="i-kubai-check"
                         :loading="savingInlineRename"
                         :disabled="savingInlineRename || !inlineRenameValue.trim()"
                         :aria-label="t('common.save')"
@@ -2519,7 +2593,7 @@
                         size="xs"
                         color="neutral"
                         variant="ghost"
-                        icon="i-lucide-x"
+                        icon="i-kubai-x"
                         :disabled="savingInlineRename"
                         :aria-label="t('common.cancel')"
                         :data-testid="`inline-group-name-cancel-${row.group_id}`"
@@ -2547,7 +2621,7 @@
                         size="xs"
                         color="neutral"
                         variant="ghost"
-                        icon="i-lucide-pencil"
+                        icon="i-kubai-pencil"
                         :label="t('subsiteAdmin.pricing.renameAction')"
                         :disabled="batchSavingGroups || savingGroup || savingInlineRename || savingInlineDesc || togglingGroupId !== null"
                         :data-testid="`rename-group-${row.group_id}`"
@@ -2596,7 +2670,7 @@
                             type="button"
                             size="xs"
                             color="primary"
-                            icon="i-lucide-check"
+                            icon="i-kubai-check"
                             :loading="savingInlineDesc"
                             :disabled="savingInlineDesc"
                             :aria-label="t('common.save')"
@@ -2608,7 +2682,7 @@
                             size="xs"
                             color="neutral"
                             variant="ghost"
-                            icon="i-lucide-x"
+                            icon="i-kubai-x"
                             :disabled="savingInlineDesc"
                             :aria-label="t('common.cancel')"
                             :data-testid="`inline-group-desc-cancel-${row.group_id}`"
@@ -2651,7 +2725,7 @@
                           size="xs"
                           color="neutral"
                           variant="ghost"
-                          icon="i-lucide-file-pen-line"
+                          icon="i-kubai-notebook-pen"
                           :label="t('subsiteAdmin.pricing.editDescriptionAction')"
                           :disabled="batchSavingGroups || savingGroup || savingInlineRename || savingInlineDesc || togglingGroupId !== null"
                           :data-testid="`edit-group-desc-${row.group_id}`"
@@ -2778,7 +2852,7 @@
                       size="xs"
                       :color="row.enabled ? 'neutral' : groupNeedsPricingConfirmation(row) ? 'warning' : 'success'"
                       :variant="row.enabled ? 'ghost' : 'soft'"
-                      :icon="row.enabled ? 'i-lucide-eye-off' : groupNeedsPricingConfirmation(row) ? 'i-lucide-tag' : 'i-lucide-eye'"
+                      :icon="row.enabled ? 'i-kubai-eye-off' : groupNeedsPricingConfirmation(row) ? 'i-kubai-tag' : 'i-kubai-eye'"
                       :loading="togglingGroupId === row.group_id"
                       :disabled="batchSavingGroups || savingGroup || savingInlineRename || savingInlineDesc || (togglingGroupId !== null && togglingGroupId !== row.group_id)"
                       :label="
@@ -2805,7 +2879,7 @@
                 <template #empty>
                   <EmptyState
                     v-if="hasActiveOwnerPricingFilter && groups.length > 0"
-                    icon="i-lucide-filter-x"
+                    icon="i-kubai-list-x"
                     :title="t('subsiteAdmin.pricing.filters.emptyFiltered')"
                   >
                     <template #action>
@@ -2813,14 +2887,14 @@
                         size="sm"
                         color="primary"
                         variant="soft"
-                        icon="i-lucide-rotate-ccw"
+                        icon="i-kubai-rotate-ccw"
                         :label="t('subsiteAdmin.pricing.filters.reset')"
                         data-testid="owner-pricing-empty-reset"
                         @click="resetOwnerPricingFilters"
                       />
                     </template>
                   </EmptyState>
-                  <EmptyState v-else icon="i-lucide-layers" :title="t('subsiteAdmin.pricing.empty')" />
+                  <EmptyState v-else icon="i-kubai-layers" :title="t('subsiteAdmin.pricing.empty')" />
                 </template>
               </DataTable>
             </div>
@@ -2846,7 +2920,7 @@
         </section>
 
         <!-- ==================== TAB 5: DOWNSTREAM USERS ==================== -->
-        <section v-show="activeTab === 'users'" class="space-y-4" data-testid="subsite-panel-users">
+        <section v-if="mountedTabs.users" v-show="activeTab === 'users'" class="space-y-4" data-testid="subsite-panel-users">
           <div class="surface-card overflow-hidden">
             <div class="flex flex-col gap-2.5 border-b border-default p-4 sm:flex-row sm:flex-wrap sm:items-center">
               <SearchInput
@@ -2877,20 +2951,39 @@
                   />
                 </div>
                 <label
-                  class="col-span-2 inline-flex min-h-9 cursor-pointer select-none items-center justify-between gap-2 rounded-lg border px-3 text-xs font-medium transition-colors sm:col-span-1 sm:shrink-0"
+                  class="col-span-1 inline-flex min-h-9 cursor-pointer select-none items-center justify-between gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:shrink-0 sm:px-3"
                   :class="
                     usersQuery.hide_disabled
                       ? 'border-primary/40 bg-primary/10 text-primary'
                       : 'border-default bg-default text-default hover:bg-elevated/60'
                   "
+                  :title="t('subsiteAdmin.users.hideDisabled')"
                   data-testid="users-hide-disabled-toggle"
                 >
-                  <span>{{ t('subsiteAdmin.users.hideDisabled') }}</span>
+                  <span class="truncate">{{ t('subsiteAdmin.users.hideDisabled') }}</span>
                   <USwitch
                     :model-value="usersQuery.hide_disabled"
                     size="sm"
                     :aria-label="t('subsiteAdmin.users.hideDisabled')"
                     @update:model-value="handleUsersHideDisabledChange"
+                  />
+                </label>
+                <label
+                  class="col-span-1 inline-flex min-h-9 cursor-pointer select-none items-center justify-between gap-2 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:shrink-0 sm:px-3"
+                  :class="
+                    usersQuery.hide_unrecharged
+                      ? 'border-primary/40 bg-primary/10 text-primary'
+                      : 'border-default bg-default text-default hover:bg-elevated/60'
+                  "
+                  :title="t('subsiteAdmin.users.hideUnrecharged')"
+                  data-testid="users-hide-unrecharged-toggle"
+                >
+                  <span class="truncate">{{ t('subsiteAdmin.users.hideUnrecharged') }}</span>
+                  <USwitch
+                    :model-value="usersQuery.hide_unrecharged"
+                    size="sm"
+                    :aria-label="t('subsiteAdmin.users.hideUnrecharged')"
+                    @update:model-value="handleUsersHideUnrechargedChange"
                   />
                 </label>
                 <UButton
@@ -2903,7 +2996,7 @@
                 <UButton
                   v-if="!isSubsiteReadOnly"
                   color="primary"
-                  icon="i-lucide-user-plus"
+                  icon="i-kubai-user-plus"
                   class="col-span-2 min-h-9 shrink-0 justify-center sm:col-span-1"
                   :label="t('subsiteAdmin.users.createButton')"
                   data-testid="open-create-user-btn"
@@ -2922,7 +3015,7 @@
                   size="xs"
                   color="success"
                   variant="subtle"
-                  icon="i-lucide-check-circle-2"
+                  icon="i-kubai-circle-check"
                   :loading="batchRunningUsers"
                   :label="t('subsiteAdmin.batch.enable')"
                   data-testid="users-batch-enable"
@@ -2932,7 +3025,7 @@
                   size="xs"
                   color="error"
                   variant="subtle"
-                  icon="i-lucide-pause-circle"
+                  icon="i-kubai-circle-pause"
                   :loading="batchRunningUsers"
                   :label="t('subsiteAdmin.batch.disableUsers')"
                   data-testid="users-batch-disable"
@@ -2942,7 +3035,7 @@
                   size="xs"
                   color="warning"
                   variant="subtle"
-                  icon="i-lucide-snowflake"
+                  icon="i-kubai-snowflake"
                   :loading="batchRunningUsers"
                   :label="t('subsiteAdmin.batch.disableBalance')"
                   data-testid="users-batch-disable-balance"
@@ -2952,7 +3045,7 @@
                   size="xs"
                   color="info"
                   variant="subtle"
-                  icon="i-lucide-unlock"
+                  icon="i-kubai-lock-open"
                   :loading="batchRunningUsers"
                   :label="t('subsiteAdmin.batch.enableBalance')"
                   data-testid="users-batch-enable-balance"
@@ -2962,7 +3055,7 @@
                   size="xs"
                   color="primary"
                   variant="subtle"
-                  icon="i-lucide-layers"
+                  icon="i-kubai-layers"
                   :loading="batchRunningUsers"
                   :label="t('subsiteAdmin.batch.setAllowedGroups')"
                   data-testid="users-batch-groups"
@@ -2994,7 +3087,7 @@
                   size="sm"
                   square
                   class="shrink-0 justify-center"
-                  :icon="usersQuery.sort_order === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'"
+                  :icon="usersQuery.sort_order === 'desc' ? 'i-kubai-arrow-down' : 'i-kubai-arrow-up'"
                   :title="usersQuery.sort_order === 'asc' ? t('common.sortAscending') : t('common.sortDescending')"
                   :aria-label="usersQuery.sort_order === 'asc' ? t('common.sortAscending') : t('common.sortDescending')"
                   data-testid="mobile-users-sort-order-btn"
@@ -3002,9 +3095,9 @@
                 />
               </div>
               <div v-if="usersLoading" class="space-y-3">
-                <Skeleton v-for="n in 3" :key="n" class="h-40 w-full rounded-2xl" />
+                <USkeleton v-for="n in 3" :key="n" class="h-40 w-full rounded-2xl" />
               </div>
-              <EmptyState v-else-if="users.length === 0" icon="i-lucide-users" :title="t('subsiteAdmin.users.empty')" />
+              <EmptyState v-else-if="users.length === 0" icon="i-kubai-users" :title="t('subsiteAdmin.users.empty')" />
               <div
                 v-for="row in users"
                 v-else
@@ -3118,7 +3211,7 @@
                     size="sm"
                     color="error"
                     variant="soft"
-                    icon="i-lucide-rotate-ccw"
+                    icon="i-kubai-rotate-ccw"
                     class="min-h-10 justify-center"
                     :disabled="isSubsiteReadOnly"
                     :label="t('subsiteAdmin.users.clawbackButton')"
@@ -3129,7 +3222,7 @@
                     size="sm"
                     :color="row.balance_disabled ? 'success' : 'warning'"
                     variant="soft"
-                    :icon="row.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'"
+                    :icon="row.balance_disabled ? 'i-kubai-lock-open' : 'i-kubai-snowflake'"
                     class="min-h-10 justify-center"
                     :disabled="isSubsiteReadOnly"
                     :label="row.balance_disabled ? t('subsiteAdmin.users.enableBalanceButton') : t('subsiteAdmin.users.disableBalanceButton')"
@@ -3140,7 +3233,7 @@
                     size="sm"
                     :color="row.status === 'active' ? 'error' : 'success'"
                     variant="outline"
-                    :icon="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-check-circle-2'"
+                    :icon="row.status === 'active' ? 'i-kubai-ban' : 'i-kubai-circle-check'"
                     class="min-h-10 justify-center"
                     :disabled="isSubsiteReadOnly"
                     :label="row.status === 'active' ? t('subsiteAdmin.users.mobileDisableAction') : t('subsiteAdmin.users.mobileEnableAction')"
@@ -3151,7 +3244,7 @@
                     size="sm"
                     color="neutral"
                     variant="outline"
-                    icon="i-lucide-settings-2"
+                    icon="i-kubai-settings"
                     class="min-h-10 justify-center"
                     :label="t('subsiteAdmin.users.mobileManageAction')"
                     :data-testid="`mobile-manage-user-${row.id}`"
@@ -3319,7 +3412,7 @@
                       @click="openClawbackModal(row)"
                     >
                       <template #icon>
-                        <UIcon name="i-lucide-rotate-ccw" class="size-4" aria-hidden="true" />
+                        <UIcon name="i-kubai-rotate-ccw" class="size-4" aria-hidden="true" />
                       </template>
                     </AdminRowAction>
                     <AdminRowAction
@@ -3330,7 +3423,7 @@
                       @click="openSingleBalanceFreezeDialog(row, !row.balance_disabled)"
                     >
                       <template #icon>
-                        <UIcon :name="row.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'" class="size-4" aria-hidden="true" />
+                        <UIcon :name="row.balance_disabled ? 'i-kubai-lock-open' : 'i-kubai-snowflake'" class="size-4" aria-hidden="true" />
                       </template>
                     </AdminRowAction>
                     <AdminRowAction
@@ -3341,7 +3434,7 @@
                       @click="row.status === 'active' ? openSingleDisableDialog(row) : quickEnableUser(row)"
                     >
                       <template #icon>
-                        <UIcon :name="row.status === 'active' ? 'i-lucide-ban' : 'i-lucide-check-circle-2'" class="size-4" aria-hidden="true" />
+                        <UIcon :name="row.status === 'active' ? 'i-kubai-ban' : 'i-kubai-circle-check'" class="size-4" aria-hidden="true" />
                       </template>
                     </AdminRowAction>
                     <AdminRowAction
@@ -3355,7 +3448,7 @@
                 </template>
 
                 <template #empty>
-                  <EmptyState icon="i-lucide-users" :title="t('subsiteAdmin.users.empty')" />
+                  <EmptyState icon="i-kubai-users" :title="t('subsiteAdmin.users.empty')" />
                 </template>
               </DataTable>
             </div>
@@ -3395,14 +3488,20 @@
 
         <!-- ==================== TAB 7: REDEEM CODES, BALANCE TRANSFER, LEDGER, ORDERS, AUDIT ==================== -->
         <section v-if="mountedTabs.finance" v-show="activeTab === 'finance'" class="space-y-4 sm:space-y-5" data-testid="subsite-panel-finance">
-          <div class="-mx-1 flex flex-nowrap gap-2 overflow-x-auto px-1 pb-0.5 pr-6 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0 sm:[mask-image:none]">
+          <div
+            ref="financeSubtabsScrollRef"
+            v-bind="financeSubtabsFadeAttrs"
+            :style="financeSubtabsFadeMaskStyle"
+            class="-mx-1 flex flex-nowrap gap-2 overflow-x-auto px-1 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:mx-0 sm:flex-wrap sm:overflow-visible sm:px-0"
+          >
             <UButton
               v-for="sub in financeSubtabs"
               :key="sub.value"
               size="sm"
-              class="shrink-0 whitespace-nowrap"
+              class="shrink-0 whitespace-nowrap max-sm:min-h-11"
               :color="financeSubtab === sub.value ? 'primary' : 'neutral'"
               :variant="financeSubtab === sub.value ? 'solid' : 'outline'"
+              :aria-pressed="financeSubtab === sub.value"
               :label="sub.label"
               :data-testid="`finance-subtab-${sub.value}`"
               @click="switchFinanceSubtab(sub.value)"
@@ -3547,7 +3646,7 @@
                 </template>
 
                 <template #empty>
-                  <EmptyState icon="i-lucide-book-open-text" :title="t('subsiteAdmin.finance.ledgerEmpty')" />
+                  <EmptyState icon="i-kubai-book-open-text" :title="t('subsiteAdmin.finance.ledgerEmpty')" />
                 </template>
               </DataTable>
             </div>
@@ -3628,7 +3727,7 @@
                 </template>
 
                 <template #empty>
-                  <EmptyState icon="i-lucide-scroll-text" :title="t('subsiteAdmin.finance.auditEmpty')" />
+                  <EmptyState icon="i-kubai-scroll" :title="t('subsiteAdmin.finance.auditEmpty')" />
                 </template>
               </DataTable>
             </div>
@@ -3660,10 +3759,11 @@
       :show="transferCommissionOpen"
       width="narrow"
       :title="t('subsiteAdmin.overview.transferDialogTitle')"
+      :help="t('subsiteAdmin.overview.transferDialogHint')"
+      help-width-class="w-72"
       @close="transferCommissionOpen = false"
     >
-      <form id="transfer-commission-form" class="space-y-4" @submit.prevent="handleTransferCommission">
-        <p class="text-sm text-muted">{{ t('subsiteAdmin.overview.transferDialogHint') }}</p>
+      <form id="transfer-commission-form" class="space-y-3" @submit.prevent="handleTransferCommission">
         <UFormField :label="t('subsiteAdmin.overview.transferAmountLabel')">
           <div class="flex gap-2">
             <UInput
@@ -3708,24 +3808,17 @@
       :title="editingGroup ? t('subsiteAdmin.pricing.editTitle', { name: editingGroup.group_name }) : ''"
       @close="editingGroup = null"
     >
-      <form v-if="editingGroup" id="subsite-group-form" class="space-y-4" @submit.prevent="handleSaveGroup">
-        <UAlert
-          v-if="groupForm.enabled && (!isGroupConfigured(editingGroup) || (parsedGroupRateMultiplier !== null && parsedGroupRateMultiplier <= editingGroup.floor_rate_multiplier + 1e-9))"
-          color="warning"
-          variant="subtle"
-          icon="i-lucide-alert-triangle"
-          :description="t('subsiteAdmin.pricing.unconfiguredModalHint')"
-          data-testid="edit-group-unconfigured-hint"
-        />
+      <form v-if="editingGroup" id="subsite-group-form" class="space-y-3" @submit.prevent="handleSaveGroup">
         <UFormField
           :label="t('subsiteAdmin.pricing.enabledLabel')"
           class="flex items-center justify-between gap-3 rounded-lg border border-default bg-muted/30 px-3.5 py-2.5"
         >
           <USwitch v-model="groupForm.enabled" />
         </UFormField>
-        <UFormField
+        <HintFormField
           :label="t('subsiteAdmin.pricing.displayNameLabel')"
-          :description="t('subsiteAdmin.pricing.displayNameHint')"
+          :hint="t('subsiteAdmin.pricing.displayNameHint')"
+          hint-width-class="w-72"
           required
         >
           <div class="flex items-center gap-2">
@@ -3748,10 +3841,11 @@
               @click="groupForm.display_name = editingGroup.group_name"
             />
           </div>
-        </UFormField>
-        <UFormField
+        </HintFormField>
+        <HintFormField
           :label="t('subsiteAdmin.pricing.descriptionLabel')"
-          :description="t('subsiteAdmin.pricing.descriptionHint')"
+          :hint="t('subsiteAdmin.pricing.descriptionHint')"
+          hint-width-class="w-72"
         >
           <div class="space-y-2">
             <UTextarea
@@ -3779,13 +3873,16 @@
               />
             </div>
             <div class="flex items-center justify-between gap-3 rounded-lg border border-default bg-muted/25 px-3 py-2">
-              <div class="min-w-0">
+              <div class="flex min-w-0 items-center gap-1.5">
                 <p class="text-xs font-medium text-default">
                   {{ t('subsiteAdmin.pricing.hideDescriptionLabel') }}
                 </p>
-                <p class="text-[11px] text-muted">
-                  {{ t('subsiteAdmin.pricing.hideDescriptionHint') }}
-                </p>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="t('subsiteAdmin.pricing.hideDescriptionHint')"
+                  width-class="w-72"
+                />
               </div>
               <USwitch
                 v-model="groupForm.hide_description"
@@ -3801,12 +3898,13 @@
               <span class="ml-1 wrap-anywhere">{{ editingGroup.group_description }}</span>
             </div>
           </div>
-        </UFormField>
-        <UFormField
+        </HintFormField>
+        <HintFormField
           :label="t('subsiteAdmin.pricing.rateLabel')"
-          :description="t('subsiteAdmin.pricing.rateRangeHint', {
+          :hint="t('subsiteAdmin.pricing.rateRangeHint', {
             floor: editingGroup.floor_rate_multiplier
           })"
+          hint-width-class="w-72"
           required
         >
           <div
@@ -3823,14 +3921,17 @@
             <span class="font-semibold tabular-nums text-success" data-testid="edit-group-discount-floor">
               {{ formatSubsiteRate(editingGroup.floor_rate_multiplier) }}
             </span>
-            <p class="w-full text-[11px] text-muted">
-              {{
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              :content="
                 t('subsiteAdmin.pricing.ownerDiscountModalHint', {
                   discountFloor: editingGroup.floor_rate_multiplier,
                   baseFloor: editingGroup.base_floor_rate_multiplier,
                 })
-              }}
-            </p>
+              "
+              width-class="w-72"
+            />
           </div>
           <UInput
             v-model="groupForm.rate_multiplier_input"
@@ -3845,6 +3946,13 @@
           <p v-else-if="parsedGroupRateMultiplier !== null && parsedGroupRateMultiplier < editingGroup.floor_rate_multiplier - 1e-9" class="mt-1.5 text-xs text-warning">
             {{ t('subsiteAdmin.pricing.belowFloorWarning', { delta: (editingGroup.floor_rate_multiplier - parsedGroupRateMultiplier).toFixed(4) }) }}
           </p>
+          <p
+            v-else-if="groupForm.enabled && (!isGroupConfigured(editingGroup) || (parsedGroupRateMultiplier !== null && parsedGroupRateMultiplier <= editingGroup.floor_rate_multiplier + 1e-9))"
+            class="mt-1.5 text-xs text-warning"
+            data-testid="edit-group-unconfigured-hint"
+          >
+            {{ t('subsiteAdmin.pricing.unconfiguredModalHint') }}
+          </p>
           <p v-else-if="parsedGroupRateMultiplier !== null" class="amount amount-positive mt-1.5 text-xs">
             {{
               t('subsiteAdmin.pricing.spreadPreview', {
@@ -3855,11 +3963,12 @@
               })
             }}
           </p>
-        </UFormField>
+        </HintFormField>
 
-        <UFormField
+        <HintFormField
           :label="t('subsiteAdmin.pricing.sortOrder.fieldLabel')"
-          :description="t('subsiteAdmin.pricing.sortOrder.fieldHint')"
+          :hint="t('subsiteAdmin.pricing.sortOrder.fieldHint')"
+          hint-width-class="w-72"
         >
           <UInput
             v-model.number="groupForm.sort_order"
@@ -3870,25 +3979,33 @@
             class="w-full"
             data-testid="edit-group-sort-order-input"
           />
-        </UFormField>
+        </HintFormField>
 
         <div
           v-if="showGroupImageConfigSection"
-          class="space-y-3 rounded-xl border border-default bg-elevated/40 p-3.5"
+          class="space-y-2.5 rounded-xl border border-default bg-elevated/40 p-3.5"
           data-testid="edit-group-image-config"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-semibold text-highlighted">
               {{ t('subsiteAdmin.pricing.imageConfig.title') }}
             </span>
-            <UBadge
-              v-if="!editingGroup.group_allow_image_generation"
-              color="neutral"
-              variant="subtle"
-              size="xs"
-            >
-              {{ t('subsiteAdmin.pricing.imageConfig.mainDisabledBadge') }}
-            </UBadge>
+            <div v-if="!editingGroup.group_allow_image_generation" class="flex items-center gap-1.5">
+              <UBadge
+                color="neutral"
+                variant="subtle"
+                size="xs"
+              >
+                {{ t('subsiteAdmin.pricing.imageConfig.mainDisabledBadge') }}
+              </UBadge>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.pricing.imageConfig.mainDisabledNotice')"
+                width-class="w-72"
+                data-testid="edit-group-image-main-disabled-notice"
+              />
+            </div>
             <UBadge
               v-else-if="!groupForm.allow_image_generation"
               color="error"
@@ -3902,24 +4019,18 @@
             </UBadge>
           </div>
 
-          <UAlert
-            v-if="!editingGroup.group_allow_image_generation"
-            color="neutral"
-            variant="subtle"
-            icon="i-lucide-image-off"
-            :description="t('subsiteAdmin.pricing.imageConfig.mainDisabledNotice')"
-            data-testid="edit-group-image-main-disabled-notice"
-          />
-
-          <template v-else>
+          <template v-if="editingGroup.group_allow_image_generation">
             <div class="flex items-center justify-between gap-3 rounded-lg border border-default bg-default/70 px-3 py-2">
-              <div class="min-w-0">
+              <div class="flex min-w-0 items-center gap-1.5">
                 <p class="text-xs font-medium text-default">
                   {{ t('subsiteAdmin.pricing.imageConfig.allowLabel') }}
                 </p>
-                <p class="text-[11px] text-muted">
-                  {{ t('subsiteAdmin.pricing.imageConfig.allowHint') }}
-                </p>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="t('subsiteAdmin.pricing.imageConfig.allowHint')"
+                  width-class="w-72"
+                />
               </div>
               <USwitch
                 v-model="groupForm.allow_image_generation"
@@ -3927,9 +4038,9 @@
               />
             </div>
 
-            <UFormField
+            <HintFormField
               :label="t('subsiteAdmin.pricing.imageConfig.rateLabel')"
-              :description="
+              :hint="
                 editingGroup.group_image_rate_independent
                   ? t('subsiteAdmin.pricing.imageConfig.rateHintFollowMainIndependent', {
                       floor: editingGroupImageFloor,
@@ -3939,6 +4050,7 @@
                       floor: editingGroupImageFloor,
                     })
               "
+              hint-width-class="w-72"
             >
               <div class="flex items-center gap-2">
                 <UInput
@@ -3977,7 +4089,7 @@
                     : t('subsiteAdmin.pricing.imageConfig.rateZeroSpreadPreview')
                 }}
               </p>
-            </UFormField>
+            </HintFormField>
 
             <div
               v-if="editingGroupImagePricePreview.length > 0"
@@ -4015,6 +4127,12 @@
               <span class="text-xs font-semibold text-highlighted">
                 {{ t('subsiteAdmin.pricing.disabledModels.title') }}
               </span>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.pricing.disabledModels.description')"
+                width-class="w-72"
+              />
               <UBadge
                 v-if="groupForm.disabled_models.length === 0"
                 color="neutral"
@@ -4044,10 +4162,6 @@
               @click="clearGroupDisabledModels"
             />
           </div>
-
-          <p class="text-[11px] leading-relaxed text-muted">
-            {{ t('subsiteAdmin.pricing.disabledModels.description') }}
-          </p>
 
           <div
             v-if="groupForm.disabled_models.length > 0"
@@ -4146,9 +4260,10 @@
           </UFormField>
         </div>
 
-        <UFormField
+        <HintFormField
           :label="t('subsiteAdmin.pricing.ccsPreferredModelLabel')"
-          :description="t('subsiteAdmin.pricing.ccsPreferredModelHint')"
+          :hint="t('subsiteAdmin.pricing.ccsPreferredModelHint')"
+          hint-width-class="w-72"
         >
           <div class="space-y-2">
             <div class="flex items-center gap-2">
@@ -4197,7 +4312,7 @@
               </div>
             </div>
           </div>
-        </UFormField>
+        </HintFormField>
       </form>
       <template #footer>
         <div class="flex justify-end gap-2">
@@ -4234,9 +4349,9 @@
       :title="managingUser ? t('subsiteAdmin.users.manageTitle', { email: managingUser.email }) : ''"
       @close="closeManageUserModal"
     >
-      <div v-if="managingUser" class="space-y-6">
+      <div v-if="managingUser" class="space-y-4">
         <!-- Section 1: Status & Allowed Groups -->
-        <div class="space-y-3 rounded-lg border border-default p-4">
+        <div class="space-y-3 rounded-lg border border-default p-3.5">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.accountStatusSection') }}</h3>
             <UButton
@@ -4250,10 +4365,15 @@
             />
           </div>
           <div class="space-y-2.5">
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-default bg-muted/30 px-3 py-2">
-              <div class="min-w-0 space-y-0.5">
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-default bg-muted/30 px-3 py-2">
+              <div class="flex min-w-0 items-center gap-1.5">
                 <p class="text-xs font-medium text-highlighted">{{ t('subsiteAdmin.users.restrictAllowedGroups') }}</p>
-                <p class="text-xs text-muted">{{ t('subsiteAdmin.users.restrictAllowedGroupsHint') }}</p>
+                <HelpTooltip
+                  trigger="auto"
+                  side="bottom"
+                  :content="t('subsiteAdmin.users.restrictAllowedGroupsHint')"
+                  width-class="w-72"
+                />
               </div>
               <USwitch
                 v-model="managingRestrictGroups"
@@ -4287,11 +4407,8 @@
         </div>
 
         <!-- Section 1B: Subsite Owner Note -->
-        <div class="space-y-3 rounded-lg border border-default p-4">
-          <div>
-            <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.noteSection') }}</h3>
-            <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.noteHint') }}</p>
-          </div>
+        <div class="space-y-2.5 rounded-lg border border-default p-3.5">
+          <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.noteSection') }}</h3>
           <UFormField :label="t('subsiteAdmin.users.noteLabel')">
             <UTextarea
               v-model="managingUserNote"
@@ -4318,10 +4435,15 @@
         </div>
 
         <!-- Section 2: Per-User Exclusive Group Rates -->
-        <div class="space-y-3 rounded-lg border border-default p-4">
-          <div>
+        <div class="space-y-3 rounded-lg border border-default p-3.5">
+          <div class="flex items-center gap-1.5">
             <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.exclusiveRatesSection') }}</h3>
-            <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.exclusiveRatesHint') }}</p>
+            <HelpTooltip
+              trigger="auto"
+              side="bottom"
+              :content="t('subsiteAdmin.users.exclusiveRatesHint')"
+              width-class="w-72"
+            />
           </div>
 
           <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -4398,11 +4520,16 @@
         </div>
 
         <!-- Section 2B: Per-User Invite Rebate Override -->
-        <div class="space-y-3 rounded-lg border border-default p-4">
+        <div class="space-y-3 rounded-lg border border-default p-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
+            <div class="flex items-center gap-1.5">
               <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.inviteRebateSection') }}</h3>
-              <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.inviteRebateHint') }}</p>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.users.inviteRebateHint')"
+                width-class="w-72"
+              />
             </div>
             <UBadge v-if="managingUserHasAffiliateOverride" color="primary" variant="subtle" size="xs" class="tabular-nums">
               {{ managingUserAffiliateRateInput }}%
@@ -4445,36 +4572,36 @@
         </div>
 
         <!-- Section 3: 2FA-Gated High-Sensitivity Controls -->
-        <div class="space-y-4 rounded-lg border border-warning/40 bg-warning/5 p-4">
-          <div class="flex items-start gap-2.5">
-            <UIcon name="i-lucide-shield-alert" class="mt-0.5 size-5 shrink-0 text-warning" />
-            <div>
-              <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.highRiskSection') }}</h3>
-              <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.highRiskHint') }}</p>
-            </div>
+        <div class="space-y-3 rounded-lg border border-default bg-elevated/30 p-3.5">
+          <div class="flex items-center gap-2">
+            <UIcon name="i-kubai-shield-alert" class="size-4.5 shrink-0 text-warning" />
+            <h3 class="text-sm font-semibold text-highlighted">{{ t('subsiteAdmin.users.highRiskSection') }}</h3>
           </div>
 
           <!-- Independent Balance Freeze (2FA, Keeps Login/Billing/Tickets Open) -->
-          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default p-3.5">
-            <div class="min-w-0 flex-1">
-              <div class="flex flex-wrap items-center gap-2">
-                <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.manageBalanceFreezeTitle') }}</h4>
-                <UBadge
-                  v-if="managingUser.balance_disabled"
-                  color="warning"
-                  variant="subtle"
-                  size="xs"
-                >
-                  {{ t('subsiteAdmin.users.balanceDisabledBadge') }}
-                </UBadge>
-              </div>
-              <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.manageBalanceFreezeHint') }}</p>
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default px-3.5 py-2.5">
+            <div class="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.manageBalanceFreezeTitle') }}</h4>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.users.manageBalanceFreezeHint')"
+                width-class="w-72"
+              />
+              <UBadge
+                v-if="managingUser.balance_disabled"
+                color="warning"
+                variant="subtle"
+                size="xs"
+              >
+                {{ t('subsiteAdmin.users.balanceDisabledBadge') }}
+              </UBadge>
             </div>
             <UButton
               :color="managingUser.balance_disabled ? 'success' : 'warning'"
               variant="soft"
               size="sm"
-              :icon="managingUser.balance_disabled ? 'i-lucide-unlock' : 'i-lucide-snowflake'"
+              :icon="managingUser.balance_disabled ? 'i-kubai-lock-open' : 'i-kubai-snowflake'"
               class="shrink-0"
               :disabled="isSubsiteReadOnly"
               :label="managingUser.balance_disabled ? t('subsiteAdmin.users.enableBalanceButton') : t('subsiteAdmin.users.disableBalanceButton')"
@@ -4484,16 +4611,21 @@
           </div>
 
           <!-- Offline Refund Clawback (Channel A Bonus / Channel B Two-Tier Main Balance) -->
-          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default p-3.5">
-            <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-default bg-default px-3.5 py-2.5">
+            <div class="flex min-w-0 flex-1 items-center gap-1.5">
               <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.clawbackTitle') }}</h4>
-              <p class="mt-0.5 text-xs text-muted">{{ t('subsiteAdmin.users.manageClawbackHint') }}</p>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.users.manageClawbackHint')"
+                width-class="w-72"
+              />
             </div>
             <UButton
               color="error"
               variant="soft"
               size="sm"
-              icon="i-lucide-rotate-ccw"
+              icon="i-kubai-rotate-ccw"
               class="shrink-0"
               :disabled="isSubsiteReadOnly"
               :label="t('subsiteAdmin.users.clawbackButton')"
@@ -4504,10 +4636,16 @@
 
           <!-- Trigger Password Reset -->
           <div class="space-y-3 rounded-lg border border-default bg-default p-3.5">
-            <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.resetPasswordTitle') }}</h4>
-            <p class="text-xs text-muted" data-testid="reset-password-link-only-hint">
-              {{ t('subsiteAdmin.users.resetLinkOnlyHint') }}
-            </p>
+            <div class="flex items-center gap-1.5">
+              <h4 class="text-xs font-semibold uppercase tracking-wide text-muted">{{ t('subsiteAdmin.users.resetPasswordTitle') }}</h4>
+              <HelpTooltip
+                trigger="auto"
+                side="bottom"
+                :content="t('subsiteAdmin.users.resetLinkOnlyHint')"
+                width-class="w-72"
+                data-testid="reset-password-link-only-hint"
+              />
+            </div>
             <UFormField :label="t('subsiteAdmin.users.resetReasonPlaceholder')" required>
               <UInput
                 v-model.trim="resetPasswordForm.reason"
@@ -4520,7 +4658,7 @@
             <UButton
               color="warning"
               variant="soft"
-              icon="i-lucide-key-round"
+              icon="i-kubai-key-round"
               :loading="resettingPassword"
               :disabled="!resetPasswordForm.reason.trim()"
               :label="t('subsiteAdmin.users.resetPasswordButton')"
@@ -4536,7 +4674,7 @@
               <p class="font-semibold text-primary">{{ t('subsiteAdmin.users.resetReceiptTitle') }}</p>
               <div v-if="resetPasswordReceipt.reset_url" class="flex items-center justify-between gap-2">
                 <code class="min-w-0 flex-1 truncate font-mono text-highlighted">{{ resetPasswordReceipt.reset_url }}</code>
-                <UButton size="xs" color="primary" variant="soft" icon="i-lucide-copy" :label="t('common.copy')" @click="copyValue(resetPasswordReceipt.reset_url)" />
+                <UButton size="xs" color="primary" variant="soft" icon="i-kubai-copy" :label="t('common.copy')" @click="copyValue(resetPasswordReceipt.reset_url)" />
               </div>
               <p v-else class="text-default" data-testid="reset-password-email-sent">
                 {{ t('subsiteAdmin.users.resetEmailSentNotice') }}
@@ -4558,7 +4696,7 @@
                   size="xs"
                   color="error"
                   variant="subtle"
-                  icon="i-lucide-ban"
+                  icon="i-kubai-ban"
                   :loading="batchRunningUserKeys"
                   :label="t('subsiteAdmin.batch.disableSelectedKeys')"
                   data-testid="user-keys-batch-disable"
@@ -4626,7 +4764,7 @@
                 </template>
 
                 <template #empty>
-                  <EmptyState icon="i-lucide-key-round" :title="t('subsiteAdmin.users.apiKeysEmpty')" />
+                  <EmptyState icon="i-kubai-key-round" :title="t('subsiteAdmin.users.apiKeysEmpty')" />
                 </template>
               </DataTable>
             </div>
@@ -4716,12 +4854,11 @@
       :show="usersBatchGroupsDialogOpen"
       width="normal"
       :title="t('subsiteAdmin.batch.setAllowedGroupsTitle')"
+      :help="t('subsiteAdmin.batch.setAllowedGroupsHint', { count: userSelection.selectedCount.value })"
+      help-width-class="w-72"
       @close="usersBatchGroupsDialogOpen = false"
     >
-      <form id="subsite-users-batch-groups-form" class="space-y-4" @submit.prevent="confirmUsersBatchAllowedGroups">
-        <p class="text-xs text-muted">
-          {{ t('subsiteAdmin.batch.setAllowedGroupsHint', { count: userSelection.selectedCount.value }) }}
-        </p>
+      <form id="subsite-users-batch-groups-form" class="space-y-3" @submit.prevent="confirmUsersBatchAllowedGroups">
         <div
           v-if="usersBatchGroupsLoadError"
           class="flex items-center justify-between gap-2 rounded-lg border border-error/30 bg-error/5 px-3 py-2 text-xs text-error"
@@ -4920,16 +5057,18 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import DataTable from '@/components/common/DataTable.vue'
 import EmptyState from '@/components/common/EmptyState.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Pagination from '@/components/common/Pagination.vue'
 import PlatformTypeBadge from '@/components/common/PlatformTypeBadge.vue'
 import SearchInput from '@/components/common/SearchInput.vue'
 import Select from '@/components/common/Select.vue'
-import Skeleton from '@/components/common/Skeleton.vue'
 import Icon from '@/components/icons/Icon.vue'
 import type { Column } from '@/components/common/types'
 import { useAppStore, useAuthStore } from '@/stores'
 import { useClipboard } from '@/composables/useClipboard'
 import { useDelayedLoading } from '@/composables/useDelayedLoading'
+import { useScrollFadeMask } from '@/composables/useScrollFadeMask'
 import { useTableSelection } from '@/composables/useTableSelection'
 import {
   getViewCache,
@@ -5065,6 +5204,17 @@ const lastGeneratedRedeemCodes = ref<SubsiteRedeemCode[]>([])
 const isDesktopViewport = useMediaQuery('(min-width: 768px)')
 const isWideNavbar = useMediaQuery(NAVBAR_ACTIONS_QUERY)
 const tabsScrollRef = ref<HTMLElement | null>(null)
+const {
+  fadeAttrs: mainTabsFadeAttrs,
+  fadeMaskStyle: mainTabsFadeMaskStyle,
+  scrollActiveIntoView: scrollMainTabIntoView,
+} = useScrollFadeMask(tabsScrollRef)
+const financeSubtabsScrollRef = ref<HTMLElement | null>(null)
+const {
+  fadeAttrs: financeSubtabsFadeAttrs,
+  fadeMaskStyle: financeSubtabsFadeMaskStyle,
+  scrollActiveIntoView: scrollFinanceSubtabIntoView,
+} = useScrollFadeMask(financeSubtabsScrollRef)
 const mobileNavOpen = ref(false)
 const SUBSITE_ADMIN_OVERVIEW_CACHE_KEY = 'user:subsite-admin:overview'
 const cachedOverview = getViewCache<SubsiteOverview>(SUBSITE_ADMIN_OVERVIEW_CACHE_KEY)
@@ -5123,17 +5273,17 @@ function selectMobileSection(tab: MainTab) {
 }
 
 const tabItems = computed(() => [
-  { label: t('subsiteAdmin.tabs.overview'), value: 'overview', icon: 'i-lucide-layout-dashboard' },
-  { label: t('subsiteAdmin.tabs.domains'), value: 'domains', icon: 'i-lucide-globe' },
-  { label: t('subsiteAdmin.tabs.brand'), value: 'brand', icon: 'i-lucide-palette' },
-  { label: t('subsiteAdmin.tabs.pricing'), value: 'pricing', icon: 'i-lucide-percent' },
-  { label: t('subsiteAdmin.tabs.selfOperated'), value: 'selfOperated', icon: 'i-lucide-server-cog' },
-  { label: t('subsiteAdmin.tabs.affiliate'), value: 'affiliate', icon: 'i-lucide-user-plus' },
-  { label: t('subsiteAdmin.tabs.users'), value: 'users', icon: 'i-lucide-users' },
-  { label: t('subsiteAdmin.tabs.usage'), value: 'usage', icon: 'i-lucide-activity' },
-  { label: t('subsiteAdmin.tabs.tickets'), value: 'tickets', icon: 'i-lucide-message-circle' },
-  { label: t('subsiteAdmin.tabs.finance'), value: 'finance', icon: 'i-lucide-receipt-text' },
-  { label: t('subsiteAdmin.tabs.security'), value: 'security', icon: 'i-lucide-shield-check' },
+  { label: t('subsiteAdmin.tabs.overview'), value: 'overview', icon: 'i-kubai-layout-dashboard' },
+  { label: t('subsiteAdmin.tabs.domains'), value: 'domains', icon: 'i-kubai-globe' },
+  { label: t('subsiteAdmin.tabs.brand'), value: 'brand', icon: 'i-kubai-palette' },
+  { label: t('subsiteAdmin.tabs.pricing'), value: 'pricing', icon: 'i-kubai-percent' },
+  { label: t('subsiteAdmin.tabs.selfOperated'), value: 'selfOperated', icon: 'i-kubai-server' },
+  { label: t('subsiteAdmin.tabs.affiliate'), value: 'affiliate', icon: 'i-kubai-user-plus' },
+  { label: t('subsiteAdmin.tabs.users'), value: 'users', icon: 'i-kubai-users' },
+  { label: t('subsiteAdmin.tabs.usage'), value: 'usage', icon: 'i-kubai-activity' },
+  { label: t('subsiteAdmin.tabs.tickets'), value: 'tickets', icon: 'i-kubai-message-circle' },
+  { label: t('subsiteAdmin.tabs.finance'), value: 'finance', icon: 'i-kubai-receipt' },
+  { label: t('subsiteAdmin.tabs.security'), value: 'security', icon: 'i-kubai-shield-check' },
 ])
 
 const periodOptions = computed(() => [
@@ -5502,25 +5652,25 @@ const dnsProviderOptions = computed(() => [
     value: 'cloudflare' as const,
     label: t('subsiteAdmin.domains.providers.cloudflare'),
     hint: t('subsiteAdmin.domains.providerHints.cloudflare'),
-    icon: 'i-lucide-cloud',
+    icon: 'i-kubai-cloud',
   },
   {
     value: 'aliyun' as const,
     label: t('subsiteAdmin.domains.providers.aliyun'),
     hint: t('subsiteAdmin.domains.providerHints.aliyun'),
-    icon: 'i-lucide-server',
+    icon: 'i-kubai-server',
   },
   {
     value: 'dnspod' as const,
     label: t('subsiteAdmin.domains.providers.dnspod'),
     hint: t('subsiteAdmin.domains.providerHints.dnspod'),
-    icon: 'i-lucide-network',
+    icon: 'i-kubai-network',
   },
   {
     value: 'other' as const,
     label: t('subsiteAdmin.domains.providers.other'),
     hint: t('subsiteAdmin.domains.providerHints.other'),
-    icon: 'i-lucide-globe',
+    icon: 'i-kubai-globe',
   },
 ])
 
@@ -6190,6 +6340,9 @@ async function loadBrand() {
     brandForm.footer_text = brand.footer_text || ''
     brandForm.model_plaza_description = brand.model_plaza_description || ''
     brandForm.show_main_announcements = brand.show_main_announcements !== false
+    if (overview.value && typeof brand.show_rate_change_hints === 'boolean') {
+      overview.value.subsite.show_rate_change_hints = brand.show_rate_change_hints
+    }
     brandLogoLoadFailed.value = false
     brandLoaded.value = true
   } catch (error) {
@@ -6275,6 +6428,38 @@ const groupsLoaded = ref(false)
 const editingGroup = ref<SubsiteGroupConfig | null>(null)
 const groupSortModalOpen = ref(false)
 const toggleHistoryModalOpen = ref(false)
+const showRateChangeHints = computed(() => overview.value?.subsite.show_rate_change_hints !== false)
+const savingRateChangeHints = ref(false)
+
+async function onToggleRateChangeHints(next: boolean) {
+  if (isSubsiteReadOnly.value || savingRateChangeHints.value) return
+  const target = Boolean(next)
+  const prev = showRateChangeHints.value
+  if (overview.value) {
+    overview.value.subsite.show_rate_change_hints = target
+  }
+  savingRateChangeHints.value = true
+  try {
+    const saved = await subsiteAdminAPI.updateBrand({ show_rate_change_hints: target })
+    const effective = saved?.show_rate_change_hints ?? target
+    if (overview.value) {
+      overview.value.subsite.show_rate_change_hints = effective
+    }
+    appStore.showSuccess(
+      effective
+        ? t('subsiteAdmin.pricing.rateChangeHints.savedOn')
+        : t('subsiteAdmin.pricing.rateChangeHints.savedOff'),
+    )
+  } catch (error) {
+    if (overview.value) {
+      overview.value.subsite.show_rate_change_hints = prev
+    }
+    if (isStepUpCancelled(error)) return
+    appStore.showError(extractSubsiteErrorMessage(error, t('common.unknownError'), t))
+  } finally {
+    savingRateChangeHints.value = false
+  }
+}
 const savingGroup = ref(false)
 const togglingGroupId = ref<number | null>(null)
 const inlineRenameGroupId = ref<number | null>(null)
@@ -6286,6 +6471,28 @@ const inlineDescHide = ref(false)
 const savingInlineDesc = ref(false)
 const ownerPricingStatusFilter = ref<OwnerPricingStatusFilter>('all')
 const ownerPricingSearch = ref('')
+const debouncedOwnerPricingSearch = ref('')
+const OWNER_PRICING_SEARCH_DEBOUNCE_MS = 150
+let ownerPricingSearchTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearOwnerPricingSearchTimer() {
+  if (ownerPricingSearchTimer !== null) {
+    clearTimeout(ownerPricingSearchTimer)
+    ownerPricingSearchTimer = null
+  }
+}
+
+watch(ownerPricingSearch, (val) => {
+  clearOwnerPricingSearchTimer()
+  if (val.trim() === '') {
+    debouncedOwnerPricingSearch.value = ''
+    return
+  }
+  ownerPricingSearchTimer = setTimeout(() => {
+    ownerPricingSearchTimer = null
+    debouncedOwnerPricingSearch.value = val
+  }, OWNER_PRICING_SEARCH_DEBOUNCE_MS)
+})
 const ownerPricingPlatformFilter = ref('')
 const ownerPricingSort = ref<OwnerPricingSortMode>('visible_first')
 const groupForm = reactive({
@@ -6487,7 +6694,7 @@ const hasActiveOwnerPricingFilter = computed(
 )
 
 const filteredGroups = computed(() => {
-  const q = ownerPricingSearch.value.trim().toLowerCase()
+  const q = debouncedOwnerPricingSearch.value.trim().toLowerCase()
   const platform = ownerPricingPlatformFilter.value
   const status = ownerPricingStatusFilter.value
 
@@ -6540,8 +6747,10 @@ const filteredGroups = computed(() => {
 })
 
 function resetOwnerPricingFilters() {
+  clearOwnerPricingSearchTimer()
   ownerPricingStatusFilter.value = 'all'
   ownerPricingSearch.value = ''
+  debouncedOwnerPricingSearch.value = ''
   ownerPricingPlatformFilter.value = ''
 }
 
@@ -7305,6 +7514,7 @@ async function handleSaveGroup() {
 
 // ==================== Downstream Users ====================
 const SUBSITE_USERS_HIDE_DISABLED_KEY = 'subsite-admin-users-hide-disabled'
+const SUBSITE_USERS_HIDE_UNRECHARGED_KEY = 'subsite-admin-users-hide-unrecharged'
 function loadSubsiteUsersHideDisabled(): boolean {
   try {
     return localStorage.getItem(SUBSITE_USERS_HIDE_DISABLED_KEY) === 'true'
@@ -7315,6 +7525,20 @@ function loadSubsiteUsersHideDisabled(): boolean {
 function saveSubsiteUsersHideDisabled(value: boolean) {
   try {
     localStorage.setItem(SUBSITE_USERS_HIDE_DISABLED_KEY, value ? 'true' : 'false')
+  } catch {
+    // Ignore storage quota / privacy mode errors.
+  }
+}
+function loadSubsiteUsersHideUnrecharged(): boolean {
+  try {
+    return localStorage.getItem(SUBSITE_USERS_HIDE_UNRECHARGED_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+function saveSubsiteUsersHideUnrecharged(value: boolean) {
+  try {
+    localStorage.setItem(SUBSITE_USERS_HIDE_UNRECHARGED_KEY, value ? 'true' : 'false')
   } catch {
     // Ignore storage quota / privacy mode errors.
   }
@@ -7330,6 +7554,7 @@ const usersQuery = reactive({
   search: '',
   status: '',
   hide_disabled: loadSubsiteUsersHideDisabled(),
+  hide_unrecharged: loadSubsiteUsersHideUnrecharged(),
   balance_disabled: '',
   sort_by: 'created_at' as SubsiteUserSortBy,
   sort_order: 'desc' as 'asc' | 'desc',
@@ -7418,6 +7643,12 @@ function handleUsersHideDisabledChange(value: boolean) {
     usersQuery.status = ''
   }
   saveSubsiteUsersHideDisabled(usersQuery.hide_disabled)
+  handleUsersSearch()
+}
+
+function handleUsersHideUnrechargedChange(value: boolean) {
+  usersQuery.hide_unrecharged = Boolean(value)
+  saveSubsiteUsersHideUnrecharged(usersQuery.hide_unrecharged)
   handleUsersSearch()
 }
 
@@ -7551,6 +7782,7 @@ async function loadUsers() {
       ...(search ? { search } : {}),
       ...(usersQuery.status ? { status: usersQuery.status } : {}),
       ...(usersQuery.hide_disabled ? { exclude_disabled: true } : {}),
+      ...(usersQuery.hide_unrecharged ? { exclude_unrecharged: true } : {}),
       ...(usersQuery.balance_disabled ? { balance_disabled: usersQuery.balance_disabled } : {}),
     })
     if (seq !== usersLoadSeq) return
@@ -8682,13 +8914,20 @@ function ensureTabDataLoaded(tab: MainTab) {
 
 watch(activeTab, (tab) => {
   mountedTabs[tab] = true
-  void nextTick(() => {
-    const activeEl = tabsScrollRef.value?.querySelector?.<HTMLElement>('[role="tab"][aria-selected="true"]')
-    activeEl?.scrollIntoView?.({ behavior: 'smooth', inline: 'center', block: 'nearest' })
-  })
+  void scrollMainTabIntoView('[role="tab"][data-state="active"], [role="tab"][aria-selected="true"]')
   if (!overview.value) return
   ensureTabDataLoaded(tab)
 })
+
+watch(
+  [financeSubtab, () => activeTab.value === 'finance'],
+  ([, isFinance]) => {
+    if (isFinance) {
+      void scrollFinanceSubtabIntoView('[aria-pressed="true"]')
+    }
+  },
+  { flush: 'post' },
+)
 
 const VALID_MAIN_TABS = new Set<MainTab>([
   'overview',
@@ -8757,6 +8996,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   idleSubsiteUserModalsPrewarm.cancel()
+  clearOwnerPricingSearchTimer()
   if (copiedFieldTimer) {
     clearTimeout(copiedFieldTimer)
     copiedFieldTimer = null

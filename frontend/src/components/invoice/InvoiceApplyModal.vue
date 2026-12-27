@@ -10,7 +10,7 @@
       <div class="rounded-xl border border-default bg-elevated/60 p-3.5">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="flex items-center gap-2">
-            <UIcon name="i-lucide-receipt-text" class="size-4 text-primary" />
+            <UIcon name="i-kubai-receipt" class="size-4 text-primary" />
             <span class="text-sm font-semibold text-highlighted">
               {{ t('invoice.applyModal.selectedSummary', { count: totalSelectedCount }) }}
             </span>
@@ -98,10 +98,10 @@
               :placeholder="t('invoice.placeholders.buyerName')"
             />
           </UFormField>
-          <UFormField
+          <HintFormField
             :label="t('invoice.fields.buyerTaxId')"
             :required="form.category === 'special'"
-            :help="form.category === 'special' ? t('invoice.hints.taxIdSpecialRequired') : t('invoice.hints.taxIdNormalOptional')"
+            :hint="form.category === 'special' ? t('invoice.hints.taxIdSpecialRequired') : t('invoice.hints.taxIdNormalOptional')"
           >
             <UInput
               v-model="form.buyer_tax_id"
@@ -110,7 +110,7 @@
               :maxlength="64"
               :placeholder="t('invoice.placeholders.buyerTaxId')"
             />
-          </UFormField>
+          </HintFormField>
         </div>
 
         <UFormField :label="t('invoice.fields.itemName')" required>
@@ -132,7 +132,7 @@
           >
             <span>{{ t('invoice.applyModal.optionalFieldsToggle') }}</span>
             <UIcon
-              :name="showOptionalFields ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'"
+              :name="showOptionalFields ? 'i-kubai-chevron-up' : 'i-kubai-chevron-down'"
               class="size-4"
             />
           </button>
@@ -152,9 +152,12 @@
         <!-- Live Server Fee Breakdown Card -->
         <div class="rounded-xl border border-primary/25 bg-primary/[0.04] p-3.5 dark:bg-primary/[0.08]">
           <div class="flex items-center justify-between gap-2">
-            <span class="text-sm font-semibold text-highlighted">{{ t('invoice.applyModal.feeCardTitle') }}</span>
+            <span class="inline-flex items-center text-sm font-semibold text-highlighted">
+              <span>{{ t('invoice.applyModal.feeCardTitle') }}</span>
+              <HelpTooltip trigger="auto" width-class="w-72" :content="t('invoice.applyModal.reviewAndRefundNotice')" :aria-label="t('invoice.applyModal.feeCardTitle')" />
+            </span>
             <span v-if="previewLoading" class="inline-flex items-center gap-1.5 text-xs text-muted">
-              <UIcon name="i-lucide-loader-2" class="size-3.5 animate-spin" />
+              <UIcon name="i-kubai-loader-circle" class="size-3.5 animate-spin" />
               {{ t('common.loading') }}
             </span>
             <span v-else-if="options?.processing_days" class="text-xs text-muted">
@@ -236,10 +239,6 @@
               </UButton>
             </div>
           </div>
-
-          <p class="mt-2.5 text-xs leading-relaxed text-muted">
-            {{ t('invoice.applyModal.reviewAndRefundNotice') }}
-          </p>
         </div>
       </div>
     </div>
@@ -251,7 +250,7 @@
         </UButton>
         <UButton
           color="primary"
-          icon="i-lucide-file-check-2"
+          icon="i-kubai-file-check"
           class="h-10 rounded-xl px-4"
           :loading="submitting"
           :disabled="!canSubmit"
@@ -282,6 +281,8 @@ import type {
   UserInvoiceOptionsResponse,
 } from '@/types/invoice'
 import BaseDialog from '@/components/common/BaseDialog.vue'
+import HelpTooltip from '@/components/common/HelpTooltip.vue'
+import HintFormField from '@/components/common/HintFormField.vue'
 import Select from '@/components/common/Select.vue'
 
 const props = withDefaults(

@@ -114,6 +114,7 @@ type subsiteProfileDTO struct {
 	ModelPlazaDescription      string    `json:"model_plaza_description"`
 	ShowMainAnnouncements      bool      `json:"show_main_announcements"`
 	ShowSelfOperatedMonitor    bool      `json:"show_self_operated_monitor"`
+	ShowRateChangeHints        bool      `json:"show_rate_change_hints"`
 	UsageRankingPublicEnabled  bool      `json:"usage_ranking_public_enabled"`
 	RebateMode                 string    `json:"rebate_mode"`
 	MaxMarkupRatio             float64   `json:"max_markup_ratio"`
@@ -188,6 +189,7 @@ type subsiteBrandDTO struct {
 	ModelPlazaDescription     string `json:"model_plaza_description"`
 	ShowMainAnnouncements     bool   `json:"show_main_announcements"`
 	ShowSelfOperatedMonitor   bool   `json:"show_self_operated_monitor"`
+	ShowRateChangeHints       bool   `json:"show_rate_change_hints"`
 	UsageRankingPublicEnabled bool   `json:"usage_ranking_public_enabled"`
 }
 
@@ -510,6 +512,7 @@ func toSubsiteProfileDTO(s *service.Subsite) subsiteProfileDTO {
 		ModelPlazaDescription:      s.ModelPlazaDescription,
 		ShowMainAnnouncements:      s.ShowMainAnnouncements,
 		ShowSelfOperatedMonitor:    s.ShowSelfOperatedMonitor,
+		ShowRateChangeHints:        s.ShouldShowRateChangeHints(),
 		UsageRankingPublicEnabled:  s.UsageRankingPublicEnabled,
 		RebateMode:                 s.RebateMode,
 		MaxMarkupRatio:             s.MaxMarkupRatio,
@@ -820,6 +823,7 @@ func (h *SubsiteAdminHandler) GetBrand(c *gin.Context) {
 		ModelPlazaDescription:     subsite.ModelPlazaDescription,
 		ShowMainAnnouncements:     subsite.ShowMainAnnouncements,
 		ShowSelfOperatedMonitor:   subsite.ShowSelfOperatedMonitor,
+		ShowRateChangeHints:       subsite.ShouldShowRateChangeHints(),
 		UsageRankingPublicEnabled: subsite.UsageRankingPublicEnabled,
 	})
 }
@@ -839,6 +843,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		ModelPlazaDescription     *string `json:"model_plaza_description"`
 		ShowMainAnnouncements     *bool   `json:"show_main_announcements"`
 		ShowSelfOperatedMonitor   *bool   `json:"show_self_operated_monitor"`
+		ShowRateChangeHints       *bool   `json:"show_rate_change_hints"`
 		UsageRankingPublicEnabled *bool   `json:"usage_ranking_public_enabled"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -854,6 +859,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		ModelPlazaDescription:     req.ModelPlazaDescription,
 		ShowMainAnnouncements:     req.ShowMainAnnouncements,
 		ShowSelfOperatedMonitor:   req.ShowSelfOperatedMonitor,
+		ShowRateChangeHints:       req.ShowRateChangeHints,
 		UsageRankingPublicEnabled: req.UsageRankingPublicEnabled,
 	})
 	if err != nil {
@@ -864,6 +870,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		"site_name":                    updated.SiteName,
 		"show_main_announcements":      updated.ShowMainAnnouncements,
 		"show_self_operated_monitor":   updated.ShowSelfOperatedMonitor,
+		"show_rate_change_hints":       updated.ShouldShowRateChangeHints(),
 		"usage_ranking_public_enabled": updated.UsageRankingPublicEnabled,
 		"model_plaza_description_len":  len([]rune(updated.ModelPlazaDescription)),
 	}, ip.GetClientIP(c))
@@ -877,6 +884,7 @@ func (h *SubsiteAdminHandler) UpdateBrand(c *gin.Context) {
 		ModelPlazaDescription:     updated.ModelPlazaDescription,
 		ShowMainAnnouncements:     updated.ShowMainAnnouncements,
 		ShowSelfOperatedMonitor:   updated.ShowSelfOperatedMonitor,
+		ShowRateChangeHints:       updated.ShouldShowRateChangeHints(),
 		UsageRankingPublicEnabled: updated.UsageRankingPublicEnabled,
 	})
 }
@@ -1645,11 +1653,16 @@ func (h *SubsiteAdminHandler) ListUsers(c *gin.Context) {
 	if rawED := strings.TrimSpace(strings.ToLower(c.Query("exclude_disabled"))); rawED == "true" || rawED == "1" {
 		excludeDisabled = true
 	}
+	excludeUnrecharged := false
+	if rawEU := strings.TrimSpace(strings.ToLower(c.Query("exclude_unrecharged"))); rawEU == "true" || rawEU == "1" {
+		excludeUnrecharged = true
+	}
 	items, pageRes, err := h.consoleSvc.ListOwnerUsers(c.Request.Context(), subsite, service.SubsiteUserFilter{
-		Search:          strings.TrimSpace(c.Query("search")),
-		Status:          strings.TrimSpace(c.Query("status")),
-		ExcludeDisabled: excludeDisabled,
-		BalanceDisabled: balanceDisabledFilter,
+		Search:             strings.TrimSpace(c.Query("search")),
+		Status:             strings.TrimSpace(c.Query("status")),
+		ExcludeDisabled:    excludeDisabled,
+		ExcludeUnrecharged: excludeUnrecharged,
+		BalanceDisabled:    balanceDisabledFilter,
 		PaginationParams: pagination.PaginationParams{
 			Page:      page,
 			PageSize:  pageSize,

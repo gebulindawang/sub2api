@@ -140,16 +140,16 @@ export function useSettingsViewState() {
     { immediate: true, flush: "sync" },
   );
   const settingsTabs = [
-    { key: "general" as SettingsTab, icon: "i-lucide-house" },
-    { key: "appearance" as SettingsTab, icon: "i-lucide-palette" },
-    { key: "agreement" as SettingsTab, icon: "i-lucide-file-text" },
-    { key: "features" as SettingsTab, icon: "i-lucide-zap" },
-    { key: "security" as SettingsTab, icon: "i-lucide-shield" },
-    { key: "users" as SettingsTab, icon: "i-lucide-user" },
-    { key: "gateway" as SettingsTab, icon: "i-lucide-server" },
-    { key: "payment" as SettingsTab, icon: "i-lucide-credit-card" },
-    { key: "email" as SettingsTab, icon: "i-lucide-mail" },
-    { key: "backup" as SettingsTab, icon: "i-lucide-database" },
+    { key: "general" as SettingsTab, icon: "i-kubai-home" },
+    { key: "appearance" as SettingsTab, icon: "i-kubai-palette" },
+    { key: "agreement" as SettingsTab, icon: "i-kubai-file-text" },
+    { key: "features" as SettingsTab, icon: "i-kubai-zap" },
+    { key: "security" as SettingsTab, icon: "i-kubai-shield" },
+    { key: "users" as SettingsTab, icon: "i-kubai-user" },
+    { key: "gateway" as SettingsTab, icon: "i-kubai-server" },
+    { key: "payment" as SettingsTab, icon: "i-kubai-credit-card" },
+    { key: "email" as SettingsTab, icon: "i-kubai-mail" },
+    { key: "backup" as SettingsTab, icon: "i-kubai-database" },
   ];
 
   // UTabs (reka Tabs) owns arrow / Home / End keys and activates on mousedown and focus.
@@ -241,6 +241,7 @@ export function useSettingsViewState() {
   const saving = ref(false);
   const loadedSettingsSnapshot = ref<Record<string, unknown>>({});
   const loadedSettingsPayload = ref<Record<string, unknown>>({});
+  const loadedFieldSignatures = ref<Record<string, string>>(Object.create(null) as Record<string, string>);
   const testingSmtp = ref(false);
   const smtpRelayItems = ref<SmtpRelayFormItem[]>([]);
   const smtpRelayStatuses = ref<import("@/api/admin/settings").SmtpRelayStatus[]>([]);
@@ -1066,7 +1067,7 @@ export function useSettingsViewState() {
     invoice_api_key_configured: false,
     invoice_fee_surcharge_percent: 1,
     invoice_cny_to_balance_rate: 0,
-    invoice_default_item: "技术服务费",
+    invoice_default_item: t("admin.settings.invoice.defaultItemDefault"),
     invoice_min_amount_cny: 0.01,
     invoice_auto_approve_enabled: false,
     invoice_auto_approve_max_amount_cny: 0,
@@ -1566,12 +1567,27 @@ export function useSettingsViewState() {
   const webSearchHydrated = ref(false);
 
   function stableSettingsValue(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(stableSettingsValue).join(',')}]`;
-    if (value !== null && typeof value === 'object') {
-      const object = value as Record<string, unknown>;
-      return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${stableSettingsValue(object[key])}`).join(',')}}`;
+    if (Array.isArray(value)) {
+      return `[${value
+        .map((item) =>
+          item === undefined || typeof item === "function" || typeof item === "symbol"
+            ? "null"
+            : stableSettingsValue(item),
+        )
+        .join(",")}]`;
     }
-    return JSON.stringify(value) ?? 'undefined';
+    if (value !== null && typeof value === "object") {
+      const object = value as Record<string, unknown>;
+      return `{${Object.keys(object)
+        .filter((key) => {
+          const prop = object[key];
+          return prop !== undefined && typeof prop !== "function" && typeof prop !== "symbol";
+        })
+        .sort()
+        .map((key) => `${JSON.stringify(key)}:${stableSettingsValue(object[key])}`)
+        .join(",")}}`;
+    }
+    return JSON.stringify(value) ?? "undefined";
   }
 
   const expandedProviders = reactive<Record<number, boolean>>({});
@@ -2682,19 +2698,55 @@ export function useSettingsViewState() {
     }
   }
 
-  function hasUnsavedSettingsEdits(): boolean {
+  function countUnsavedSettingsEdits(): number {
+    if (!hasHydratedSettings.value || loadFailed.value) {
+      return 0;
+    }
+    let count = 0;
     if (tablePageSizeOptionsInput.value !== loadedTablePageSizeOptionsInput.value) {
-      return true;
+      count += 1;
     }
     if (registrationEmailSuffixWhitelistDraft.value.trim() !== "") {
-      return true;
+      count += 1;
     }
     const currentPayload = buildSettingsPayload();
-    return Object.entries(currentPayload).some(
-      ([key, value]) =>
+    const baselineSignatures = loadedFieldSignatures.value;
+    for (const [key, value] of Object.entries(currentPayload)) {
+      if (
         stableSettingsValue(value) !==
-        stableSettingsValue(loadedSettingsPayload.value[key]),
-    );
+        (baselineSignatures[key] ?? "undefined")
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function syncLoadedSettingsBaseline(payload: UpdateSettingsRequest): void {
+    const baseline = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>;
+    loadedSettingsPayload.value = baseline;
+    const signatures = Object.create(null) as Record<string, string>;
+    for (const [key, value] of Object.entries(baseline)) {
+      signatures[key] = stableSettingsValue(value);
+    }
+    loadedFieldSignatures.value = signatures;
+  }
+
+  function hasUnsavedSettingsEdits(): boolean {
+    return countUnsavedSettingsEdits() > 0;
+  }
+
+  const unsavedChangesCount = computed(() => countUnsavedSettingsEdits());
+  const hasUnsavedChanges = computed(() => unsavedChangesCount.value > 0);
+
+  function discardSettingsEdits(): void {
+    if (Object.keys(loadedSettingsSnapshot.value).length > 0) {
+      applySettingsToForm(loadedSettingsSnapshot.value as unknown as SystemSettings);
+    }
+    tablePageSizeOptionsInput.value = loadedTablePageSizeOptionsInput.value;
+    registrationEmailSuffixWhitelistDraft.value = "";
+    form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
+    syncLoadedSettingsBaseline(buildSettingsPayload());
   }
 
   async function loadSettings(silent = false) {
@@ -2721,7 +2773,7 @@ export function useSettingsViewState() {
       // (before awaiting loadWebSearchConfig), so edits made while loadWebSearchConfig
       // is pending are never absorbed into loadedSettingsPayload or dropped on save.
       form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
-      loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+      syncLoadedSettingsBaseline(buildSettingsPayload());
       hasHydratedSettings.value = true;
 
       // Load web search emulation config separately
@@ -3168,7 +3220,7 @@ export function useSettingsViewState() {
           Number(form.invoice_fee_surcharge_percent) || 0,
         invoice_cny_to_balance_rate:
           Number(form.invoice_cny_to_balance_rate) || 0,
-        invoice_default_item: form.invoice_default_item.trim() || "技术服务费",
+        invoice_default_item: form.invoice_default_item.trim() || t("admin.settings.invoice.defaultItemDefault"),
         invoice_min_amount_cny: Math.max(
           0.01,
           Number(form.invoice_min_amount_cny) || 0.01,
@@ -3487,10 +3539,11 @@ export function useSettingsViewState() {
       }
       form.payment_auto_refund_max_amount = normalizedAutoRefundMaxAmount;
       const payload = buildSettingsPayload();
+      const baselineSignatures = loadedFieldSignatures.value;
 
       const changedPayload = Object.fromEntries(
         Object.entries(payload).filter(([key, value]) =>
-          stableSettingsValue(value) !== stableSettingsValue(loadedSettingsPayload.value[key]),
+          stableSettingsValue(value) !== (baselineSignatures[key] ?? "undefined"),
         ),
       ) as UpdateSettingsRequest;
       const hasSettingsChanges = Object.keys(changedPayload).length > 0;
@@ -3589,7 +3642,7 @@ export function useSettingsViewState() {
       // failed save can be retried with the same diff instead of sending nothing.
       if (hasSettingsChanges) {
         loadedSettingsSnapshot.value = { ...loadedSettingsSnapshot.value, ...updated };
-        loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+        syncLoadedSettingsBaseline(buildSettingsPayload());
         invalidateViewCache("admin:settings");
       }
 
@@ -4458,7 +4511,7 @@ export function useSettingsViewState() {
       invoice_clear_api_key: Boolean(form.invoice_clear_api_key),
       invoice_fee_surcharge_percent: Number(form.invoice_fee_surcharge_percent ?? 1),
       invoice_cny_to_balance_rate: Number(form.invoice_cny_to_balance_rate ?? 0),
-      invoice_default_item: String(form.invoice_default_item || "技术服务费"),
+      invoice_default_item: String(form.invoice_default_item || t("admin.settings.invoice.defaultItemDefault")),
       invoice_min_amount_cny: Number(form.invoice_min_amount_cny ?? 0.01),
       invoice_auto_approve_enabled: Boolean(form.invoice_auto_approve_enabled),
       invoice_auto_approve_max_amount_cny: Number(
@@ -4881,7 +4934,7 @@ export function useSettingsViewState() {
   if (cachedInitialSettings) {
     applySettingsToForm(cachedInitialSettings);
     form.login_agreement_documents = normalizeLoginAgreementDocumentsForSave();
-    loadedSettingsPayload.value = JSON.parse(JSON.stringify(buildSettingsPayload())) as Record<string, unknown>;
+    syncLoadedSettingsBaseline(buildSettingsPayload());
     hasHydratedSettings.value = true;
     loading.value = false;
   }
@@ -5484,6 +5537,9 @@ export function useSettingsViewState() {
     handleWeChatOpenEnabledChange,
     hasAnyPaymentTypeEnabled,
     hasOpenAIFastPolicyTargetModels,
+    hasUnsavedChanges,
+    unsavedChangesCount,
+    discardSettingsEdits,
     invoiceFormModel,
     isPaymentTypeEnabled,
     isZhLocale,
