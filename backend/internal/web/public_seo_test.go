@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"net/http"
@@ -11,7 +12,9 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -181,4 +184,169 @@ func TestPublicSEOHTTP(t *testing.T) {
 	server.InvalidateCache()
 	modelErr = errors.New("catalog unavailable")
 	require.Equal(t, http.StatusServiceUnavailable, request("/model-plaza").Code)
+}
+
+func TestPublicSEO_StructuredDataSocialTagsFAQsAndStableSitemapLastMod(t *testing.T) {
+	const origin = "https://gateway.example.test"
+	const manifest = `{
+  "generatedAt":"2026-12-20",
+  "routes":["/","/home","/docs","/model-plaza","/key-usage","/legal/:documentId"],
+  "home":{
+    "title":"{site}｜AI API 聚合平台与模型目录",
+    "heading":"一个入口，接入多种 AI 模型",
+    "description":"在{site}查看模型与价格",
+    "intro":"{site}支持多种模型",
+    "faqs":[
+      {"question":"如何选择模型和分组？","answer":"先按用途选择模型，再比较分组。"},
+      {"question":"调用费用如何计算？","answer":"按 Token 与分组倍率计费。"}
+    ]
+  },
+  "plaza":{"title":"AI 模型目录与价格","heading":"AI 模型目录与价格","description":"查看公开模型列表","intro":"完整公开目录"},
+  "families":[
+    {"id":"gpt-image","name":"GPT Image","pattern":"^gpt-image-","flags":"i","guide":"image-generation"},
+    {"id":"gpt","name":"GPT / Codex","pattern":"^gpt-","flags":"i","guide":"codex"},
+    {"id":"other","name":"其他模型","pattern":".+","guide":"quick-start"}
+  ],
+  "defaultDoc":"quick-start",
+  "docs":[
+    {"id":"quick-start","title":"开始使用","heading":"开始使用","description":"配置你的密钥"},
+    {"id":"codex","title":"Codex API 接入指南","heading":"接入 Codex","description":"使用 https://example.invalid/v1"}
+  ]
+}`
+	const base = `<html lang="zh-CN"><head><title>默认</title></head><body><div id="app" class="isolate"></div></body></html>`
+	files := fstest.MapFS{
+		"index.html":      {Data: []byte(base)},
+		"public-seo.json": {Data: []byte(manifest)},
+	}
+	settings := map[string]any{
+		"site_name":           "梦幻云",
+		"site_logo":           "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+		"model_plaza_enabled": true,
+		"api_base_url":        "https://api.example.test/v1",
+	}
+	provider := &mockSettingsProvider{settings: settings}
+	server := &FrontendServer{
+		distFS:     files,
+		fileServer: http.FileServer(http.FS(files)),
+		baseHTML:   []byte(base),
+		cache:      NewHTMLCache(),
+		settings:   provider,
+	}
+	routes, err := readVueRoutes(files)
+	require.NoError(t, err)
+	server.routes = routes
+
+	ids := []string{"gpt-5.4", "gpt-image-2.6"}
+	require.NoError(t, server.ConfigurePublicSEO(origin, func(context.Context) ([]string, error) { return ids, nil }))
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	server.seo.nowFunc = func() time.Time { return now }
+
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(middleware.CSPNonceKey, "nonce-xyz-999")
+		c.Next()
+	})
+	router.Use(server.Middleware())
+	request := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, origin+path, nil))
+		return w
+	}
+	extractJSONLD := func(t *testing.T, body string) map[string]any {
+		t.Helper()
+		startMarker := `<script type="application/ld+json" nonce="nonce-xyz-999">`
+		start := strings.Index(body, startMarker)
+		require.NotEqual(t, -1, start, "missing JSON-LD script with CSP nonce")
+		require.NotContains(t, body, NonceHTMLPlaceholder)
+		rest := body[start+len(startMarker):]
+		end := strings.Index(rest, `</script>`)
+		require.NotEqual(t, -1, end)
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal([]byte(rest[:end]), &doc))
+		return doc
+	}
+	graphTypes := func(t *testing.T, doc map[string]any) []string {
+		t.Helper()
+		raw, ok := doc["@graph"].([]any)
+		require.True(t, ok)
+		types := make([]string, 0, len(raw))
+		for _, item := range raw {
+			m, ok := item.(map[string]any)
+			require.True(t, ok)
+			if typ, ok := m["@type"].(string); ok {
+				types = append(types, typ)
+			}
+		}
+		return types
+	}
+
+	// 1. Homepage: WebSite + SoftwareApplication + FAQPage JSON-LD, FAQs & FamilySummary in SSR HTML, OG/Twitter image.
+	home := request("/")
+	require.Equal(t, http.StatusOK, home.Code)
+	homeBody := home.Body.String()
+	require.Contains(t, homeBody, `<meta property="og:image" content="https://gateway.example.test/site-logo">`)
+	require.Contains(t, homeBody, `<meta name="twitter:card" content="summary">`)
+	require.Contains(t, homeBody, `<meta name="twitter:image" content="https://gateway.example.test/site-logo">`)
+	require.Contains(t, homeBody, `支持模型系列`)
+	require.Contains(t, homeBody, `<li>GPT / Codex</li>`)
+	require.Contains(t, homeBody, `常见问题`)
+	require.Contains(t, homeBody, `如何选择模型和分组？`)
+	require.Equal(t, []string{"WebSite", "SoftwareApplication", "FAQPage"}, graphTypes(t, extractJSONLD(t, homeBody)))
+
+	// 2. Docs page: TechArticle + BreadcrumbList, og:type=article.
+	docResp := request("/docs?page=codex")
+	require.Equal(t, http.StatusOK, docResp.Code)
+	docBody := docResp.Body.String()
+	require.Contains(t, docBody, `<meta property="og:type" content="article">`)
+	require.Equal(t, []string{"TechArticle", "BreadcrumbList"}, graphTypes(t, extractJSONLD(t, docBody)))
+
+	// 3. Model Plaza + Family page: CollectionPage + ItemList + BreadcrumbList, aligned description.
+	plazaResp := request("/model-plaza")
+	require.Equal(t, http.StatusOK, plazaResp.Code)
+	require.Equal(t, []string{"CollectionPage", "BreadcrumbList"}, graphTypes(t, extractJSONLD(t, plazaResp.Body.String())))
+
+	familyResp := request("/model-plaza?family=gpt-image")
+	require.Equal(t, http.StatusOK, familyResp.Code)
+	familyBody := familyResp.Body.String()
+	require.Contains(t, familyBody, `在梦幻云查看 GPT Image 的公开模型 ID、适用分组、计费倍率与接入说明，按需复制精确模型名称。`)
+	require.Equal(t, []string{"CollectionPage", "BreadcrumbList"}, graphTypes(t, extractJSONLD(t, familyBody)))
+
+	// 4. Sitemap lastmod: starts at manifest generatedAt, stays stable across clock ticks, updates only changed catalog URLs.
+	parseSitemap := func() map[string]string {
+		resp := request("/sitemap.xml")
+		require.Equal(t, http.StatusOK, resp.Code)
+		var parsed struct {
+			URLs []struct {
+				Loc     string `xml:"loc"`
+				LastMod string `xml:"lastmod"`
+			} `xml:"url"`
+		}
+		require.NoError(t, xml.Unmarshal(resp.Body.Bytes(), &parsed))
+		out := make(map[string]string, len(parsed.URLs))
+		for _, item := range parsed.URLs {
+			out[item.Loc] = item.LastMod
+		}
+		return out
+	}
+
+	first := parseSitemap()
+	require.Equal(t, "2026-12-20", first[origin+"/"])
+	require.Equal(t, "2026-12-20", first[origin+"/model-plaza"])
+	require.Equal(t, "2026-12-20", first[origin+"/model-plaza?family=gpt"])
+	require.Equal(t, "2026-12-20", first[origin+"/model-plaza?family=gpt-image"])
+
+	// Advance clock without changing catalog: lastmod must remain stable (not time.Now()).
+	now = time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	second := parseSitemap()
+	require.Equal(t, "2026-12-20", second[origin+"/model-plaza"])
+	require.Equal(t, "2026-12-20", second[origin+"/model-plaza?family=gpt"])
+	require.Equal(t, "2026-12-20", second[origin+"/model-plaza?family=gpt-image"])
+
+	// Add a new GPT model: only /model-plaza and /model-plaza?family=gpt bump to 2026-12-28.
+	ids = []string{"gpt-5.4", "gpt-5.5", "gpt-image-2.6"}
+	third := parseSitemap()
+	require.Equal(t, "2026-12-20", third[origin+"/"])
+	require.Equal(t, "2026-12-28", third[origin+"/model-plaza"])
+	require.Equal(t, "2026-12-28", third[origin+"/model-plaza?family=gpt"])
+	require.Equal(t, "2026-12-20", third[origin+"/model-plaza?family=gpt-image"])
 }

@@ -23,12 +23,35 @@ export function modelFamilyId(model: string): string {
   return modelFamilies.find(family => family.pattern.test(model))?.id ?? 'other'
 }
 
+export function findModelFamily(id: unknown) {
+  if (typeof id !== 'string') return undefined
+  const normalized = id.trim()
+  if (!normalized) return undefined
+  return modelFamilies.find(family => family.id === normalized)
+}
+
+export const publicHomeFaqs = [
+  {
+    question: '如何选择模型和分组？',
+    answer: '先按用途选择模型，再比较支持该模型的分组、计费方式和上下文限制。创建密钥时，选择可用的分组。',
+  },
+  {
+    question: '调用费用如何计算？',
+    answer: '文本模型通常按输入和输出 Token 计费。图片、视频和工具可能按张、秒或次计费。实际费用取决于分组倍率、缓存和适用的价格档位。',
+  },
+  {
+    question: '连接失败怎么办？',
+    answer: '先核对所选协议的接口地址、密钥和模型 ID，再确认密钥所属分组支持该模型。可在使用记录中查看请求结果。',
+  },
+]
+
 export function publicHomepage(siteName: string) {
   return {
     title: siteName + '｜AI API 聚合平台与模型目录',
     heading: '一个入口，接入多种 AI 模型',
     description: '在' + siteName + '查看 GPT、Claude、Gemini、Grok、DeepSeek、通义千问、GLM、Kimi、MiniMax 等模型和计费说明，按指南接入 Codex、Claude Code 和 Gemini CLI。',
     intro: siteName + '是面向开发者的 AI API 聚合平台。文本和编程模型涵盖 GPT、Claude、Gemini、Grok、DeepSeek、通义千问、GLM、Kimi、MiniMax、豆包 Seed、小米 MiMo、腾讯混元、LongCat 和 Composer。图片和视频可在目录里查看 GPT Image、Gemini 图像模型和 Grok Imagine。DeepSeek 还提供搜索、网页读取、OCR、语音识别和语音合成接口。',
+    faqs: publicHomeFaqs,
   }
 }
 
@@ -37,6 +60,15 @@ export const plazaSeo = {
   heading: 'AI 模型目录与价格',
   description: '查看当前公开的模型 ID、分组和计费说明。按系列查找文本、编程、图像、视频模型和工具接口。',
   intro: '这里列出公开模型广场的全部条目。找到模型后可复制完整 ID，查看适用分组和计费单位。模型价格随分组、时段和计费方式而变化，调用前请核对页面展示。',
+}
+
+export function plazaFamilySeo(familyName: string, siteName: string) {
+  const heading = `${familyName} 模型目录与价格`
+  return {
+    heading,
+    title: `${heading} - ${siteName}`,
+    description: `在${siteName}查看 ${familyName} 的公开模型 ID、适用分组、计费倍率与接入说明，按需复制精确模型名称。`,
+  }
 }
 
 export const docsSeo: Record<string, { title: string; description: string }> = {

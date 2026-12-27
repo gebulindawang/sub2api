@@ -30,16 +30,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { modelFamilies, modelFamilyId, plazaSeo } from '@/data/publicSeo'
+import { findModelFamily, modelFamilies, modelFamilyId, plazaFamilySeo, plazaSeo } from '@/data/publicSeo'
 import '@/styles/console-signal.css'
 import '@/styles/console-studio.css'
 const AppLayout = defineAsyncComponent(() => import('@/components/layout/AppLayout.vue'))
 import PlazaNavBar from '@/components/modelPlaza/PlazaNavBar.vue'
 import ModelPlazaContent from '@/components/modelPlaza/ModelPlazaContent.vue'
 import { getModelPlaza, type ModelPlazaResponse } from '@/api/modelPlaza'
+import { applyRouteSeoMeta, resolveSeoImageUrl } from '@/router/seo'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useClipboard } from '@/composables/useClipboard'
@@ -56,7 +57,8 @@ const isEmbedded = computed(() => route.query.embedded === '1' && authStore.isAu
 const data = ref<ModelPlazaResponse | null>(null)
 const loading = ref(true)
 const loadFailed = ref(false)
-const family = computed(() => appStore.isSubsite ? undefined : modelFamilies.find(item => item.id === route.query.family))
+const rawFamilyParam = computed(() => (typeof route.query.family === 'string' ? route.query.family.trim() : ''))
+const family = computed(() => (appStore.isSubsite ? undefined : findModelFamily(rawFamilyParam.value)))
 const familyLinks = computed(() => {
   const present = new Set(data.value?.groups.flatMap(group => group.models.map(model => modelFamilyId(model.name))))
   return modelFamilies.filter(item => present.has(item.id))
@@ -71,6 +73,81 @@ const filteredData = computed(() => {
 const showSeoCopy = computed(() => !appStore.isSubsite && !appStore.cachedPublicSettings?.model_plaza_require_auth && locale.value.startsWith('zh'))
 const pageTitle = computed(() => family.value ? family.value.name + ' · ' + t('modelPlaza.title') : showSeoCopy.value ? plazaSeo.heading : undefined)
 const pageIntro = computed(() => showSeoCopy.value ? plazaSeo.intro : undefined)
+const siteName = computed(() => {
+  const resolved =
+    appStore.effectiveSiteName ||
+    (!appStore.isSubsite && authStore.isSubsiteUser ? authStore.user?.tenant_profile?.site_name || '' : '') ||
+    appStore.siteName
+  return resolved.trim() || 'AI API Gateway'
+})
+const siteLogo = computed(() =>
+  appStore.effectiveSiteLogo ||
+  (!appStore.isSubsite && authStore.isSubsiteUser ? authStore.user?.tenant_profile?.site_logo || '' : '') ||
+  appStore.cachedPublicSettings?.site_logo ||
+  appStore.siteLogo ||
+  ''
+)
+const isPrivatePlaza = computed(() =>
+  route.query.embedded === '1' ||
+  appStore.cachedPublicSettings?.model_plaza_require_auth === true ||
+  appStore.cachedPublicSettings?.backend_mode_enabled === true
+)
+const hasEmptyResolvedFamily = computed(() =>
+  Boolean(family.value && !loading.value && data.value && filteredData.value && filteredData.value.groups.length === 0)
+)
+
+watch(
+  [family, rawFamilyParam, isPrivatePlaza, hasEmptyResolvedFamily, showSeoCopy, siteName, siteLogo, () => appStore.isSubsite],
+  () => {
+    if (typeof document === 'undefined') return
+    const brand = siteName.value
+    const imageUrl = resolveSeoImageUrl(siteLogo.value)
+    const defaultDesc = showSeoCopy.value
+      ? plazaSeo.description
+      : `浏览 ${brand} 模型广场：按平台与分组实时查看在线大语言模型、多模态与工具模型清单、上下文窗口及折后计费倍率，一键复制精确模型 ID。`
+
+    if (isPrivatePlaza.value) {
+      const title = `${t('modelPlaza.title')} - ${brand}`
+      document.title = title
+      applyRouteSeoMeta({ title, description: defaultDesc, indexable: false, siteName: brand })
+      return
+    }
+
+    if (rawFamilyParam.value) {
+      if (!family.value || hasEmptyResolvedFamily.value) {
+        const title = `${t('modelPlaza.title')} - ${brand}`
+        document.title = title
+        applyRouteSeoMeta({ title, description: defaultDesc, indexable: false, siteName: brand })
+        return
+      }
+      const familyMeta = plazaFamilySeo(family.value.name, brand)
+      document.title = familyMeta.title
+      applyRouteSeoMeta({
+        title: familyMeta.title,
+        description: familyMeta.description,
+        canonicalPath: `/model-plaza?family=${encodeURIComponent(family.value.id)}`,
+        indexable: true,
+        siteName: brand,
+        ogType: 'website',
+        imageUrl,
+      })
+      return
+    }
+
+    const title = showSeoCopy.value ? `${plazaSeo.title} - ${brand}` : `${t('modelPlaza.title')} - ${brand}`
+    document.title = title
+    applyRouteSeoMeta({
+      title,
+      description: defaultDesc,
+      canonicalPath: '/model-plaza',
+      indexable: true,
+      siteName: brand,
+      ogType: 'website',
+      imageUrl,
+    })
+  },
+  { immediate: true }
+)
 
 onMounted(async () => {
   // 独立形态导航条需要站点名/Logo;有 __APP_CONFIG__ 注入时同步命中缓存。

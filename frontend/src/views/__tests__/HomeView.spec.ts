@@ -380,7 +380,7 @@ describe('HomeView model discovery', () => {
     expect(hrefs(wrapper)).toContain('/model-plaza?q=claude-a')
   })
 
-  it('uses the signed-in group rate for unit-priced tools', async () => {
+  it('shows official unit price and signed-in lowest group multiplier for unit-priced tools', async () => {
     const data = plazaResponse()
     const group = data.groups[0]
     group.user_rate_multiplier = 0.5
@@ -393,7 +393,265 @@ describe('HomeView model discovery', () => {
     authStore.isAuthenticated = true
     const wrapper = await mountHome({ model_plaza_enabled: true })
     await wrapper.get('.filters button:last-child').trigger('click')
-    expect(byTestId(wrapper, 'home-pricing-preview').text()).toContain('$0.02 home.landing.perUnitRequest')
+    const previewText = byTestId(wrapper, 'home-pricing-preview').text()
+    expect(previewText).toContain('$0.04 home.landing.perUnitRequest')
+    expect(previewText).toContain('0.5x')
+  })
+
+  it('shows up to 10 latest models with official prices, lowest group multiplier, and expand-more plaza link', async () => {
+    const baseGroup = {
+      description: '',
+      subscription_type: 'standard',
+      peak_rate_enabled: false,
+      peak_start: '',
+      peak_end: '',
+      peak_rate_multiplier: 1,
+      is_exclusive: false,
+      image_rate_independent: false,
+      image_rate_multiplier: 1,
+      long_context_pricing_enabled: false,
+    }
+    const makeModel = (name: string, platform: string, release_date: string, input: number, output: number) => ({
+      name,
+      platform,
+      release_date,
+      pricing: {
+        billing_mode: 'token',
+        input_price: input,
+        output_price: output,
+        cache_write_price: null,
+        cache_read_price: null,
+        image_input_price: null,
+        image_output_price: null,
+        per_request_price: null,
+        intervals: [],
+      },
+      official_pricing: {
+        input_price: input,
+        output_price: output,
+        cache_write_price: null,
+        cache_read_price: null,
+      },
+    })
+
+    plazaApi.getModelPlaza.mockResolvedValue({
+      description: '',
+      groups: [
+        {
+          ...baseGroup,
+          id: 1,
+          name: 'HighRate',
+          platform: 'openai',
+          rate_multiplier: 0.5,
+          models: [
+            makeModel('gpt-old-1', 'openai', '2025-01-01', 0.000001, 0.000002),
+            makeModel('gpt-old-2', 'openai', '2025-02-01', 0.000001, 0.000002),
+            makeModel('gpt-6.3-astra', 'openai', '2026-12-11', 0.000008, 0.00004),
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 2,
+          name: 'LowRate',
+          platform: 'openai',
+          rate_multiplier: 0.03,
+          models: [
+            makeModel('gpt-6.3-astra', 'openai', '2026-12-11', 0.000008, 0.00004),
+            makeModel('gpt-6.2-astra', 'openai', '2026-11-17', 0.000008, 0.00004),
+            makeModel('gpt-6.2-sol', 'openai', '2026-11-16', 0.000002, 0.00001),
+            makeModel('gpt-6.1-terra', 'openai', '2026-10-26', 0.000001, 0.000005),
+            makeModel('gpt-6.1-sol', 'openai', '2026-09-29', 0.000002, 0.00001),
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 3,
+          name: 'Anthropic',
+          platform: 'anthropic',
+          rate_multiplier: 0.05,
+          models: [
+            makeModel('claude-sonnet-5-6', 'anthropic', '2026-12-21', 0.000002, 0.00001),
+            makeModel('claude-opus-5-6', 'anthropic', '2026-12-21', 0.000004, 0.00002),
+            makeModel('claude-fable-5-2', 'anthropic', '2026-11-09', 0.000008, 0.00004),
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 4,
+          name: 'Gemini',
+          platform: 'gemini',
+          rate_multiplier: 0.25,
+          models: [
+            makeModel('gemini-helium', 'gemini', '2026-12-18', 0.0000015, 0.0000075),
+            makeModel('gemini-4-neon', 'gemini', '2026-11-18', 0.000003, 0.000015),
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 5,
+          name: 'DeepSeek',
+          platform: 'deepseek',
+          rate_multiplier: 0.1,
+          models: [
+            makeModel('deepseek-v4.1-flash-1214', 'deepseek', '2026-12-14', 0.000002, 0.000008),
+            makeModel('deepseek-v4.1-flash-1214-abliterated', 'deepseek', '2026-12-17', 0.000002, 0.000008),
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 6,
+          name: 'Grok',
+          platform: 'grok',
+          rate_multiplier: 0.05,
+          models: [
+            makeModel('grok-4.7', 'grok', '2026-09-21', 0.000002, 0.000006),
+          ],
+        },
+      ],
+    } as ModelPlazaResponse)
+
+    const wrapper = await mountHome({ model_plaza_enabled: true })
+    const preview = byTestId(wrapper, 'home-pricing-preview')
+    const rows = preview.findAll('.model-row')
+    expect(rows).toHaveLength(10)
+
+    const rowNames = rows.map(row => row.get('.model-name').text())
+    expect(rowNames[0]).toBe('claude-sonnet-5-6')
+    expect(rowNames).toContain('gpt-6.3-astra')
+    expect(rowNames).toContain('gemini-helium')
+    expect(rowNames).toContain('deepseek-v4.1-flash-1214')
+    expect(rowNames).toContain('grok-4.7')
+    expect(rowNames).not.toContain('gpt-old-1')
+    expect(rowNames).not.toContain('deepseek-v4.1-flash-1214-abliterated')
+
+    const astraRow = rows.find(row => row.get('.model-name').text() === 'gpt-6.3-astra')!
+    expect(astraRow.text()).toContain('$8.00')
+    expect(astraRow.text()).toContain('$40.00')
+    expect(astraRow.get('[data-testid="home-model-rate"]').text()).toBe('0.03x')
+
+    const moreLink = byTestId(wrapper, 'home-models-more')
+    expect(moreLink.attributes('href')).toBe('/model-plaza')
+    expect(moreLink.text()).toContain('home.landing.expandMoreModels')
+  })
+
+  it('displays per-call image pricing, image output fallback, mixed headers, and independent image rates', async () => {
+    const baseGroup = {
+      description: '',
+      subscription_type: 'standard',
+      rate_multiplier: 1,
+      peak_rate_enabled: false,
+      peak_start: '',
+      peak_end: '',
+      peak_rate_multiplier: 1,
+      is_exclusive: false,
+      image_rate_independent: false,
+      image_rate_multiplier: 1,
+      long_context_pricing_enabled: false,
+    }
+    plazaApi.getModelPlaza.mockResolvedValue({
+      description: '',
+      groups: [
+        {
+          ...baseGroup,
+          id: 1,
+          name: 'Gemini Image',
+          platform: 'gemini',
+          rate_multiplier: 1,
+          image_rate_independent: true,
+          image_rate_multiplier: 0.25,
+          models: [
+            {
+              name: 'gemini-3-pro-image-preview',
+              platform: 'gemini',
+              output_modalities: ['image'],
+              pricing: {
+                billing_mode: 'token',
+                input_price: 2e-6,
+                output_price: 1.2e-5,
+                image_output_price: 0.00012,
+                per_request_price: 0.134,
+              },
+              official_pricing: {
+                input_price: 2e-6,
+                output_price: 1.2e-5,
+                cache_write_price: null,
+                cache_read_price: null,
+              },
+            },
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 2,
+          name: 'Grok Image',
+          platform: 'grok',
+          rate_multiplier: 0.15,
+          models: [
+            {
+              name: 'grok-imagine-image-2.0',
+              platform: 'grok',
+              output_modalities: ['image'],
+              pricing: {
+                billing_mode: 'image',
+                intervals: [
+                  { tier_label: '1K', per_request_price: 0.06, sort_order: 0 },
+                  { tier_label: '2K', per_request_price: 0.08, sort_order: 1 },
+                ],
+              },
+              official_pricing: null,
+            },
+          ],
+        },
+        {
+          ...baseGroup,
+          id: 3,
+          name: 'OpenAI Image',
+          platform: 'openai',
+          rate_multiplier: 0.03,
+          models: [
+            {
+              name: 'gpt-image-2.6-flare',
+              platform: 'openai',
+              output_modalities: ['image'],
+              pricing: {
+                billing_mode: 'token',
+                input_price: 5e-6,
+                output_price: null,
+                image_output_price: 3e-5,
+                per_request_price: null,
+              },
+              official_pricing: {
+                input_price: 5e-6,
+                output_price: null,
+                cache_write_price: null,
+                cache_read_price: null,
+              },
+            },
+          ],
+        },
+      ],
+    } as ModelPlazaResponse)
+
+    const wrapper = await mountHome({ model_plaza_enabled: true })
+    const preview = byTestId(wrapper, 'home-pricing-preview')
+    expect(preview.get('.columns').text()).toContain('home.landing.officialInputOrUnit')
+    expect(preview.get('.footnote').text()).toBe('home.landing.mixedPriceNote')
+
+    const rows = preview.findAll('.model-row')
+    const geminiRow = rows.find(row => row.get('.model-name').text() === 'gemini-3-pro-image-preview')!
+    expect(geminiRow.text()).toContain('$0.134')
+    expect(geminiRow.text()).toContain('home.landing.perUnitRequest')
+    expect(geminiRow.get('[data-testid="home-model-rate"]').text()).toBe('0.25x')
+
+    const grokRow = rows.find(row => row.get('.model-name').text() === 'grok-imagine-image-2.0')!
+    expect(grokRow.text()).toContain('$0.06')
+    expect(grokRow.text()).toContain('home.landing.perUnitRequest')
+    expect(grokRow.get('[data-testid="home-model-rate"]').text()).toBe('0.15x')
+
+    const gptRow = rows.find(row => row.get('.model-name').text() === 'gpt-image-2.6-flare')!
+    expect(gptRow.text()).toContain('$5.00')
+    expect(gptRow.text()).toContain('$30.00')
+    expect(gptRow.get('[data-testid="home-model-rate"]').text()).toBe('0.03x')
   })
 
   it('retries the price request after a failure without inventing prices', async () => {

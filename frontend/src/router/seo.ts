@@ -1,4 +1,5 @@
 import type { RouteLocationNormalizedLoaded } from 'vue-router'
+import { findModelFamily, plazaFamilySeo, plazaSeo, publicHomepage } from '@/data/publicSeo'
 
 export interface RouteSeoMetaOptions {
   title?: string
@@ -7,6 +8,14 @@ export interface RouteSeoMetaOptions {
   indexable: boolean
   siteName?: string
   ogType?: 'website' | 'article'
+  imageUrl?: string
+}
+
+export interface SyncRouteSeoOptions {
+  isSubsite?: boolean
+  siteLogo?: string
+  locale?: string
+  plazaRequiresAuth?: boolean
 }
 
 const DEFAULT_SITE_NAME = 'AI API Gateway'
@@ -52,6 +61,26 @@ function resolveBrowserOrigin(): string {
   const origin = window.location.origin.trim()
   if (!origin || origin === 'null') return ''
   return origin.replace(/\/+$/, '')
+}
+
+export function resolveSeoImageUrl(siteLogo?: string): string {
+  const trimmed = typeof siteLogo === 'string' ? siteLogo.trim() : ''
+  if (!trimmed) return ''
+  const lower = trimmed.toLowerCase()
+  const origin = resolveBrowserOrigin()
+  if (lower.startsWith('data:')) {
+    if (origin && !lower.startsWith('data:image/svg+xml')) {
+      return `${origin}/site-logo`
+    }
+    return ''
+  }
+  if (trimmed.startsWith('/')) {
+    return origin ? `${origin}${trimmed}` : ''
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed
+  }
+  return ''
 }
 
 function hasCJK(value: string): boolean {
@@ -111,15 +140,24 @@ export function applyRouteSeoMeta(options: RouteSeoMetaOptions): void {
     upsertMetaTag('property', 'og:title', title)
     upsertMetaTag('property', 'og:description', description)
     upsertMetaTag('property', 'og:url', canonicalUrl)
+    const imageUrl = (options.imageUrl ?? '').trim()
+    if (imageUrl) {
+      upsertMetaTag('property', 'og:image', imageUrl)
+    }
     upsertMetaTag('name', 'twitter:card', 'summary')
     upsertMetaTag('name', 'twitter:title', title)
     upsertMetaTag('name', 'twitter:description', description)
+    if (imageUrl) {
+      upsertMetaTag('name', 'twitter:image', imageUrl)
+    }
   } else {
     upsertMetaTag('property', 'og:title', '')
     upsertMetaTag('property', 'og:description', '')
     upsertMetaTag('property', 'og:url', '')
+    upsertMetaTag('property', 'og:image', '')
     upsertMetaTag('name', 'twitter:title', '')
     upsertMetaTag('name', 'twitter:description', '')
+    upsertMetaTag('name', 'twitter:image', '')
   }
 }
 
@@ -128,10 +166,14 @@ export function syncRouteSeo(
   siteName: string | undefined,
   siteSubtitle: string | undefined,
   resolvedTitle: string,
+  options?: SyncRouteSeoOptions,
 ): void {
   if (typeof document === 'undefined' || !document.head) return
 
   const brand = normalizeSiteName(siteName)
+  const isSubsite = Boolean(options?.isSubsite)
+  const isZh = !options?.locale || options.locale.startsWith('zh')
+  const imageUrl = resolveSeoImageUrl(options?.siteLogo)
   const rawPath = typeof route.path === 'string' && route.path.trim() ? route.path.trim() : ''
   const path = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath
 
@@ -150,9 +192,11 @@ export function syncRouteSeo(
 
   if (path === '/' || path === '/home') {
     const sub = typeof siteSubtitle === 'string' ? siteSubtitle.trim() : ''
-    const desc = sub.length >= 24 && sub.length <= 90
-      ? `${brand}（${sub}）——多模型统一 AI API 网关，兼容 OpenAI、Anthropic 与 Gemini 协议，支持高速流式输出、模型广场比价与开发者文档一站式接入。`
-      : `${brand} 提供多模型统一 AI API 网关服务，原生兼容 OpenAI Chat/Responses、Anthropic Messages 与 Gemini 协议，配备完整开发文档、模型广场与透明 Token 计费。`
+    const desc = !isSubsite && isZh
+      ? publicHomepage(brand).description
+      : sub.length >= 24 && sub.length <= 90
+        ? `${brand}（${sub}）——多模型统一 AI API 网关，兼容 OpenAI、Anthropic 与 Gemini 协议，支持高速流式输出、模型广场比价与开发者文档一站式接入。`
+        : `${brand} 提供多模型统一 AI API 网关服务，原生兼容 OpenAI Chat/Responses、Anthropic Messages 与 Gemini 协议，配备完整开发文档、模型广场与透明 Token 计费。`
     applyRouteSeoMeta({
       title: resolvedTitle,
       description: desc,
@@ -160,18 +204,57 @@ export function syncRouteSeo(
       indexable: true,
       siteName: brand,
       ogType: 'website',
+      imageUrl,
     })
     return
   }
 
   if (path === '/model-plaza') {
+    const isEmbedded = route.query?.embedded === '1'
+    if (isEmbedded || options?.plazaRequiresAuth) {
+      applyRouteSeoMeta({
+        title: resolvedTitle,
+        description: `浏览 ${brand} 模型广场：按平台与分组实时查看在线大语言模型、多模态与工具模型清单、上下文窗口及折后计费倍率，一键复制精确模型 ID。`,
+        indexable: false,
+        siteName: brand,
+      })
+      return
+    }
+    const rawFamily = typeof route.query?.family === 'string' ? route.query.family.trim() : ''
+    if (rawFamily) {
+      const matched = isSubsite ? undefined : findModelFamily(rawFamily)
+      if (!matched) {
+        applyRouteSeoMeta({
+          title: resolvedTitle,
+          description: `浏览 ${brand} 模型广场：按平台与分组实时查看在线大语言模型、多模态与工具模型清单、上下文窗口及折后计费倍率，一键复制精确模型 ID。`,
+          indexable: false,
+          siteName: brand,
+        })
+        return
+      }
+      const familyMeta = plazaFamilySeo(matched.name, brand)
+      applyRouteSeoMeta({
+        title: familyMeta.title,
+        description: familyMeta.description,
+        canonicalPath: `/model-plaza?family=${encodeURIComponent(matched.id)}`,
+        indexable: true,
+        siteName: brand,
+        ogType: 'website',
+        imageUrl,
+      })
+      return
+    }
+    const plazaDesc = !isSubsite && isZh
+      ? plazaSeo.description
+      : `浏览 ${brand} 模型广场：按平台与分组实时查看在线大语言模型、多模态与工具模型清单、上下文窗口及折后计费倍率，一键复制精确模型 ID。`
     applyRouteSeoMeta({
       title: resolvedTitle,
-      description: `浏览 ${brand} 模型广场：按平台与分组实时查看在线大语言模型、多模态与工具模型清单、上下文窗口及折后计费倍率，一键复制精确模型 ID。`,
+      description: plazaDesc,
       canonicalPath: '/model-plaza',
       indexable: true,
       siteName: brand,
       ogType: 'website',
+      imageUrl,
     })
     return
   }
@@ -184,6 +267,7 @@ export function syncRouteSeo(
       indexable: true,
       siteName: brand,
       ogType: 'website',
+      imageUrl,
     })
     return
   }

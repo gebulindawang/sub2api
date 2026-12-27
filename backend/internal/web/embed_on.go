@@ -385,7 +385,7 @@ func (s *FrontendServer) writeIndexHTML(c *gin.Context, content []byte, site seo
 			page.Robots = "noindex, nofollow"
 			page.Canonical = ""
 		}
-		content = renderPublicSEO(replaceNoncePlaceholder(content, nonce), page)
+		content = replaceNoncePlaceholder(renderPublicSEO(content, page), nonce)
 	}
 	if c.GetBool(siteNoIndexKey) {
 		content = bytes.Replace(content, []byte("<head>"), []byte(`<head data-site-noindex>`), 1)

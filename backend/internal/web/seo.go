@@ -700,7 +700,8 @@ func applyRouteSEO(html []byte, spec routeSEO, site seoSiteMeta, canonicalOrigin
 			_, _ = headTags.WriteString(htmlpkg.EscapeString(canonicalURL))
 			_, _ = headTags.WriteString("\" />")
 		}
-		if logoURL := resolveOGImageURL(site.SiteLogo, canonicalOrigin); logoURL != "" {
+		logoURL := resolveOGImageURL(site.SiteLogo, canonicalOrigin)
+		if logoURL != "" {
 			_, _ = headTags.WriteString("\n    <meta property=\"og:image\" content=\"")
 			_, _ = headTags.WriteString(htmlpkg.EscapeString(logoURL))
 			_, _ = headTags.WriteString("\" />")
@@ -712,6 +713,11 @@ func applyRouteSEO(html []byte, spec routeSEO, site seoSiteMeta, canonicalOrigin
 		_, _ = headTags.WriteString("\n    <meta name=\"twitter:description\" content=\"")
 		_, _ = headTags.WriteString(htmlpkg.EscapeString(spec.Description))
 		_, _ = headTags.WriteString("\" />")
+		if logoURL != "" {
+			_, _ = headTags.WriteString("\n    <meta name=\"twitter:image\" content=\"")
+			_, _ = headTags.WriteString(htmlpkg.EscapeString(logoURL))
+			_, _ = headTags.WriteString("\" />")
+		}
 
 		if ldJSON := buildStructuredDataJSON(spec, site, canonicalOrigin, canonicalURL); len(ldJSON) > 0 {
 			_, _ = headTags.WriteString("\n    <script type=\"application/ld+json\" nonce=\"")

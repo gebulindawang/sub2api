@@ -659,13 +659,41 @@ async function loadPlaza() {
   }
 }
 
-const exampleModelId = computed(() => {
+const SECONDARY_EXAMPLE_MODEL_RE = /(?:^|[-/_])(abliterated|thinking|exact|1k|eco|santa|ultrafast|build-fast)(?:$|[-/_])/i
+
+function pickLatestExampleModel(targetPlatform?: string): string {
+  let bestName = ''
+  let bestSecondary = true
+  let bestDate = ''
+  let bestHasPrice = false
   for (const group of plaza.value?.groups ?? []) {
-    const model = group.models.find(item => !item.pricing || item.pricing.billing_mode === 'token')
-    if (model?.name) return model.name
+    for (const model of group.models ?? []) {
+      if (!model.name) continue
+      if (model.pricing && model.pricing.billing_mode !== 'token') continue
+      const platform = (model.platform || group.platform || '').toLowerCase()
+      if (targetPlatform && platform !== targetPlatform) continue
+      const secondary = SECONDARY_EXAMPLE_MODEL_RE.test(model.name)
+      const date = model.release_date ?? ''
+      const hasPrice = Boolean(
+        model.official_pricing?.input_price != null ||
+        model.pricing?.input_price != null,
+      )
+      const better = !bestName
+        || (secondary !== bestSecondary && !secondary)
+        || (secondary === bestSecondary && date !== bestDate && date > bestDate)
+        || (secondary === bestSecondary && date === bestDate && hasPrice && !bestHasPrice)
+      if (better) {
+        bestName = model.name
+        bestSecondary = secondary
+        bestDate = date
+        bestHasPrice = hasPrice
+      }
+    }
   }
-  return 'YOUR_MODEL_ID'
-})
+  return bestName || 'YOUR_MODEL_ID'
+}
+
+const exampleModelId = computed(() => pickLatestExampleModel())
 
 type CodeProtocol = 'openai' | 'anthropic' | 'gemini'
 type CodeLanguage = 'curl' | 'python' | 'javascript'
@@ -692,13 +720,7 @@ const sdkBaseUrl = computed(() => {
 const activeProtocolModelId = computed(() => {
   const protocol = activeCodeProtocol.value
   if (protocol === 'openai') return exampleModelId.value
-  for (const group of plaza.value?.groups ?? []) {
-    for (const model of group.models ?? []) {
-      const platform = (model.platform || group.platform || '').toLowerCase()
-      if (platform === protocol && model.name) return model.name
-    }
-  }
-  return 'YOUR_MODEL_ID'
+  return pickLatestExampleModel(protocol)
 })
 
 const activeProtocolPath = computed(() => {

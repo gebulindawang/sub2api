@@ -1629,3 +1629,52 @@ func TestModelPlazaService_DomesticCNYDirectPricingCurrency(t *testing.T) {
 		require.Equal(t, PricingCurrencyUSD, toolModel.OfficialPricing.PricingCurrency, "tool %q official ref must stay USD", toolLabel)
 	}
 }
+
+func TestListGroups_ImageModelsExposePerImagePricing(t *testing.T) {
+	catalog := newStubPricingServiceFromJSON(t, `{
+		"gemini-3-pro-image-preview": {
+			"mode": "image_generation",
+			"input_cost_per_token": 2e-6,
+			"output_cost_per_token": 1.2e-5,
+			"output_cost_per_image": 0.134
+		}
+	}`)
+	groups := []Group{
+		{ID: 10, Name: "gemini", Platform: PlatformGemini, RateMultiplier: 1},
+		{ID: 20, Name: "grok", Platform: PlatformGrok, RateMultiplier: 0.15},
+	}
+	svc := newPlazaServiceWithBilling(nil, groups, map[int64]string{
+		10: PlatformGemini,
+		20: PlatformGrok,
+	}, catalog)
+	svc.SetListedModelCatalog(&stubPlazaAccountListedCatalog{
+		modelsByGroup: map[string][]string{
+			"10:gemini": {"gemini-3-pro-image-preview"},
+			"20:grok":   {"grok-imagine-image", "grok-imagine-image-2.0", "grok-imagine-image-quality"},
+		},
+	})
+
+	byID := plazaGroupsByID(t, svc)
+
+	geminiModel := plazaModelsByName(byID[10].Models)["gemini-3-pro-image-preview"]
+	require.NotNil(t, geminiModel.Pricing)
+	require.Equal(t, BillingModeImage, geminiModel.Pricing.BillingMode)
+	require.NotNil(t, geminiModel.Pricing.PerRequestPrice)
+	require.InDelta(t, 0.134, *geminiModel.Pricing.PerRequestPrice, 1e-12)
+	require.Nil(t, geminiModel.OfficialPricing)
+
+	grokModels := plazaModelsByName(byID[20].Models)
+	grok20 := grokModels["grok-imagine-image-2.0"]
+	require.NotNil(t, grok20.Pricing)
+	require.Equal(t, BillingModeImage, grok20.Pricing.BillingMode)
+	require.Len(t, grok20.Pricing.Intervals, 2)
+	require.Equal(t, ImageBillingSize1K, grok20.Pricing.Intervals[0].TierLabel)
+	require.InDelta(t, 0.06, *grok20.Pricing.Intervals[0].PerRequestPrice, 1e-12)
+	require.Equal(t, ImageBillingSize2K, grok20.Pricing.Intervals[1].TierLabel)
+	require.InDelta(t, 0.08, *grok20.Pricing.Intervals[1].PerRequestPrice, 1e-12)
+
+	grokBase := grokModels["grok-imagine-image"]
+	require.NotNil(t, grokBase.Pricing)
+	require.Equal(t, BillingModeImage, grokBase.Pricing.BillingMode)
+	require.InDelta(t, 0.02, *grokBase.Pricing.Intervals[0].PerRequestPrice, 1e-12)
+}

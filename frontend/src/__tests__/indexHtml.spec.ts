@@ -33,8 +33,10 @@ describe('index.html', () => {
     const headStyle = /<style>([\s\S]*?)<\/style>/.exec(html)?.[1] ?? ''
     const noscriptBlock = /<noscript>([\s\S]*?)<\/noscript>/.exec(html)?.[1] ?? ''
     expect(headStyle).toContain('.seo-boot-shell')
+    expect(headStyle).toContain('.public-seo-preview')
     expect(headStyle).toContain('clip-path: inset(50%)')
     expect(noscriptBlock).toContain('.seo-boot-shell')
+    expect(noscriptBlock).toContain('.public-seo-preview')
     expect(noscriptBlock).toContain('position: static')
   })
 

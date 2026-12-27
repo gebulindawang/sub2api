@@ -60,6 +60,7 @@ export function publicSeoManifest(recordsPath: string): Plugin {
         type: 'asset',
         fileName: 'public-seo.json',
         source: JSON.stringify({
+          generatedAt: new Date().toISOString().slice(0, 10),
           routes: routerPaths(readFileSync(recordsPath, 'utf8')),
           home: publicHomepage('{site}'),
           plaza: plazaSeo,

@@ -53,4 +53,69 @@ describe('router/seo', () => {
     expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
     expect(document.head.querySelector('link[rel="canonical"]')).toBeNull()
   })
+
+  it('preserves per-family canonical, title, description, and image tags on /model-plaza?family=*', () => {
+    syncRouteSeo(
+      { path: '/model-plaza', query: { family: 'claude' }, meta: { requiresAuth: false } },
+      'Acme Gateway',
+      '',
+      '模型广场 - Acme Gateway',
+      { isSubsite: false, locale: 'zh', siteLogo: 'data:image/png;base64,iVBORw0KGgo=' },
+    )
+
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('index, follow')
+    expect(document.head.querySelector('link[rel="canonical"]')?.getAttribute('href')).toBe(
+      `${window.location.origin}/model-plaza?family=claude`,
+    )
+    expect(document.head.querySelector('meta[property="og:title"]')?.getAttribute('content')).toBe(
+      'Claude 模型目录与价格 - Acme Gateway',
+    )
+    expect(document.head.querySelector('meta[name="description"]')?.getAttribute('content')).toContain('Claude')
+    expect(document.head.querySelector('meta[property="og:image"]')?.getAttribute('content')).toBe(
+      `${window.location.origin}/site-logo`,
+    )
+    expect(document.head.querySelector('meta[name="twitter:image"]')?.getAttribute('content')).toBe(
+      `${window.location.origin}/site-logo`,
+    )
+  })
+
+  it('marks unknown family, embedded plaza, and auth-required plaza as noindex', () => {
+    syncRouteSeo(
+      { path: '/model-plaza', query: { family: 'unknown-family' }, meta: { requiresAuth: false } },
+      'Acme Gateway',
+      '',
+      '模型广场 - Acme Gateway',
+    )
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
+    expect(document.head.querySelector('link[rel="canonical"]')).toBeNull()
+
+    syncRouteSeo(
+      { path: '/model-plaza', query: { embedded: '1' }, meta: { requiresAuth: false } },
+      'Acme Gateway',
+      '',
+      '模型广场 - Acme Gateway',
+    )
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
+
+    syncRouteSeo(
+      { path: '/model-plaza', query: {}, meta: { requiresAuth: false } },
+      'Acme Gateway',
+      '',
+      '模型广场 - Acme Gateway',
+      { plazaRequiresAuth: true },
+    )
+    expect(document.head.querySelector('meta[name="robots"]')?.getAttribute('content')).toBe('noindex, nofollow')
+  })
+
+  it('aligns main-site Chinese homepage description with publicHomepage copy', () => {
+    syncRouteSeo(
+      { path: '/', meta: { requiresAuth: false } },
+      '梦幻云',
+      '',
+      '梦幻云｜AI API 聚合平台与模型目录',
+      { isSubsite: false, locale: 'zh' },
+    )
+    const desc = document.head.querySelector('meta[name="description"]')?.getAttribute('content') ?? ''
+    expect(desc).toContain('在梦幻云查看 GPT、Claude、Gemini')
+  })
 })

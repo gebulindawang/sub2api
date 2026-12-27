@@ -7,22 +7,42 @@
         <div class="terminal"><Icon name="terminal" size="lg" /></div>
         <span>{{ t('home.landing.yourApp') }}</span>
       </div>
-      <div :key="active" class="inbound"></div>
+      <div class="inbound">
+        <span
+          v-for="packet in packets"
+          :key="packet.id"
+          class="inbound-pulse"
+          :style="pulseStyle(packet)"
+        ></span>
+      </div>
       <div class="gateway">
         <Icon v-if="subsite" name="globe" size="xl" />
         <img v-else src="@/assets/home/router.webp" alt="" loading="lazy" width="640" height="640" draggable="false" />
       </div>
       <div class="routes">
         <svg viewBox="0 0 300 180" preserveAspectRatio="none">
-          <path v-for="(path, index) in paths" :key="path" :class="{ lit: selected === index, failed: active === 'failover' && index === 1 }" :d="path" />
-          <path :key="active" class="pulse" :d="paths[selected]" pathLength="100" @animationiteration="handleRouteCycle" />
+          <path
+            v-for="(path, index) in paths"
+            :key="path"
+            :class="{ lit: isLit(index), failed: active === 'failover' && index === 1 }"
+            :d="path"
+          />
+          <path
+            v-for="packet in packets"
+            :key="packet.id"
+            class="pulse"
+            :d="paths[packet.target]"
+            pathLength="100"
+            :style="pulseStyle(packet)"
+            @animationend="handlePacketEnd(packet.id)"
+          />
         </svg>
       </div>
       <div class="groups">
         <span
           v-for="(id, index) in ['A', 'B', 'C']"
           :key="id"
-          :class="{ lit: selected === index, failed: active === 'failover' && index === 1 }"
+          :class="{ lit: isLit(index), failed: active === 'failover' && index === 1 }"
         >{{ t('home.landing.group', { id }) }}</span>
       </div>
     </div>
@@ -42,29 +62,121 @@ import Icon from '@/components/icons/Icon.vue'
 defineProps<{ subsite: boolean }>()
 const { t } = useI18n()
 const modes = ['smart', 'session', 'failover'] as const
-const active = ref<typeof modes[number]>('smart')
-const smartTarget = ref(0)
-const selected = computed(() => {
-  if (active.value === 'failover') return 2
-  if (active.value === 'session') return 1
-  return smartTarget.value
-})
+type RoutingMode = typeof modes[number]
+
+interface RoutingPacket {
+  id: number
+  target: number
+  duration: number
+  delay: number
+}
+
+const MIN_PACKETS = 1
+const MAX_PACKETS = 5
+const MODE_DURATION_RANGE: Record<RoutingMode, [number, number]> = {
+  smart: [1.3, 3.5],
+  session: [1.1, 2.8],
+  failover: [1.5, 3.6]
+}
+
 const paths = [
   'M0 90 C152 90 142 5 300 5',
   'M0 90 H300',
   'M0 90 C152 90 142 175 300 175'
 ]
 
-function selectMode(mode: typeof modes[number]) {
-  active.value = mode
-  if (mode === 'smart') {
-    smartTarget.value = 0
+const active = ref<RoutingMode>('smart')
+let nextPacketId = 1
+let smartBag: number[] = []
+let targetCount = randomInt(MIN_PACKETS, MAX_PACKETS)
+let completedInWave = 0
+
+function randomInt(min: number, max: number) {
+  return Math.floor(Math.random() * (max - min + 1)) + min
+}
+
+function randomFloat(min: number, max: number) {
+  return Number((min + Math.random() * (max - min)).toFixed(2))
+}
+
+function nextSmartTarget() {
+  if (smartBag.length === 0) {
+    smartBag = [0, 1, 2]
+    for (let i = smartBag.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[smartBag[i], smartBag[j]] = [smartBag[j], smartBag[i]]
+    }
+  }
+  return smartBag.pop() ?? 0
+}
+
+function pickTarget(mode: RoutingMode) {
+  if (mode === 'failover') return 2
+  if (mode === 'session') return 1
+  return nextSmartTarget()
+}
+
+function createPacket(mode: RoutingMode, maxDelay = 0): RoutingPacket {
+  const [minDuration, maxDuration] = MODE_DURATION_RANGE[mode]
+  return {
+    id: nextPacketId++,
+    target: pickTarget(mode),
+    duration: randomFloat(minDuration, maxDuration),
+    delay: maxDelay > 0 ? randomFloat(0, maxDelay) : 0
   }
 }
 
-function handleRouteCycle() {
-  if (active.value !== 'smart') return
-  smartTarget.value = (smartTarget.value + 1) % paths.length
+function buildBatch(mode: RoutingMode, count: number): RoutingPacket[] {
+  return Array.from({ length: count }, (_, index) =>
+    createPacket(mode, index === 0 ? 0 : 1.1)
+  )
+}
+
+const packets = ref<RoutingPacket[]>(buildBatch(active.value, targetCount))
+
+const litTargets = computed(() => {
+  if (active.value === 'failover') return new Set([2])
+  if (active.value === 'session') return new Set([1])
+  return new Set(packets.value.map(packet => packet.target))
+})
+
+function isLit(index: number) {
+  return litTargets.value.has(index)
+}
+
+function pulseStyle(packet: RoutingPacket) {
+  return {
+    '--pulse-duration': `${packet.duration}s`,
+    '--pulse-delay': `${packet.delay}s`
+  }
+}
+
+function selectMode(mode: RoutingMode) {
+  active.value = mode
+  smartBag = []
+  targetCount = randomInt(MIN_PACKETS, MAX_PACKETS)
+  completedInWave = 0
+  packets.value = buildBatch(mode, targetCount)
+}
+
+function handlePacketEnd(id: number) {
+  const remaining = packets.value.filter(packet => packet.id !== id)
+  if (remaining.length === packets.value.length) return
+
+  if (remaining.length < targetCount) {
+    completedInWave += 1
+    const waveGoal = targetCount === 1 ? 2 : targetCount
+    if (completedInWave >= waveGoal) {
+      targetCount = randomInt(MIN_PACKETS, MAX_PACKETS)
+      completedInWave = 0
+    }
+  }
+
+  const needed = Math.max(0, targetCount - remaining.length)
+  const spawned = Array.from({ length: needed }, (_, index) =>
+    createPacket(active.value, index === 0 ? 0.25 : 0.75)
+  )
+  packets.value = [...remaining, ...spawned]
 }
 </script>
 
@@ -96,15 +208,16 @@ function handleRouteCycle() {
 }
 .terminal :deep(svg) { width: 47%; height: auto; }
 .inbound { position: relative; height: 1px; background: linear-gradient(90deg, transparent, var(--home-accent)); }
-.inbound::after {
-  content: '';
+.inbound-pulse {
   position: absolute;
   top: -2px;
+  left: 0;
   width: 12%;
   height: 4px;
+  opacity: 0;
   background: linear-gradient(90deg, transparent, var(--home-accent), transparent);
   filter: drop-shadow(0 0 5px var(--home-accent));
-  animation: transmit 2.7s linear infinite;
+  animation: transmit var(--pulse-duration, 2.2s) linear var(--pulse-delay, 0s) 1 both;
 }
 .gateway { display: grid; place-items: center; aspect-ratio: 1; }
 .gateway img {
@@ -126,12 +239,11 @@ function handleRouteCycle() {
   stroke-width: 3px;
   stroke-dasharray: 6 94;
   stroke-linecap: round;
+  opacity: 0;
   filter: drop-shadow(0 0 5px var(--home-accent));
-  animation: route 2.7s linear infinite;
+  animation: route var(--pulse-duration, 2.2s) linear var(--pulse-delay, 0s) 1 both;
 }
-.routing:not([data-in-view]) .inbound::after, .routing:not([data-in-view]) .pulse { animation-play-state: paused; }
-.smart .pulse, .smart .inbound::after { animation-duration: 2.2s; }
-.session .pulse, .session .inbound::after { animation-duration: 1.6s; }
+.routing:not([data-in-view]) .inbound-pulse, .routing:not([data-in-view]) .pulse { animation-play-state: paused; }
 .session .lit { filter: drop-shadow(0 0 7px var(--home-accent)); }
 .groups { display: flex; flex-direction: column; justify-content: space-between; color: var(--home-muted); }
 .groups span { display: flex; align-items: center; gap: 16px; line-height: 10px; white-space: nowrap; transition: color .35s ease; }
@@ -160,6 +272,6 @@ function handleRouteCycle() {
   .modes { font-size: .85rem; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .inbound::after, .routes .pulse { animation: none; }
+  .inbound-pulse, .routes .pulse { animation: none; opacity: 0; }
 }
 </style>

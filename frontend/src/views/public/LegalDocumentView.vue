@@ -71,7 +71,7 @@ import { useI18n } from 'vue-i18n'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import AcquisitionPrivacyControl from '@/components/acquisition/AcquisitionPrivacyControl.vue'
 import { LEGAL_UPDATED_AT, interpolateLegalMarkdown, mergeLegalDocuments, resolveLegalDocumentId } from '@/legal/catalog'
-import { applyRouteSeoMeta, expandSeoDescription } from '@/router/seo'
+import { applyRouteSeoMeta, expandSeoDescription, resolveSeoImageUrl } from '@/router/seo'
 import { sanitizeMarkdownHtml } from '@/utils/sanitize'
 import { sanitizeUrl } from '@/utils/url'
 import { resolveSiteDisplayName } from '@/utils/siteBrand'
@@ -222,7 +222,7 @@ const renderedHtml = computed(() => {
   return sanitizeMarkdownHtml(html)
 })
 
-watch([currentDocument, activeId, siteName, isAdminComplianceDocument], () => {
+watch([currentDocument, activeId, siteName, siteLogo, isAdminComplianceDocument], () => {
   if (typeof document === 'undefined') return
   const docTitle = currentDocument.value?.title?.trim() || t('legal.notFound')
   const title = `${docTitle} - ${siteName.value}`
@@ -236,6 +236,7 @@ watch([currentDocument, activeId, siteName, isAdminComplianceDocument], () => {
     indexable,
     siteName: siteName.value,
     ogType: 'website',
+    imageUrl: resolveSeoImageUrl(siteLogo.value),
   })
 }, { immediate: true })
 

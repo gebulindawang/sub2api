@@ -5,6 +5,8 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
@@ -37,10 +40,26 @@ type publicSEO struct {
 	docs          map[string]seoDocument
 	models        PublicModelIDsProvider
 	modelRequests singleflight.Group
+	lastmodMu     sync.Mutex
+	catalogHashes map[string]string
+	catalogDates  map[string]string
+	nowFunc       func() time.Time
+}
+
+type seoFAQ struct {
+	Question string `json:"question"`
+	Answer   string `json:"answer"`
+}
+
+type seoHomeCopy struct {
+	seoCopy
+	FAQs []seoFAQ `json:"faqs"`
 }
 
 type seoManifest struct {
-	Home, Plaza seoCopy
+	GeneratedAt string `json:"generatedAt"`
+	Home        seoHomeCopy
+	Plaza       seoCopy
 	Families    []struct{ ID, Name, Pattern, Flags, Guide string }
 	DefaultDoc  string
 	Docs        []seoDocument
@@ -98,6 +117,7 @@ type seoFamily struct {
 }
 type seoSettings struct {
 	SiteName          string `json:"site_name"`
+	SiteLogo          string `json:"site_logo"`
 	APIBaseURL        string `json:"api_base_url"`
 	BackendMode       bool   `json:"backend_mode_enabled"`
 	ModelPlaza        bool   `json:"model_plaza_enabled"`
@@ -106,10 +126,13 @@ type seoSettings struct {
 }
 type seoPage struct {
 	seoCopy
-	Canonical, Site, Family, ModelGuide, Robots string
-	Sections                                    []seoSection
-	Catalog                                     []seoFamily
-	Links                                       []seoLink
+	Canonical, Site, Family, ModelGuide, Robots, OGType, ImageURL string
+	Sections                                                      []seoSection
+	Catalog                                                       []seoFamily
+	Links                                                         []seoLink
+	FAQs                                                          []seoFAQ
+	FamilySummary                                                 []string
+	StructuredData                                                []byte
 }
 type seoLink struct{ URL, Label string }
 
@@ -154,7 +177,15 @@ func (s *FrontendServer) ConfigurePublicSEO(rawOrigin string, models PublicModel
 	if err != nil {
 		return err
 	}
-	seo := &publicSEO{origin: "https://" + origin.Host, host: origin.Host, models: models, docs: make(map[string]seoDocument)}
+	seo := &publicSEO{
+		origin:        "https://" + origin.Host,
+		host:          origin.Host,
+		models:        models,
+		docs:          make(map[string]seoDocument),
+		catalogHashes: make(map[string]string),
+		catalogDates:  make(map[string]string),
+		nowFunc:       time.Now,
+	}
 	if err := json.Unmarshal(data, &seo.manifest); err != nil {
 		return err
 	}
@@ -286,6 +317,248 @@ func (seo *publicSEO) modelCatalog(ctx context.Context, familyID string) ([]seoF
 	return slices.DeleteFunc(families, func(f seoFamily) bool { return len(f.Models) == 0 || (familyID != "" && f.ID != familyID) }), nil
 }
 
+func (seo *publicSEO) now() time.Time {
+	if seo.nowFunc != nil {
+		return seo.nowFunc()
+	}
+	return time.Now()
+}
+
+func (seo *publicSEO) staticLastMod() string {
+	raw := strings.TrimSpace(seo.manifest.GeneratedAt)
+	if len(raw) != len("2006-01-02") {
+		return ""
+	}
+	if _, err := time.Parse("2006-01-02", raw); err != nil {
+		return ""
+	}
+	return raw
+}
+
+func (seo *publicSEO) catalogLastMod(key string, digest string) string {
+	baseDate := seo.staticLastMod()
+	seo.lastmodMu.Lock()
+	defer seo.lastmodMu.Unlock()
+	if seo.catalogHashes == nil {
+		seo.catalogHashes = make(map[string]string)
+	}
+	if seo.catalogDates == nil {
+		seo.catalogDates = make(map[string]string)
+	}
+	prevHash, seen := seo.catalogHashes[key]
+	if !seen {
+		seo.catalogHashes[key] = digest
+		seo.catalogDates[key] = baseDate
+		return baseDate
+	}
+	if prevHash != digest {
+		today := seo.now().UTC().Format("2006-01-02")
+		seo.catalogHashes[key] = digest
+		seo.catalogDates[key] = today
+		return today
+	}
+	return seo.catalogDates[key]
+}
+
+func hashCatalogFamilies(families []seoFamily) string {
+	h := sha256.New()
+	for _, family := range families {
+		_, _ = h.Write([]byte(family.ID))
+		_, _ = h.Write([]byte{0})
+		for _, model := range family.Models {
+			_, _ = h.Write([]byte(model))
+			_, _ = h.Write([]byte{0})
+		}
+		_, _ = h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashModelList(models []string) string {
+	h := sha256.New()
+	for _, model := range models {
+		_, _ = h.Write([]byte(model))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (seo *publicSEO) homeFamilySummary() []string {
+	names := make([]string, 0, len(seo.families))
+	for _, family := range seo.families {
+		if family.ID == "other" || strings.TrimSpace(family.Name) == "" {
+			continue
+		}
+		names = append(names, family.Name)
+	}
+	return names
+}
+
+func (seo *publicSEO) buildBreadcrumbList(items []seoLink) map[string]any {
+	elements := make([]map[string]any, 0, len(items))
+	for i, item := range items {
+		elements = append(elements, map[string]any{
+			"@type":    "ListItem",
+			"position": i + 1,
+			"name":     item.Label,
+			"item":     item.URL,
+		})
+	}
+	return map[string]any{
+		"@type":           "BreadcrumbList",
+		"itemListElement": elements,
+	}
+}
+
+func (seo *publicSEO) buildHomeStructuredData(page *seoPage) []byte {
+	graph := []any{
+		map[string]any{
+			"@type":       "WebSite",
+			"name":        page.Site,
+			"url":         seo.origin + "/",
+			"description": page.Description,
+			"inLanguage":  "zh-CN",
+		},
+		map[string]any{
+			"@type":               "SoftwareApplication",
+			"name":                page.Site,
+			"applicationCategory": "DeveloperApplication",
+			"operatingSystem":     "Web",
+			"url":                 seo.origin + "/",
+			"description":         page.Description,
+		},
+	}
+	if len(page.FAQs) > 0 {
+		entities := make([]map[string]any, 0, len(page.FAQs))
+		for _, faq := range page.FAQs {
+			if strings.TrimSpace(faq.Question) == "" || strings.TrimSpace(faq.Answer) == "" {
+				continue
+			}
+			entities = append(entities, map[string]any{
+				"@type": "Question",
+				"name":  faq.Question,
+				"acceptedAnswer": map[string]any{
+					"@type": "Answer",
+					"text":  faq.Answer,
+				},
+			})
+		}
+		if len(entities) > 0 {
+			graph = append(graph, map[string]any{
+				"@type":      "FAQPage",
+				"mainEntity": entities,
+			})
+		}
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"@context": "https://schema.org",
+		"@graph":   graph,
+	})
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+func (seo *publicSEO) buildDocsStructuredData(page *seoPage, docID string) []byte {
+	crumbs := []seoLink{
+		{URL: seo.origin + "/", Label: "首页"},
+		{URL: seo.origin + "/docs", Label: "API 文档"},
+	}
+	if docID != "" && docID != seo.manifest.DefaultDoc {
+		crumbs = append(crumbs, seoLink{URL: page.Canonical, Label: page.Heading})
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"@context": "https://schema.org",
+		"@graph": []any{
+			map[string]any{
+				"@type":       "TechArticle",
+				"headline":    page.Heading,
+				"name":        page.Title,
+				"description": page.Description,
+				"url":         page.Canonical,
+				"inLanguage":  "zh-CN",
+				"publisher": map[string]any{
+					"@type": "Organization",
+					"name":  page.Site,
+					"url":   seo.origin + "/",
+				},
+			},
+			seo.buildBreadcrumbList(crumbs),
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+func (seo *publicSEO) buildPlazaStructuredData(page *seoPage) []byte {
+	crumbs := []seoLink{
+		{URL: seo.origin + "/", Label: "首页"},
+		{URL: seo.origin + "/model-plaza", Label: "模型广场"},
+	}
+	var listElements []map[string]any
+	totalItems := 0
+	if page.Family != "" && len(page.Catalog) > 0 {
+		fam := page.Catalog[0]
+		crumbs = append(crumbs, seoLink{URL: page.Canonical, Label: fam.Name})
+		totalItems = len(fam.Models)
+		const maxListedModels = 50
+		limit := min(len(fam.Models), maxListedModels)
+		listElements = make([]map[string]any, 0, limit)
+		for i := 0; i < limit; i++ {
+			listElements = append(listElements, map[string]any{
+				"@type":    "ListItem",
+				"position": i + 1,
+				"name":     fam.Models[i],
+			})
+		}
+	} else {
+		totalItems = len(page.Catalog)
+		listElements = make([]map[string]any, 0, len(page.Catalog))
+		for i, fam := range page.Catalog {
+			listElements = append(listElements, map[string]any{
+				"@type":    "ListItem",
+				"position": i + 1,
+				"name":     fam.Name,
+				"url":      seo.origin + "/model-plaza?family=" + url.QueryEscape(fam.ID),
+			})
+		}
+	}
+	collection := map[string]any{
+		"@type":       "CollectionPage",
+		"name":        page.Title,
+		"description": page.Description,
+		"url":         page.Canonical,
+		"inLanguage":  "zh-CN",
+		"isPartOf": map[string]any{
+			"@type": "WebSite",
+			"name":  page.Site,
+			"url":   seo.origin + "/",
+		},
+	}
+	if totalItems > 0 {
+		collection["mainEntity"] = map[string]any{
+			"@type":           "ItemList",
+			"name":            page.Heading,
+			"numberOfItems":   totalItems,
+			"itemListElement": listElements,
+		}
+	}
+	encoded, err := json.Marshal(map[string]any{
+		"@context": "https://schema.org",
+		"@graph": []any{
+			collection,
+			seo.buildBreadcrumbList(crumbs),
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
 func (seo *publicSEO) pageLinks(plaza bool) []seoLink {
 	links := []seoLink{{"/docs?page=codex", "Codex 接入"}, {"/docs?page=claude-code", "Claude Code 接入"}, {"/docs?page=gemini", "Gemini API 接入"}, {"/docs?page=deepseek", "DeepSeek API 接入"}, {"/docs?page=pricing", "模型价格怎么算"}}
 	if plaza {
@@ -354,7 +627,12 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		return true
 	}
 	plaza := !cfg.BackendMode && cfg.ModelPlaza && !cfg.PlazaRequiresAuth
-	page := seoPage{Site: cfg.SiteName, Links: seo.pageLinks(plaza)}
+	page := seoPage{
+		Site:     cfg.SiteName,
+		Links:    seo.pageLinks(plaza),
+		OGType:   "website",
+		ImageURL: resolveOGImageURL(cfg.SiteLogo, seo.origin),
+	}
 	switch path {
 	case "":
 		if cfg.BackendMode {
@@ -364,14 +642,18 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		if strings.TrimSpace(cfg.CustomHome) != "" {
 			return false
 		}
-		page.seoCopy = seo.manifest.Home
+		page.seoCopy = seo.manifest.Home.seoCopy
 		page.Title = strings.ReplaceAll(page.Title, "{site}", cfg.SiteName)
 		page.Description = strings.ReplaceAll(page.Description, "{site}", cfg.SiteName)
 		page.Intro = strings.ReplaceAll(page.Intro, "{site}", cfg.SiteName)
 		page.Canonical = seo.origin + "/"
+		page.FAQs = seo.manifest.Home.FAQs
 		if !plaza {
 			page.Intro = cfg.SiteName + "是面向开发者的 AI API 聚合平台。选择适合客户端的 OpenAI、Anthropic 或 Gemini 协议，查看接入示例。"
+		} else {
+			page.FamilySummary = seo.homeFamilySummary()
 		}
+		page.StructuredData = seo.buildHomeStructuredData(&page)
 	case "/docs":
 		doc, canonical, exists := seo.documentPage(c.Request)
 		if !exists {
@@ -381,6 +663,7 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 		}
 		page.seoCopy = doc.seoCopy
 		page.Title += " - " + cfg.SiteName
+		page.OGType = "article"
 		if page.Intro == "" {
 			page.Intro = page.Description
 		}
@@ -409,12 +692,13 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 				page.ModelGuide = "deepseek"
 			}
 		}
+		page.StructuredData = seo.buildDocsStructuredData(&page, doc.ID)
 	case "/model-plaza":
 		if !plaza || c.Query("embedded") == "1" {
 			c.Header("X-Robots-Tag", "noindex, nofollow")
 			return false
 		}
-		family := c.Query("family")
+		family := strings.TrimSpace(c.Query("family"))
 		if family != "" && !slices.ContainsFunc(seo.families, func(item seoFamily) bool { return item.ID == family }) {
 			c.Header("X-Robots-Tag", "noindex, nofollow")
 			s.serveIndexHTMLPage(c, http.StatusNotFound, nil)
@@ -443,45 +727,59 @@ func (s *FrontendServer) servePublicSEO(c *gin.Context, seo *publicSEO) bool {
 			page.Canonical += "?family=" + url.QueryEscape(family)
 			page.Heading = page.Catalog[0].Name + " 模型目录与价格"
 			page.Title = page.Heading + " - " + cfg.SiteName
-			page.Description = "查看 " + page.Catalog[0].Name + " 的公开模型 ID、接入说明和计费方式。"
+			page.Description = "在" + cfg.SiteName + "查看 " + page.Catalog[0].Name + " 的公开模型 ID、适用分组、计费倍率与接入说明，按需复制精确模型名称。"
 		}
+		page.StructuredData = seo.buildPlazaStructuredData(&page)
 	}
 	s.serveIndexHTMLPage(c, http.StatusOK, &page)
 	return true
 }
 
 func (seo *publicSEO) serveSitemap(c *gin.Context, home, plaza bool) {
-	paths := make([]string, 0, len(seo.manifest.Docs)+len(seoLegalCatalog)+4)
+	type sitemapEntry struct {
+		path    string
+		lastmod string
+	}
+	staticMod := seo.staticLastMod()
+	entries := make([]sitemapEntry, 0, len(seo.manifest.Docs)+len(seoLegalCatalog)+len(seo.families)+4)
 	if home {
-		paths = append(paths, "/")
+		entries = append(entries, sitemapEntry{path: "/", lastmod: staticMod})
 	}
 	for _, doc := range seo.manifest.Docs {
 		if doc.ID == seo.manifest.DefaultDoc {
-			paths = append(paths, "/docs")
+			entries = append(entries, sitemapEntry{path: "/docs", lastmod: staticMod})
 			continue
 		}
-		paths = append(paths, "/docs?page="+url.QueryEscape(doc.ID))
+		entries = append(entries, sitemapEntry{path: "/docs?page=" + url.QueryEscape(doc.ID), lastmod: staticMod})
 	}
 	if plaza {
 		if families, err := seo.modelCatalog(c.Request.Context(), ""); err == nil && families != nil {
-			paths = append(paths, "/model-plaza")
+			plazaMod := seo.catalogLastMod("", hashCatalogFamilies(families))
+			entries = append(entries, sitemapEntry{path: "/model-plaza", lastmod: plazaMod})
 			for _, family := range families {
-				paths = append(paths, "/model-plaza?family="+url.QueryEscape(family.ID))
+				familyMod := seo.catalogLastMod("family:"+family.ID, hashModelList(family.Models))
+				entries = append(entries, sitemapEntry{path: "/model-plaza?family=" + url.QueryEscape(family.ID), lastmod: familyMod})
 			}
 		}
 	}
-	paths = append(paths, "/key-usage")
+	entries = append(entries, sitemapEntry{path: "/key-usage", lastmod: staticMod})
 	for _, legal := range seoLegalCatalog {
-		paths = append(paths, "/legal/"+legal.ID)
+		entries = append(entries, sitemapEntry{path: "/legal/" + legal.ID, lastmod: staticMod})
 	}
 
 	var b strings.Builder
 	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">` + "\n")
-	for _, path := range paths {
+	for _, entry := range entries {
 		b.WriteString("  <url><loc>")
-		b.WriteString(htmlpkg.EscapeString(seo.origin + path))
-		b.WriteString("</loc></url>\n")
+		b.WriteString(htmlpkg.EscapeString(seo.origin + entry.path))
+		b.WriteString("</loc>")
+		if entry.lastmod != "" {
+			b.WriteString("<lastmod>")
+			b.WriteString(htmlpkg.EscapeString(entry.lastmod))
+			b.WriteString("</lastmod>")
+		}
+		b.WriteString("</url>\n")
 	}
 	b.WriteString("</urlset>\n")
 	c.Data(http.StatusOK, "application/xml; charset=utf-8", []byte(b.String()))
@@ -492,11 +790,16 @@ var publicSEOHead = template.Must(template.New("head").Parse(`<title>{{.Title}}<
 <meta name="description" content="{{.Description}}">
 <meta name="robots" content="{{.Robots}}" />
 {{if .Canonical}}<link rel="canonical" href="{{.Canonical}}">
-<meta property="og:type" content="website">
+<meta property="og:type" content="{{if .OGType}}{{.OGType}}{{else}}website{{end}}">
 <meta property="og:site_name" content="{{.Site}}">
 <meta property="og:title" content="{{.Title}}">
 <meta property="og:description" content="{{.Description}}">
-<meta property="og:url" content="{{.Canonical}}">{{end}}`))
+<meta property="og:url" content="{{.Canonical}}">{{if .ImageURL}}
+<meta property="og:image" content="{{.ImageURL}}">{{end}}
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="{{.Title}}">
+<meta name="twitter:description" content="{{.Description}}">{{if .ImageURL}}
+<meta name="twitter:image" content="{{.ImageURL}}">{{end}}{{end}}`))
 
 var publicSEOBody = template.Must(template.New("page").Parse(`<main class="public-seo-preview mx-auto max-w-5xl space-y-6 px-5 py-8">
 <h1 class="text-3xl font-semibold">{{.Heading}}</h1>
@@ -504,13 +807,22 @@ var publicSEOBody = template.Must(template.New("page").Parse(`<main class="publi
 <nav aria-label="接入指南" class="flex flex-wrap gap-4">{{range .Links}}<a href="{{.URL}}" class="underline">{{.Label}}</a>{{end}}</nav>
 {{if .ModelGuide}}<p><a class="underline" href="/model-plaza?family={{.ModelGuide}}">查看本系列全部模型与价格</a></p>{{end}}
 {{range .Sections}}<section id="{{.ID}}"><h2 class="text-xl font-semibold">{{.Title}}</h2>{{range .Paragraphs}}<p>{{.}}</p>{{end}}{{if .Example}}<pre class="overflow-x-auto"><code>{{.Example}}</code></pre>{{end}}{{range .Links}}<a class="underline" href="/docs?page={{.Page}}{{if .Agent}}&amp;agent={{.Agent}}{{end}}">{{.Label}}</a> {{end}}</section>{{end}}
+{{if .FamilySummary}}<section aria-label="支持模型系列"><h2 class="text-xl font-semibold">支持模型系列</h2><ul class="flex flex-wrap gap-2">{{range .FamilySummary}}<li>{{.}}</li>{{end}}</ul></section>{{end}}
 {{range .Catalog}}<section><h2 class="text-xl font-semibold">{{.Name}}</h2><p><a class="underline" href="/docs?page={{.Guide}}">接入指南</a> · <a class="underline" href="/model-plaza{{if not $.Family}}?family={{.ID}}{{end}}">{{if $.Family}}全部模型{{else}}查看本系列与价格{{end}}</a></p><ul class="grid gap-1 sm:grid-cols-2">{{range .Models}}<li><code>{{.}}</code></li>{{end}}</ul></section>{{end}}
+{{if .FAQs}}<section aria-label="常见问题"><h2 class="text-xl font-semibold">常见问题</h2><dl class="space-y-3">{{range .FAQs}}<dt class="font-medium">{{.Question}}</dt><dd>{{.Answer}}</dd>{{end}}</dl></section>{{end}}
 </main>`))
 
 func renderPublicSEO(content []byte, page *seoPage) []byte {
 	var head, body bytes.Buffer
 	if publicSEOHead.Execute(&head, page) != nil || publicSEOBody.Execute(&body, page) != nil {
 		return content
+	}
+	if page.Canonical != "" && len(page.StructuredData) > 0 {
+		_, _ = head.WriteString("\n<script type=\"application/ld+json\" nonce=\"")
+		_, _ = head.WriteString(NonceHTMLPlaceholder)
+		_, _ = head.WriteString("\">")
+		_, _ = head.Write(page.StructuredData)
+		_, _ = head.WriteString("</script>")
 	}
 	content = stripStaticMetaDescription(content)
 	start := bytes.Index(content, []byte("<title>"))

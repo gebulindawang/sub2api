@@ -452,7 +452,7 @@ import Icon from '@/components/icons/Icon.vue'
 import AgentSetupPillButton from '@/components/common/AgentSetupPillButton.vue'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import AgentSetupGuide, { type AgentTocItem } from '@/components/docs/AgentSetupGuide.vue'
-import { applyRouteSeoMeta, expandSeoDescription } from '@/router/seo'
+import { applyRouteSeoMeta, expandSeoDescription, resolveSeoImageUrl } from '@/router/seo'
 import DocsBreadcrumbs from '@/components/docs/DocsBreadcrumbs.vue'
 import DocsCallout from '@/components/docs/DocsCallout.vue'
 import DocsCodeBlock from '@/components/docs/DocsCodeBlock.vue'
@@ -976,7 +976,7 @@ watch(() => route.query.page, async () => {
   await nextTick()
   if (route.hash) document.getElementById(route.hash.slice(1))?.scrollIntoView({ block: 'start' })
 })
-watch([() => page.value.id, () => page.value.title, () => page.value.description, siteName, locale], () => {
+watch([() => page.value.id, () => page.value.title, () => page.value.description, siteName, siteLogo, locale], () => {
   if (typeof document === 'undefined') return
   const customSeo = !isTenantBranded.value && locale.value.startsWith('zh') ? docsSeo[page.value.id] : undefined
   const fallbackTitle = `${page.value.title} · ${t('docs.title')}`
@@ -992,6 +992,7 @@ watch([() => page.value.id, () => page.value.title, () => page.value.description
     indexable: true,
     siteName: siteName.value,
     ogType: 'article',
+    imageUrl: resolveSeoImageUrl(siteLogo.value),
   })
 }, { immediate: true })
 onMounted(() => {

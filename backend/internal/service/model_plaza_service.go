@@ -736,7 +736,7 @@ func (s *ModelPlazaService) fillDisplayPricing(ctx context.Context, m *PlazaMode
 			Platform: m.Platform,
 		})
 		if err == nil && sched != nil && len(sched.Tiers) > 0 {
-			if !scheduleHasAnyTokenPrice(sched) {
+			if !scheduleHasAnyTokenPrice(sched) || shouldPreferImageDisplayPricing(m.Pricing, sched) {
 				if nonToken := s.plazaNonTokenDisplayPricing(ctx, m, g, groupDirectCNY); nonToken != nil && isNonTokenBillingMode(nonToken.BillingMode) {
 					m.Pricing = withDefaultMaxReasoningEffortMultiplier(nonToken, m.Name)
 					m.PricingCurrency = m.Pricing.DisplayPricingCurrency()
@@ -775,6 +775,16 @@ func scheduleHasAnyTokenPrice(sched *ContextPricingSchedule) bool {
 
 func isNonTokenBillingMode(mode BillingMode) bool {
 	return mode == BillingModePerRequest || mode == BillingModeImage || mode == BillingModeVideo
+}
+
+func shouldPreferImageDisplayPricing(raw *ChannelModelPricing, sched *ContextPricingSchedule) bool {
+	if raw == nil || raw.BillingMode != BillingModeImage || raw.PerRequestPrice == nil || *raw.PerRequestPrice <= 0 {
+		return false
+	}
+	if sched != nil && (sched.Source == PricingSourceGroup || sched.Source == PricingSourceChannel) {
+		return false
+	}
+	return true
 }
 
 // plazaNonTokenDisplayPricing 为按次/图片/视频按秒模型合成展示定价，解析顺序与计费对齐：
@@ -847,6 +857,9 @@ func (s *ModelPlazaService) plazaNonTokenDisplayPricing(ctx context.Context, m *
 
 	if video := plazaGroupOnlyVideoDisplayPricing(m.Name, g, s.billingService); video != nil {
 		return video
+	}
+	if image := plazaGroupOnlyImageDisplayPricing(m.Name, g); image != nil {
+		return image
 	}
 	return m.Pricing
 }
@@ -1041,6 +1054,53 @@ func plazaGroupOnlyVideoDisplayPricing(modelName string, g *Group, bs *BillingSe
 	return &ChannelModelPricing{
 		BillingMode: BillingModeVideo,
 		Intervals:   intervals,
+	}
+}
+
+func plazaGroupOnlyImageDisplayPricing(modelName string, g *Group) *ChannelModelPricing {
+	if _, ok := getDefaultGrokImagineImagePrice(modelName, ImageBillingSize1K); !ok {
+		return nil
+	}
+	var p1K, p2K, p4K *float64
+	if g != nil {
+		p1K = g.ImagePrice1K
+		p2K = g.ImagePrice2K
+		p4K = g.ImagePrice4K
+	}
+	tiers := []struct {
+		label      string
+		groupPrice *float64
+		optional   bool
+	}{
+		{ImageBillingSize1K, p1K, false},
+		{ImageBillingSize2K, p2K, false},
+		{ImageBillingSize4K, p4K, true},
+	}
+	intervals := make([]PricingInterval, 0, len(tiers))
+	for i, t := range tiers {
+		price := t.groupPrice
+		if price == nil && !t.optional {
+			if def, ok := getDefaultGrokImagineImagePrice(modelName, t.label); ok {
+				price = &def
+			}
+		}
+		if price == nil {
+			continue
+		}
+		v := *price
+		intervals = append(intervals, PricingInterval{
+			TierLabel:       t.label,
+			PerRequestPrice: &v,
+			SortOrder:       i,
+		})
+	}
+	if len(intervals) == 0 {
+		return nil
+	}
+	return &ChannelModelPricing{
+		BillingMode:     BillingModeImage,
+		Intervals:       intervals,
+		displayCurrency: PricingCurrencyUSD,
 	}
 }
 

@@ -69,4 +69,16 @@ describe('applyDocumentTitle', () => {
       globalThis.document = original
     }
   })
+
+  it('aligns main-site Chinese homepage and model plaza family titles with public SEO copy', () => {
+    const app = useAppStore()
+    app.siteName = '梦幻云'
+    app.cachedPublicSettings = { model_plaza_require_auth: false, backend_mode_enabled: false } as never
+
+    applyDocumentTitle(route({ title: 'Home', requiresAuth: false }, { path: '/' }))
+    expect(document.title).toBe('梦幻云｜AI API 聚合平台与模型目录')
+
+    applyDocumentTitle(route({ title: 'Model Plaza', requiresAuth: false }, { path: '/model-plaza', query: { family: 'gpt' } }))
+    expect(document.title).toBe('GPT / Codex 模型目录与价格 - 梦幻云')
+  })
 })
