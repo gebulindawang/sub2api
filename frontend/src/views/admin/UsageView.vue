@@ -1348,7 +1348,6 @@ const errSortBy = ref('created_at')
 const errSortOrder = ref<'asc' | 'desc'>('desc')
 const showErrorModal = ref(false)
 const selectedErrorId = ref<number | null>(null)
-let errRequestSeq = 0
 
 // 注意：'YYYY-MM-DDT00:00:00' 无时区后缀，按本地时区解析后再转 UTC——与页面其它日期处理语义一致，刻意如此，勿改成 'T00:00:00Z'
 const toRFC3339 = (d: string | undefined, endOfRange = false): string | undefined => {
@@ -1471,7 +1470,7 @@ watch(
   [() => authStore.accountDataEpoch, isObserver],
   () => {
     // Scope changes invalidate component-local values as well as cached reports.
-    errRequestSeq += 1
+    errReqSeq += 1
     activeTab.value = 'usage'
     errorsMounted.value = false
     rankingMounted.value = false

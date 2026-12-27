@@ -309,7 +309,6 @@ func RegisterAuthRoutes(
 	settings.Use(panelRateLimiter.PublicIP())
 	{
 		settings.GET("/public", h.Setting.GetPublicSettings)
-		settings.GET("/release-changelog", h.Setting.GetReleaseChangelog)
 		settings.GET("/email-unsubscribe", h.Setting.UnsubscribeNotificationEmail)
 	}
 
@@ -324,6 +323,7 @@ func RegisterAuthRoutes(
 	}
 	{
 		authenticated.GET("/auth/me", h.Auth.GetCurrentUser)
+		authenticated.GET("/settings/release-changelog", h.Setting.GetReleaseChangelog)
 		// 撤销所有会话（需要认证）
 		authenticated.POST("/auth/revoke-all-sessions", h.Auth.RevokeAllSessions)
 		authenticated.POST("/auth/oauth/bind-token", h.Auth.PrepareOAuthBindAccessTokenCookie)

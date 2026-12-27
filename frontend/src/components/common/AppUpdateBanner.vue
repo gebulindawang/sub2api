@@ -2,14 +2,19 @@
 // 页面版本过期提示：常驻、不能关掉（强制刷新的意思），但不挡内容，放在底部居中。
 // 下一次页面跳转时会直接整页加载，所以用户最多看到它一小会儿（见 useAppUpdate）。
 import { useI18n } from 'vue-i18n'
+import { computed } from 'vue'
 import { useAppUpdate } from '@/composables/useAppUpdate'
 import { useReleaseChangelog } from '@/composables/useReleaseChangelog'
+import { useAuthStore } from '@/stores/auth'
 
 const { t } = useI18n()
+const authStore = useAuthStore()
 const { updateAvailable, reloadNow } = useAppUpdate()
 const { openChangelog } = useReleaseChangelog()
+const canViewChangelog = computed(() => authStore.isAdmin && !authStore.isAdminObserver)
 
 function handleViewChangelog() {
+  if (!canViewChangelog.value) return
   void openChangelog({ force: true })
 }
 </script>
@@ -26,6 +31,7 @@ function handleViewChangelog() {
       <span class="app-update-text">{{ t('appUpdate.available') }}</span>
       <div class="app-update-actions">
         <button
+          v-if="canViewChangelog"
           type="button"
           class="app-update-changelog"
           data-testid="app-update-changelog"

@@ -438,14 +438,42 @@ describe('AppSidebar secondary subsite application entry', () => {
       icon: el.attributes('data-icon'),
       badge: el.attributes('data-badge'),
     }))
-    expect(entries.map((e) => e.label)).toEqual(['nav.modelPlaza', 'nav.docs', 'nav.openSubsite', 'nav.changelog'])
+    expect(entries.map((e) => e.label)).toEqual(['nav.modelPlaza', 'nav.docs', 'nav.openSubsite'])
     expect(entries[2]).toEqual({
       label: 'nav.openSubsite',
       to: '/subsite-apply',
       icon: 'i-kubai-store',
       badge: '',
     })
-    expect(entries[3]).toEqual({
+    expect(secondaryMenu.find('[data-label="nav.changelog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('hides nav.changelog secondary entry for observer admins', async () => {
+    sidebarAuthState.user = { id: 2, role: 'observer', email: 'observer@example.test', username: 'observer' }
+    sidebarAuthState.isAdmin = true
+    sidebarAuthState.isAdminObserver = true
+    const { wrapper } = mountSidebar()
+    await flushPromises()
+    const secondaryMenu = wrapper.findAll('[data-testid="nav-menu"]')[1]
+    expect(secondaryMenu.find('[data-label="nav.changelog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows nav.changelog secondary entry for admins and opens the release changelog modal', async () => {
+    sidebarAuthState.user = { id: 1, role: 'admin', email: 'admin@example.test', username: 'admin' }
+    sidebarAuthState.isAdmin = true
+    sidebarAuthState.isAdminObserver = false
+    const { wrapper } = mountSidebar()
+    await flushPromises()
+    const secondaryMenu = wrapper.findAll('[data-testid="nav-menu"]')[1]
+    const changelogEntry = secondaryMenu.get('[data-label="nav.changelog"]')
+    expect({
+      label: changelogEntry.attributes('data-label'),
+      to: changelogEntry.attributes('data-to'),
+      icon: changelogEntry.attributes('data-icon'),
+      badge: changelogEntry.attributes('data-badge'),
+    }).toEqual({
       label: 'nav.changelog',
       to: undefined,
       icon: 'i-kubai-history',
@@ -454,7 +482,7 @@ describe('AppSidebar secondary subsite application entry', () => {
 
     openChangelogMock.mockClear()
     sidebarAppState.setMobileOpen.mockClear()
-    await secondaryMenu.get('[data-label="nav.changelog"]').trigger('click')
+    await changelogEntry.trigger('click')
     expect(sidebarAppState.setMobileOpen).toHaveBeenCalledWith(false)
     expect(openChangelogMock).toHaveBeenCalledTimes(1)
     wrapper.unmount()

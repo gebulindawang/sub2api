@@ -1085,12 +1085,10 @@ watch([showModelPlazaEntry, isAuthenticated, hasHomeContent, compactHomeEnabled]
   .nav-actions :deep(button) { padding-inline: 4px; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .glint, .polar-art::after { animation: none; }
   .action:hover { transform: none; }
 }
 
 .section-block { padding-block: clamp(96px, 9vw, 140px); scroll-margin-top: 16px; }
-.intro:not([data-in-view]) .glint, .intro:not([data-in-view]) .polar-art::after { animation-play-state: paused; }
 .section-block :deep(h2) {
   font-size: clamp(2rem, 3.1vw, 2.75rem);
   line-height: 1.25;

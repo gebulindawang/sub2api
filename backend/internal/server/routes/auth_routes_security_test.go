@@ -107,3 +107,73 @@ func TestAuthRoutesUnifyOAuthBindLoginRateLimitBucketAndWirePersonalKeyRevoker(t
 		require.Equal(t, http.StatusTooManyRequests, w.Code, "11th request on %s must hit shared oauth-bind-login bucket", ep)
 	}
 }
+
+func TestAuthRoutesReleaseChangelogEnforcesJWTAndAdminRole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	settingHandler := handler.NewSettingHandler(nil, "2.5.53")
+	handlers := &handler.Handlers{
+		Auth:    &handler.AuthHandler{},
+		Totp:    &handler.TotpHandler{},
+		Passkey: &handler.PasskeyHandler{},
+		Setting: settingHandler,
+	}
+
+	jwtAuth := servermiddleware.JWTAuthMiddleware(func(c *gin.Context) {
+		switch c.GetHeader("Authorization") {
+		case "Bearer user":
+			c.Set(string(servermiddleware.ContextKeyUserRole), service.RoleUser)
+			c.Next()
+		case "Bearer observer":
+			c.Set(string(servermiddleware.ContextKeyUserRole), service.RoleObserver)
+			c.Next()
+		case "Bearer admin":
+			c.Set(string(servermiddleware.ContextKeyUserRole), service.RoleAdmin)
+			c.Next()
+		default:
+			c.AbortWithStatus(http.StatusUnauthorized)
+		}
+	})
+
+	router := gin.New()
+	v1 := router.Group("/api/v1")
+	RegisterAuthRoutes(
+		v1,
+		handlers,
+		jwtAuth,
+		servermiddleware.AuditLogMiddleware(func(c *gin.Context) { c.Next() }),
+		rdb,
+		nil,
+		servermiddleware.NewPanelRateLimiter(rdb, nil),
+	)
+
+	cases := []struct {
+		name       string
+		authHeader string
+		wantStatus int
+	}{
+		{name: "unauthenticated", authHeader: "", wantStatus: http.StatusUnauthorized},
+		{name: "regular user", authHeader: "Bearer user", wantStatus: http.StatusForbidden},
+		{name: "observer", authHeader: "Bearer observer", wantStatus: http.StatusForbidden},
+		{name: "admin", authHeader: "Bearer admin", wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/settings/release-changelog", nil)
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, req)
+			require.Equal(t, tc.wantStatus, w.Code)
+			if tc.wantStatus == http.StatusOK {
+				require.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+			}
+		})
+	}
+}

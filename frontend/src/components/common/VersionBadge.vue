@@ -324,9 +324,9 @@
       </template>
     </UPopover>
 
-    <!-- Read-only users can click the public version badge to browse historical release notes without admin API requests. -->
+    <!-- Delegated admins can click the version badge to browse historical release notes without owner system mutation APIs. -->
     <button
-      v-else-if="version"
+      v-else-if="version && canViewChangelog"
       type="button"
       data-testid="version-badge-changelog-trigger"
       class="inline-flex max-w-full cursor-pointer items-center truncate rounded text-[11px] leading-4 text-muted tabular-nums transition-colors hover:text-highlighted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
@@ -336,6 +336,12 @@
     >
       <span class="truncate">{{ formatVersion(version) }}</span>
     </button>
+    <span
+      v-else-if="version"
+      class="inline-flex max-w-full items-center truncate text-[11px] leading-4 text-muted tabular-nums"
+    >
+      <span class="truncate">{{ formatVersion(version) }}</span>
+    </span>
   </div>
 </template>
 
@@ -371,6 +377,7 @@ const appStore = useAppStore()
 const { openChangelog } = useReleaseChangelog()
 
 function handleOpenChangelog() {
+  if (!canViewChangelog.value) return
   dropdownOpen.value = false
   if (typeof appStore.setMobileOpen === 'function') {
     appStore.setMobileOpen(false)
@@ -379,6 +386,7 @@ function handleOpenChangelog() {
 }
 
 const isSubsite = computed(() => appStore.isSubsite || authStore.isSubsiteUser)
+const canViewChangelog = computed(() => authStore.isAdmin && !authStore.isAdminObserver)
 const canManageSystem = computed(() => !isSubsite.value && authStore.isAdmin && !authStore.isAdminObserver && !authStore.isDelegatedAdmin)
 
 const dropdownOpen = ref(false)

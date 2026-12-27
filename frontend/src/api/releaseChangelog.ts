@@ -198,20 +198,8 @@ async function requestChangelogUrl(
 export async function fetchReleaseChangelog(options?: { bustCache?: boolean }): Promise<ReleaseChangelog> {
   const primaryBase = buildApiUrl('/settings/release-changelog')
   const primaryUrl = options?.bustCache ? `${primaryBase}?_=${Date.now()}` : primaryBase
-
-  try {
-    return await requestChangelogUrl(primaryUrl, { bustCache: options?.bustCache })
-  } catch (err) {
-    // Edge pre-auth gates on anonymous sessions may only allow /settings/public before
-    // /settings/release-changelog is added to the edge allowlist.
-    if (err instanceof ChangelogHttpError && (err.status === 401 || err.status === 403 || err.status === 404)) {
-      const fallbackBase = buildApiUrl('/settings/public')
-      const fallbackQuery = options?.bustCache ? `changelog=1&_=${Date.now()}` : 'changelog=1'
-      return requestChangelogUrl(`${fallbackBase}?${fallbackQuery}`, {
-        bustCache: options?.bustCache,
-        forceNoStore: true,
-      })
-    }
-    throw err
-  }
+  return requestChangelogUrl(primaryUrl, {
+    bustCache: options?.bustCache,
+    forceNoStore: true,
+  })
 }

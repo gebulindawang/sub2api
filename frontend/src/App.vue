@@ -118,15 +118,18 @@ const showAdminComplianceDialog = computed(
 const hasAnnouncementPopup = computed(() => Boolean(sessionStores.value?.announcements.currentPopup))
 const showStepUpSkipNotice = computed(() => stepUpSkipVisible.value)
 const showAppUpdateDialog = computed(() => appUpdate.blockingOpen.value)
-const showReleaseChangelogModal = computed(() => releaseChangelog.modalOpen.value)
+const canViewReleaseChangelog = computed(() => authStore.isAdmin && !authStore.isAdminObserver)
+const showReleaseChangelogModal = computed(() => canViewReleaseChangelog.value && releaseChangelog.modalOpen.value)
 
 // Warm the changelog modal chunk once the console shell is active so clicking
 // "更新日志" still opens reliably even after a newer frontend build rolls out.
 watch(
-  consoleShell,
-  (active) => {
-    if (active) {
+  [consoleShell, canViewReleaseChangelog],
+  ([active, canView]) => {
+    if (active && canView) {
       void loadReleaseChangelogModal().catch(() => {})
+    } else if (!canView) {
+      releaseChangelog.closeChangelog?.()
     }
   },
   { immediate: true },

@@ -5,6 +5,7 @@ import { defineComponent, ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import AppUpdateBanner from '../AppUpdateBanner.vue'
+import AppUpdateDialog from '../AppUpdateDialog.vue'
 import ReleaseChangelogModal from '../ReleaseChangelogModal.vue'
 import { resetReleaseChangelogStateForTest, useReleaseChangelog } from '@/composables/useReleaseChangelog'
 import { useAppStore } from '@/stores/app'
@@ -104,6 +105,8 @@ describe('AppUpdateBanner & ReleaseChangelogModal (#1072)', () => {
   })
 
   it('opens release changelog from AppUpdateBanner with cache-busting fetch and renders main-site version + items', async () => {
+    const authStore = useAuthStore()
+    authStore.user = { id: 1, role: 'admin', email: 'admin@example.test', username: 'admin' } as typeof authStore.user
     updateAvailableRef.value = true
     latestVersionRef.value = '2.5.6'
     fetchMock.mockResolvedValueOnce({
@@ -162,6 +165,31 @@ describe('AppUpdateBanner & ReleaseChangelogModal (#1072)', () => {
     expect(reloadNowSpy).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    { label: 'regular users', role: 'user' as const },
+    { label: 'observer admins', role: 'observer' as const },
+  ])('hides changelog triggers in AppUpdateBanner and AppUpdateDialog for $label while keeping refresh controls', async ({ role }) => {
+    const authStore = useAuthStore()
+    authStore.user = { id: 900001, role, email: `${role}@example.test`, username: role } as typeof authStore.user
+    updateAvailableRef.value = true
+    blockingOpenRef.value = true
+
+    const banner = mount(AppUpdateBanner)
+    const dialog = mount(AppUpdateDialog, {
+      global: {
+        stubs: {
+          BaseDialog: BaseDialogStub,
+          UButton: UButtonStub,
+        },
+      },
+    })
+
+    expect(banner.find('[data-testid="app-update-changelog"]').exists()).toBe(false)
+    expect(banner.find('[data-testid="app-update-refresh"]').exists()).toBe(true)
+    expect(dialog.find('[data-testid="app-update-dialog-changelog"]').exists()).toBe(false)
+    expect(dialog.find('[data-testid="app-update-dialog-refresh"]').exists()).toBe(true)
+  })
+
   it('strictly omits raw version pill on isolated subsite hosts while showing clean neutral items in English locale', async () => {
     localeRef.value = 'en'
     const appStore = useAppStore()
@@ -218,34 +246,14 @@ describe('AppUpdateBanner & ReleaseChangelogModal (#1072)', () => {
     expect(modal.findAll('a')).toHaveLength(0)
   })
 
-  it('attaches Bearer auth_token on logged-in requests and falls back to /settings/public?changelog=1 on edge 401', async () => {
+  it('attaches Bearer auth_token on logged-in requests and does not fall back to /settings/public?changelog=1 on 401', async () => {
     localStorage.setItem('auth_token', 'jwt-demo-tok')
     try {
-      fetchMock
-        .mockResolvedValueOnce({
-          ok: false,
-          status: 401,
-          json: async () => ({ code: 401, message: 'Unauthorized' }),
-        })
-        .mockResolvedValueOnce({
-          ok: true,
-          json: async () => ({
-            code: 0,
-            data: {
-              version: '2.5.6',
-              published_at: '2026-12-15',
-              summary_zh: '兜底通道加载成功',
-              summary_en: 'Loaded via fallback',
-              items: [
-                {
-                  category: 'improvement',
-                  title_zh: '侧边栏充值入口合并',
-                  title_en: 'Unified recharge navigation',
-                },
-              ],
-            },
-          }),
-        })
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ code: 401, message: 'Unauthorized' }),
+      })
 
       const modal = mount(ReleaseChangelogModal, {
         global: {
@@ -267,25 +275,21 @@ describe('AppUpdateBanner & ReleaseChangelogModal (#1072)', () => {
       await openChangelog()
       await flushPromises()
 
-      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
       expect(String(fetchMock.mock.calls[0][0])).toContain('/settings/release-changelog')
       expect((fetchMock.mock.calls[0][1] as RequestInit)?.headers).toMatchObject({
         Accept: 'application/json',
         Authorization: 'Bearer jwt-demo-tok',
       })
-      expect(String(fetchMock.mock.calls[1][0])).toContain('/settings/public?changelog=1')
-      expect(modal.find('[data-testid="release-changelog-error"]').exists()).toBe(false)
-      expect(modal.find('[data-testid="release-changelog-summary"]').text()).toBe('兜底通道加载成功')
-      expect(modal.text()).toContain('侧边栏充值入口合并')
+      expect(modal.find('[data-testid="release-changelog-error"]').exists()).toBe(true)
       modal.unmount()
     } finally {
       localStorage.removeItem('auth_token')
     }
   })
 
-  it('shows retryable error state when both primary and fallback endpoints fail', async () => {
+  it('shows retryable error state when changelog request fails', async () => {
     fetchMock
-      .mockResolvedValueOnce({ ok: false, status: 401 })
       .mockResolvedValueOnce({ ok: false, status: 503 })
       .mockResolvedValueOnce({
         ok: true,

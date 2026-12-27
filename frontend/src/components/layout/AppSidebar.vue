@@ -1172,7 +1172,7 @@ const secondaryNavItems = computed((): NavigationMenuItem[] => {
       'aria-label': ownsSubsiteResolved.value ? t('nav.subsiteAdmin') : t('nav.openSubsite')
     })
   }
-  if (authStore.user) {
+  if (isAdmin.value && !authStore.isAdminObserver) {
     items.push({
       label: t('nav.changelog'),
       icon: 'i-kubai-history',

@@ -4,7 +4,7 @@ import VersionBadge from '../VersionBadge.vue'
 import type { ReleaseInfo } from '@/api/admin/system'
 
 const { auth, app, performUpdate, restartService, openChangelog } = vi.hoisted(() => ({
-  auth: { isAdmin: false, isAdminObserver: false },
+  auth: { isAdmin: false, isAdminObserver: false, isDelegatedAdmin: false },
   app: {
     subsiteId: 0,
     isSubsite: false,
@@ -44,6 +44,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   auth.isAdmin = false
   auth.isAdminObserver = false
+  auth.isDelegatedAdmin = false
   app.subsiteId = 0
   app.isSubsite = false
   app.buildType = 'release'
@@ -53,12 +54,10 @@ beforeEach(() => {
 })
 
 describe('version controls follow the owner permission', () => {
-  it.each([
-    { label: 'observer administrator', admin: true, observer: true },
-    { label: 'regular user', admin: false, observer: false },
-  ])('shows clickable changelog trigger without admin version APIs to a $label', async ({ admin, observer }) => {
-    auth.isAdmin = admin
-    auth.isAdminObserver = observer
+  it('shows clickable changelog trigger without admin version APIs to a delegated administrator', async () => {
+    auth.isAdmin = true
+    auth.isAdminObserver = false
+    auth.isDelegatedAdmin = true
     const wrapper = mount(VersionBadge, { props: { version: '2.1.0' } })
     await flushPromises()
 
@@ -79,6 +78,31 @@ describe('version controls follow the owner permission', () => {
     await (wrapper.vm as unknown as { handleRestart: () => Promise<void> }).handleRestart()
     expect(performUpdate).not.toHaveBeenCalled()
     expect(restartService).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { label: 'regular user', isAdmin: false, isAdminObserver: false },
+    { label: 'observer administrator', isAdmin: true, isAdminObserver: true },
+  ])('renders plain version text without changelog trigger or admin APIs for a $label', async ({ isAdmin, isAdminObserver }) => {
+    auth.isAdmin = isAdmin
+    auth.isAdminObserver = isAdminObserver
+    const wrapper = mount(VersionBadge, { props: { version: '2.1.0' } })
+    await flushPromises()
+
+    expect(wrapper.text()).toBe('v2.1.0')
+    expect(wrapper.find('[data-testid="version-badge-changelog-trigger"]').exists()).toBe(false)
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(app.fetchVersion).not.toHaveBeenCalled()
+
+    const labelWrapper = mount(VersionBadge, { props: { version: '本地预览 · 演示数据' } })
+    await flushPromises()
+    expect(labelWrapper.text()).toBe('本地预览 · 演示数据')
+
+    await (wrapper.vm as unknown as { handleUpdate: () => Promise<void> }).handleUpdate()
+    await (wrapper.vm as unknown as { handleRestart: () => Promise<void> }).handleRestart()
+    expect(performUpdate).not.toHaveBeenCalled()
+    expect(restartService).not.toHaveBeenCalled()
+    expect(openChangelog).not.toHaveBeenCalled()
   })
 
   it('keeps the version check, refresh, and in-app changelog controls for the owner', async () => {

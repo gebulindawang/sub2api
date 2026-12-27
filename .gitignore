@@ -303,3 +303,4 @@ gitleaks*.json
 /data/
 backend/.data/
 *.sock
+.build-tmp/

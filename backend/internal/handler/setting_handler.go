@@ -448,15 +448,6 @@ func (h *SettingHandler) GetPublicSettings(c *gin.Context) {
 	middleware2.AppendVaryHeader(c, "Host")
 	middleware2.AppendVaryHeader(c, "Accept-Encoding")
 
-	if c.Query("changelog") == "1" {
-		// Fallback path for edge deployments whose anonymous pre-auth allowlist covers
-		// /api/v1/settings/public before /api/v1/settings/release-changelog is whitelisted.
-		// Prevent shared proxy_cache from caching this variant under the public settings key.
-		c.Header("Cache-Control", "no-store")
-		h.writeReleaseChangelog(c)
-		return
-	}
-
 	ctx := c.Request.Context()
 	ttl := h.effectivePublicCacheTTL()
 	repoVersion, subsiteSecToken, cacheable := h.settingService.PublicSettingsCacheToken(ctx)
@@ -666,12 +657,21 @@ func (h *SettingHandler) buildPublicSettingsSnapshot(ctx context.Context) (*prec
 	return snap, degraded, nil
 }
 
-// GetReleaseChangelog 获取脱敏版版本更新日志（分站域名下严格零痕迹过滤且省略平台版本号）
+// GetReleaseChangelog 获取脱敏版版本更新日志（仅管理员可访问；分站域名下严格零痕迹过滤且省略平台版本号）
 // GET /api/v1/settings/release-changelog
 func (h *SettingHandler) GetReleaseChangelog(c *gin.Context) {
 	middleware2.AppendVaryHeader(c, "Host")
 	middleware2.AppendVaryHeader(c, "Accept-Encoding")
-	c.Header("Cache-Control", "public, max-age=30")
+	c.Header("Cache-Control", "private, no-store")
+	role, ok := middleware2.GetUserRoleFromContext(c)
+	if !ok || strings.TrimSpace(role) == "" {
+		response.Unauthorized(c, "User not authenticated")
+		return
+	}
+	if role != service.RoleAdmin {
+		response.Forbidden(c, "Admin access required")
+		return
+	}
 	h.writeReleaseChangelog(c)
 }
 

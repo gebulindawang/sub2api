@@ -5,7 +5,6 @@ import UDropdownMenu from '@nuxt/ui/components/DropdownMenu.vue'
 
 import UsageView from '../UsageView.vue'
 import Select, { type SelectOption } from '@/components/common/Select.vue'
-import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
 
 const {

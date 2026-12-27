@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -99,8 +100,10 @@ func TestSettingHandler_GetReleaseChangelog_MainVsSubsiteZeroTrace(t *testing.T)
 	wMain := httptest.NewRecorder()
 	cMain, _ := gin.CreateTestContext(wMain)
 	cMain.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/release-changelog", nil)
+	cMain.Set(string(middleware2.ContextKeyUserRole), service.RoleAdmin)
 	h.GetReleaseChangelog(cMain)
 	require.Equal(t, http.StatusOK, wMain.Code)
+	require.Equal(t, "private, no-store", wMain.Header().Get("Cache-Control"))
 	require.Contains(t, wMain.Header().Get("Vary"), "Host")
 	require.NotEmpty(t, wMain.Header().Get("ETag"))
 
@@ -125,30 +128,27 @@ func TestSettingHandler_GetReleaseChangelog_MainVsSubsiteZeroTrace(t *testing.T)
 		DomainStatus: service.SubsiteDomainStatusActive,
 	})
 	cSub.Request = subReq.WithContext(subCtx)
+	cSub.Set(string(middleware2.ContextKeyUserRole), service.RoleAdmin)
 	h.GetReleaseChangelog(cSub)
 	require.Equal(t, http.StatusOK, wSub.Code)
+	require.Equal(t, "private, no-store", wSub.Header().Get("Cache-Control"))
 	assertZeroTraceWhiteLabelBody(t, "/api/v1/settings/release-changelog", wSub.Body.String())
 	require.NotContains(t, wSub.Body.String(), `"version"`)
 	require.NotContains(t, wSub.Body.String(), "2.5.6")
 	require.Contains(t, wSub.Body.String(), "新增快捷筛选")
 	require.NotContains(t, wSub.Body.String(), "分站")
 
-	// Fallback query GET /api/v1/settings/public?changelog=1 returns the same sanitized payload
-	// with Cache-Control: no-store so shared proxy caches never poison /api/v1/settings/public.
+	// GET /api/v1/settings/public?changelog=1 must return public settings rather than bypassing
+	// admin auth to serve release changelog data.
 	wFallbackMain := httptest.NewRecorder()
 	cFallbackMain, _ := gin.CreateTestContext(wFallbackMain)
 	cFallbackMain.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/public?changelog=1", nil)
 	h.GetPublicSettings(cFallbackMain)
 	require.Equal(t, http.StatusOK, wFallbackMain.Code)
-	require.Equal(t, "no-store", wFallbackMain.Header().Get("Cache-Control"))
 	require.Contains(t, wFallbackMain.Header().Get("Vary"), "Host")
-	var fallbackMainResp struct {
-		Code int                      `json:"code"`
-		Data service.ReleaseChangelog `json:"data"`
-	}
-	require.NoError(t, json.Unmarshal(wFallbackMain.Body.Bytes(), &fallbackMainResp))
-	require.Equal(t, 0, fallbackMainResp.Code)
-	require.Equal(t, "2.5.6", fallbackMainResp.Data.Version)
+	require.NotContains(t, wFallbackMain.Body.String(), "新增快捷筛选")
+	require.NotContains(t, wFallbackMain.Body.String(), `"summary_zh"`)
+	require.Contains(t, wFallbackMain.Body.String(), `"registration_enabled"`)
 
 	wFallbackSub := httptest.NewRecorder()
 	cFallbackSub, _ := gin.CreateTestContext(wFallbackSub)
@@ -156,9 +156,43 @@ func TestSettingHandler_GetReleaseChangelog_MainVsSubsiteZeroTrace(t *testing.T)
 	cFallbackSub.Request = fallbackSubReq.WithContext(subCtx)
 	h.GetPublicSettings(cFallbackSub)
 	require.Equal(t, http.StatusOK, wFallbackSub.Code)
-	require.Equal(t, "no-store", wFallbackSub.Header().Get("Cache-Control"))
-	assertZeroTraceWhiteLabelBody(t, "/api/v1/settings/public?changelog=1", wFallbackSub.Body.String())
-	require.NotContains(t, wFallbackSub.Body.String(), `"version"`)
+	require.NotContains(t, wFallbackSub.Body.String(), "新增快捷筛选")
+	require.NotContains(t, wFallbackSub.Body.String(), `"summary_zh"`)
+	require.Contains(t, wFallbackSub.Body.String(), `"registration_enabled"`)
+}
+
+func TestSettingHandler_GetReleaseChangelog_RequiresAdminRole(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &releaseChangelogSettingRepoStub{values: map[string]string{}}
+	settingSvc := service.NewSettingService(repo, &config.Config{})
+	h := NewSettingHandler(settingSvc, "2.5.53")
+
+	cases := []struct {
+		name       string
+		setRole    bool
+		role       string
+		wantStatus int
+	}{
+		{name: "unauthenticated", setRole: false, wantStatus: http.StatusUnauthorized},
+		{name: "empty role", setRole: true, role: "  ", wantStatus: http.StatusUnauthorized},
+		{name: "regular user", setRole: true, role: service.RoleUser, wantStatus: http.StatusForbidden},
+		{name: "observer admin", setRole: true, role: service.RoleObserver, wantStatus: http.StatusForbidden},
+		{name: "admin", setRole: true, role: service.RoleAdmin, wantStatus: http.StatusOK},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/release-changelog", nil)
+			if tc.setRole {
+				c.Set(string(middleware2.ContextKeyUserRole), tc.role)
+			}
+			h.GetReleaseChangelog(c)
+			require.Equal(t, tc.wantStatus, w.Code)
+			require.Equal(t, "private, no-store", w.Header().Get("Cache-Control"))
+		})
+	}
 }
 
 type handlerGitHubReleaseStub struct {
@@ -206,6 +240,7 @@ func TestSettingHandler_GetReleaseChangelog_ReturnsHistoricalReleasesList(t *tes
 	wMain := httptest.NewRecorder()
 	cMain, _ := gin.CreateTestContext(wMain)
 	cMain.Request = httptest.NewRequest(http.MethodGet, "/api/v1/settings/release-changelog", nil)
+	cMain.Set(string(middleware2.ContextKeyUserRole), service.RoleAdmin)
 	h.GetReleaseChangelog(cMain)
 	require.Equal(t, http.StatusOK, wMain.Code)
 
@@ -230,6 +265,7 @@ func TestSettingHandler_GetReleaseChangelog_ReturnsHistoricalReleasesList(t *tes
 		DomainStatus: service.SubsiteDomainStatusActive,
 	})
 	cSub.Request = subReq.WithContext(subCtx)
+	cSub.Set(string(middleware2.ContextKeyUserRole), service.RoleAdmin)
 	h.GetReleaseChangelog(cSub)
 	require.Equal(t, http.StatusOK, wSub.Code)
 	assertZeroTraceWhiteLabelBody(t, "/api/v1/settings/release-changelog", wSub.Body.String())

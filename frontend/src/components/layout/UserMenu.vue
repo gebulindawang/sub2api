@@ -163,8 +163,9 @@
           </div>
 
           <!-- Extras -->
-          <div class="space-y-1 border-t border-default pt-3">
+          <div v-if="showMobileExtras" class="space-y-1 border-t border-default pt-3">
             <UButton
+              v-if="canViewChangelog"
               color="neutral"
               variant="ghost"
               block
@@ -285,6 +286,10 @@ const contactUrl = computed(() => {
 const contactDisplayLabel = computed(() => contactInfo.value || contactUrl.value)
 // The onboarding tour exists for admins in standard mode only.
 const showOnboardingButton = computed(() => !authStore.isSimpleMode && user.value?.role === 'admin' && !authStore.isDelegatedAdmin)
+const canViewChangelog = computed(() => authStore.isAdmin && !authStore.isAdminObserver)
+const showMobileExtras = computed(
+  () => canViewChangelog.value || Boolean(contactUrl.value || contactInfo.value) || showOnboardingButton.value
+)
 const mobileDrawerOpen = ref(false)
 const drawerCloseProps = computed(() => ({
   color: 'neutral' as const,
@@ -356,15 +361,16 @@ const preferencesGroup = computed<DropdownMenuItem[]>(() => [
 ])
 
 const extrasGroup = computed<DropdownMenuItem[]>(() => {
-  const extras: DropdownMenuItem[] = [
-    {
+  const extras: DropdownMenuItem[] = []
+  if (canViewChangelog.value) {
+    extras.push({
       label: t('appUpdate.whatsNew'),
       icon: 'i-kubai-sparkles',
       onSelect: () => {
         void openChangelog()
       }
-    }
-  ]
+    })
+  }
   if (contactUrl.value || contactInfo.value) extras.push({ type: 'label', slot: 'contact' })
   if (showOnboardingButton.value) {
     extras.push({ label: t('onboarding.restartTour'), icon: 'i-kubai-circle-help', onSelect: () => onboardingStore.replay() })
@@ -402,6 +408,7 @@ function selectMobileLocale(code: string) {
 }
 
 function openMobileChangelog() {
+  if (!canViewChangelog.value) return
   mobileDrawerOpen.value = false
   void openChangelog()
 }

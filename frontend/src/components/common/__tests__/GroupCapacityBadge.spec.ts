@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import GroupCapacityBadge from '../GroupCapacityBadge.vue'
 
@@ -10,13 +9,6 @@ vi.mock('@/api/admin/groups', () => ({
 vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string, params?: Record<string, unknown>) => params ? `${key}:${JSON.stringify(params)}` : key }),
 }))
-
-const PopoverStub = defineComponent({
-  name: 'UPopoverStub',
-  props: { open: { type: Boolean, default: false } },
-  emits: ['update:open'],
-  template: '<div><slot /><slot name="content" /></div>',
-})
 
 const meters = (wrapper: VueWrapper) =>
   wrapper.findAll('[data-tone]').map((meter) => ({
