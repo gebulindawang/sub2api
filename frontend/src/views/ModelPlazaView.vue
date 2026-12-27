@@ -12,7 +12,15 @@
         <RouterLink to="/model-plaza" class="rounded-md border border-default px-2 py-1" :aria-current="family ? undefined : 'page'">{{ t('modelPlaza.filters.all') }}</RouterLink>
         <RouterLink v-for="item in familyLinks" :key="item.id" :to="{ path: '/model-plaza', query: { family: item.id } }" class="rounded-md border border-default px-2 py-1" :aria-current="item.id === family?.id ? 'page' : undefined">{{ item.name }}</RouterLink>
       </nav>
-      <ModelPlazaContent :response="filteredData" :loading="loading" :error="loadFailed" @copy-model="copyToClipboard" :title="pageTitle" :intro="pageIntro" />
+      <ModelPlazaContent
+        :response="filteredData"
+        :initial-search="typeof route.query.q === 'string' ? route.query.q : ''"
+        :loading="loading"
+        :error="loadFailed"
+        :title="pageTitle"
+        :intro="pageIntro"
+        @copy-model="copyToClipboard"
+      />
       <nav v-if="!appStore.isSubsite" :aria-label="t('modelPlaza.resources')" class="mt-6 flex flex-wrap gap-4 text-sm">
         <RouterLink :to="{ path: '/docs', query: { page: family?.guide ?? 'models' } }" class="underline">{{ t('modelPlaza.integrationGuide') }}</RouterLink>
         <RouterLink to="/docs?page=pricing" class="underline">{{ t('modelPlaza.pricingGuide') }}</RouterLink>

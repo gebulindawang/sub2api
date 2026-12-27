@@ -80,6 +80,7 @@ const props = defineProps<{
   error?: boolean
   /** 后台内嵌形态(AppLayout 内):隐藏页头。 */
   embedded?: boolean
+  initialSearch?: string
 }>()
 
 const emit = defineEmits<{ copyModel: [name: string] }>()
@@ -91,7 +92,8 @@ const isAuthenticated = computed(() => authStore.isAuthenticated)
 const selectedPlatform = ref<string>('all')
 const selectedGroupId = ref<number | 'all'>('all')
 const selectedRate = ref<number | 'all'>('all')
-const searchQuery = ref('')
+const searchQuery = ref(props.initialSearch ?? '')
+watch(() => props.initialSearch, value => { searchQuery.value = value ?? '' })
 
 const searchActive = computed(() => searchQuery.value.trim() !== '')
 
